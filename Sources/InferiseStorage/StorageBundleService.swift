@@ -1,0 +1,131 @@
+import Foundation
+
+/// The `bundle://` backend façade.
+///
+/// Read-only, resolved through `CFBundle`. Every mutation reports `.unsupported`,
+/// because a bundle is immutable at runtime.
+public struct StorageBundleService: StorageServiceProtocol {
+    /// The shared instance every `bundle://` node forwards to.
+    public static let shared: StorageBundleService = Self()
+
+    /// The one scheme this service owns.
+    public let scheme: StorageScheme = .bundle
+
+    /// This instance's per-call configuration.
+    private let options: StorageOptionsModel
+
+    /// Create the service. `bundle` overrides the bundle used for an empty or
+    /// `localhost` host — tests point it at their own resource bundle.
+    /// - Parameter bundle: The bundle to resolve against, or nil for the default.
+    public init(bundle: Bundle? = nil) {
+        self.options = StorageOptionsModel(containerRoot: nil, bundlePath: bundle?.bundlePath)
+    }
+
+    /// Read up to `length` bytes from `offset`.
+    /// - Parameters:
+    ///   - node: The asset to read.
+    ///   - offset: Byte offset to start at.
+    ///   - length: How many bytes to take; `Int64.max` means to the end of the asset.
+    /// - Returns: The bytes read.
+    public func read(_ node: StorageNode, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) -> Data {
+        try await StorageOperationService.read(node, offset: offset, length: length, options: self.options)
+    }
+
+    /// Open a stream over up to `length` bytes from `offset`.
+    /// - Parameters:
+    ///   - node: The asset to stream.
+    ///   - offset: Byte offset to start at.
+    ///   - length: How many bytes to take; `Int64.max` means to the end of the asset.
+    /// - Returns: A stream of the asset's bytes.
+    public func stream(_ node: StorageNode, offset: Int64 = 0, length: Int64 = Int64.max) -> AsyncThrowingStream<Data, any Error> {
+        StorageStreamService.stream(node, offset: offset, length: length, options: self.options)
+    }
+
+    /// Write `data` as the asset's whole body.
+    /// - Parameters:
+    ///   - node: The asset to write.
+    ///   - data: The bytes to store.
+    ///   - replace: When false, an existing asset fails instead of being replaced.
+    public func create(_ node: StorageNode, data: Data, replace: Bool = true) async throws(StorageError) {
+        try await StorageOperationService.create(node, data: data, replace: replace, options: self.options)
+    }
+
+    /// Drain a streamed body and write it as the asset's whole body.
+    /// - Parameters:
+    ///   - node: The asset to write.
+    ///   - stream: The streamed body to drain.
+    ///   - replace: When false, an existing asset fails instead of being replaced.
+    public func create(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, replace: Bool = true) async throws(StorageError) {
+        try await StorageOperationService.create(node, data: StorageDrainService.drain(stream), replace: replace, options: self.options)
+    }
+
+    /// Overwrite bytes at `offset` in an asset that must already exist.
+    /// - Parameters:
+    ///   - node: The asset to overwrite.
+    ///   - data: The bytes to lay down.
+    ///   - offset: Byte offset to start at.
+    ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
+    public func write(_ node: StorageNode, data: Data, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
+        try await StorageOperationService.write(node, data: data, offset: offset, length: length, options: self.options)
+    }
+
+    /// Drain a streamed body and overwrite bytes at `offset`.
+    /// - Parameters:
+    ///   - node: The asset to overwrite.
+    ///   - stream: The streamed body to lay down.
+    ///   - offset: Byte offset to start at.
+    ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
+    public func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
+        try await StorageOperationService.write(node, data: StorageDrainService.drain(stream), offset: offset, length: length, options: self.options)
+    }
+
+    /// Append to the end of an asset that must already exist.
+    /// - Parameters:
+    ///   - node: The asset to extend.
+    ///   - data: The bytes to append.
+    public func append(_ node: StorageNode, data: Data) async throws(StorageError) {
+        try await StorageOperationService.append(node, data: data, options: self.options)
+    }
+
+    /// Drain a streamed body and append it.
+    /// - Parameters:
+    ///   - node: The asset to extend.
+    ///   - stream: The streamed body to append.
+    public func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
+        try await StorageOperationService.append(node, data: StorageDrainService.drain(stream), options: self.options)
+    }
+
+    /// Shrink the asset to at most `length` bytes. Never extends.
+    /// - Parameters:
+    ///   - node: The asset to shrink.
+    ///   - length: The size to shrink to.
+    public func truncate(_ node: StorageNode, length: Int64) async throws(StorageError) {
+        try await StorageOperationService.truncate(node, length: length, options: self.options)
+    }
+
+    /// Stream every asset under `node`, recursively.
+    /// - Parameter node: The directory whose contents are walked.
+    /// - Returns: A stream of pages of addresses beneath the node.
+    public func enumerate(_ node: StorageNode) -> AsyncThrowingStream<[StorageNode], any Error> {
+        StorageEnumerationService.stream(node, options: self.options)
+    }
+
+    /// Populate the node's attributes in place.
+    /// - Parameter node: The asset whose attributes are filled in.
+    public func fetchAttributes(_ node: StorageNode) async throws(StorageError) {
+        try await StorageOperationService.fetchAttributes(node, options: self.options)
+    }
+
+    /// Remove the asset, failing if it is not there.
+    /// - Parameter node: The asset to delete.
+    public func remove(_ node: StorageNode) async throws(StorageError) {
+        try await StorageOperationService.remove(node, options: self.options)
+    }
+
+    /// Whether anything exists at the address.
+    /// - Parameter node: The asset or directory to test for.
+    /// - Returns: Whether anything exists at the address.
+    public func exists(_ node: StorageNode) async throws(StorageError) -> Bool {
+        try await StorageOperationService.exists(node, options: self.options)
+    }
+}

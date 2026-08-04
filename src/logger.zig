@@ -1,0 +1,121 @@
+const std = @import("std");
+const mod = @import("module.zig");
+
+/// Severity as it crosses the C boundary, ordered least to most severe so a
+/// consumer can filter numerically.
+pub const LogLevel = enum(u8) {
+    debug = 0,
+    info = 1,
+    warn = 2,
+    err = 3,
+
+    /// Map a `std.log.Level` onto the FFI representation.
+    ///
+    /// - `level`: The severity to map.
+    /// - Returns: The matching level.
+    pub fn fromStd(level: std.log.Level) LogLevel {
+        return switch (level) {
+            .debug => .debug,
+            .info => .info,
+            .warn => .warn,
+            .err => .err,
+        };
+    }
+};
+
+/// The C callback a host installs to receive diagnostics. `scope` and `message`
+/// are borrowed for the duration of the call only — the callee must copy what it
+/// needs and must never retain either pointer.
+pub const LogCallback = *const fn (
+    level: LogLevel,
+    scope: [*:0]const u8,
+    message: [*:0]const u8,
+) callconv(.c) void;
+
+/// Routes the library's scoped diagnostics either to an installed host callback
+/// (the Swift wrapper forwards them into `os.Logger`) or to stderr.
+///
+/// A namespace over process-global state, because `std_options.logFn` is a
+/// compile-time function pointer with no instance to hang off. The state is a
+/// single atomic pointer plus an atomic level, so installing a callback from one
+/// thread while another logs is safe.
+pub const Logger = struct {
+    const Self = @This();
+
+    /// Longest message rendered through the callback path; longer messages are
+    /// truncated rather than allocated for, since logging must never fail.
+    const message_max: usize = 2048;
+
+    /// The installed host callback, or null while diagnostics go to stderr.
+    var callback: std.atomic.Value(?LogCallback) = .init(null);
+
+    /// Messages below this level are dropped before formatting.
+    var threshold: std.atomic.Value(LogLevel) = .init(if (mod.is_debug) .debug else .warn);
+
+    /// Install (or, with null, remove) the host callback.
+    ///
+    /// - `new_callback`: The sink to install, or null to return to stderr.
+    pub fn setCallback(new_callback: ?LogCallback) void {
+        Self.callback.store(new_callback, .release);
+    }
+
+    /// Set the minimum level that reaches the callback or stderr.
+    ///
+    /// - `new_level`: The minimum severity to emit.
+    pub fn setLevel(new_level: LogLevel) void {
+        Self.threshold.store(new_level, .release);
+    }
+
+    /// The current minimum level.
+    /// - Returns: The current minimum severity.
+    pub fn level() LogLevel {
+        return Self.threshold.load(.acquire);
+    }
+
+    /// `std_options.logFn`. Formats into a stack buffer and hands the result to
+    /// the installed callback; with no callback installed, defers to `std`.
+    ///
+    /// - `message_level`: Severity of the message.
+    /// - `scope`: Logging scope the message came from.
+    /// - `format`: Format string.
+    /// - `args`: Arguments to call it with.
+    pub fn logFn(comptime message_level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+        const mapped: LogLevel = .fromStd(message_level);
+        if (@intFromEnum(mapped) < @intFromEnum(Self.level())) return;
+
+        const installed = Self.callback.load(.acquire) orelse {
+            std.log.defaultLog(message_level, scope, format, args);
+            return;
+        };
+
+        var buffer: [Self.message_max]u8 = undefined;
+        // Reserve the final byte for the sentinel the C side requires.
+        const rendered = std.fmt.bufPrint(buffer[0 .. buffer.len - 1], format, args) catch blk: {
+            break :blk buffer[0 .. buffer.len - 1];
+        };
+        buffer[rendered.len] = 0;
+
+        installed(mapped, @tagName(scope), @ptrCast(rendered.ptr));
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unit Tests
+
+test "logger level defaults to build mode" {
+    const expected: mod.LogLevel = if (mod.is_debug) .debug else .warn;
+    try std.testing.expectEqual(expected, mod.Logger.level());
+}
+
+test "logger level round-trips" {
+    const original = mod.Logger.level();
+    defer mod.Logger.setLevel(original);
+
+    mod.Logger.setLevel(.err);
+    try std.testing.expectEqual(mod.LogLevel.err, mod.Logger.level());
+}
+
+test "log level maps from std" {
+    try std.testing.expectEqual(mod.LogLevel.debug, mod.LogLevel.fromStd(.debug));
+    try std.testing.expectEqual(mod.LogLevel.err, mod.LogLevel.fromStd(.err));
+}

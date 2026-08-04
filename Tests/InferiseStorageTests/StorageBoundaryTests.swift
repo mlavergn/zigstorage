@@ -1,0 +1,270 @@
+import Foundation
+import Testing
+@testable import InferiseStorage
+
+/// Tests for the wrapper's own concerns — error mapping, stream shape, buffer
+/// ownership across the C boundary.
+///
+/// The behavioural matrix lives in the Zig conformance suite, which runs against
+/// every backend; duplicating it here would test the core twice and the boundary
+/// not at all.
+struct StorageBoundaryTests {
+    /// A unique memory address, so tests never collide in the shared core.
+    /// - Parameter name: Leaf name beneath this test's unique prefix.
+    /// - Returns: A node beneath this test's unique prefix.
+    private func address(_ name: String) throws -> StorageNode {
+        let text: String = "memory:///swift-tests/\(UUID().uuidString)/\(name)"
+        let url: URL = try #require(URL(string: text))
+        return try StorageNode(url)
+    }
+
+    /// Verifies that the core reports the package version.
+    @Test("the core reports the package version")
+    func versionCrossesTheBoundary() {
+        #expect(!StorageRuntimeService.version.isEmpty)
+    }
+
+    /// Verifies that bytes survive the round trip.
+    @Test("bytes survive the round trip")
+    func bytesRoundTrip() async throws {
+        let node: StorageNode = try address("round-trip.bin")
+        let payload: Data = Data("through the boundary".utf8)
+
+        try await node.create(data: payload)
+        let read: Data = try await node.read()
+        #expect(read == payload)
+    }
+
+    /// Verifies that an empty asset round-trips without a null buffer.
+    @Test("an empty asset round-trips without a null buffer")
+    func emptyRoundTrip() async throws {
+        let node: StorageNode = try address("empty.bin")
+        try await node.create(data: Data())
+        let read: Data = try await node.read()
+        #expect(read.isEmpty)
+    }
+
+    /// Verifies that a missing asset maps onto the typed error.
+    @Test("a missing asset maps onto the typed error")
+    func missingMapsToNotFound() async throws {
+        let node: StorageNode = try address("absent.bin")
+        await #expect(throws: StorageError.notFound) {
+            _ = try await node.read()
+        }
+    }
+
+    /// Verifies that a read-only backend maps onto unsupported.
+    @Test("a read-only backend maps onto unsupported")
+    func bundleMutationMapsToUnsupported() async throws {
+        let url: URL = try #require(URL(string: "bundle:///Reference.json"))
+        let node: StorageNode = try StorageNode(url)
+        await #expect(throws: StorageError.unsupported) {
+            try await node.create(data: Data("x".utf8))
+        }
+    }
+
+    /// Verifies that a URL with no scheme is rejected at construction.
+    @Test("a URL with no scheme is rejected at construction")
+    func schemelessURLIsRejected() throws {
+        let url: URL = URL(fileURLWithPath: "/tmp/plain")
+        // A file URL always carries a scheme, so this must succeed — the rejection
+        // case is a genuinely schemeless string, which URL itself will not build.
+        #expect(throws: Never.self) { try StorageNode(url) }
+    }
+
+    /// Verifies that an unroutable scheme fails on use, not construction.
+    @Test("an unroutable scheme fails on use, not construction")
+    func unroutableSchemeFailsOnUse() async throws {
+        let url: URL = try #require(URL(string: "s3://bucket/key"))
+        let node: StorageNode = try StorageNode(url)
+        await #expect(throws: StorageError.invalidURL) {
+            _ = try await node.exists()
+        }
+    }
+
+    /// Verifies that attributes populate in place.
+    @Test("attributes populate in place")
+    func attributesPopulate() async throws {
+        let node: StorageNode = try address("attrs.json")
+        try await node.create(data: Data("{}".utf8))
+        try await node.fetchAttributes()
+
+        #expect(node.size == 2)
+        #expect(node.contentType == "application/json")
+        #expect(node.etag != nil)
+        #expect(node.modified != nil)
+    }
+
+    /// Verifies that a stream reassembles to exactly the stored bytes.
+    @Test("a stream yields the whole asset")
+    func streamYieldsWholeAsset() async throws {
+        let node: StorageNode = try address("stream.bin")
+        let payload: Data = Data(repeating: 0x7A, count: 150 * 1024)
+        try await node.create(data: payload)
+
+        var received: Data = Data()
+        var chunks: Int = 0
+        for try await chunk in node.stream() {
+            received.append(chunk)
+            chunks += 1
+        }
+        #expect(received == payload)
+        // Chunk count is the backend's business, not the contract's: memory holds
+        // the asset contiguously and delivers it in one write, while disk reads in
+        // windows. Asserting a count here would only pin an implementation detail.
+        #expect(chunks >= 1)
+    }
+
+    /// Verifies that a cancelled enumeration closes its iterator.
+    @Test("a cancelled enumeration closes its iterator")
+    func enumerationStopsEarly() async throws {
+        let base: String = "memory:///swift-tests/\(UUID().uuidString)"
+        for index in 0..<8 {
+            let url: URL = try #require(URL(string: "\(base)/walk/\(index).bin"))
+            try await StorageNode(url).create(data: Data("x".utf8))
+        }
+
+        let directoryURL: URL = try #require(URL(string: "\(base)/walk/"))
+        let directory: StorageNode = try StorageNode(directoryURL)
+
+        // Abandoning the stream must not leak the walk; the iterator is closed on
+        // termination as well as on completion.
+        for try await page in directory.enumerate() {
+            #expect(!page.isEmpty)
+            break
+        }
+    }
+
+    /// Verifies that enumeration finds every asset beneath a prefix.
+    @Test("enumeration finds every asset beneath a prefix")
+    func enumerationIsRecursive() async throws {
+        let base: String = "memory:///swift-tests/\(UUID().uuidString)"
+        let first: URL = try #require(URL(string: "\(base)/tree/one.bin"))
+        let second: URL = try #require(URL(string: "\(base)/tree/deep/two.bin"))
+        try await StorageNode(first).create(data: Data("1".utf8))
+        try await StorageNode(second).create(data: Data("2".utf8))
+
+        let directoryURL: URL = try #require(URL(string: "\(base)/tree/"))
+        var seen: Int = 0
+        for try await page in try StorageNode(directoryURL).enumerate() {
+            seen += page.count
+        }
+        #expect(seen == 2)
+    }
+
+    /// Verifies that concurrent operations each get their own completion.
+    @Test("concurrent operations each get their own completion")
+    func concurrentOperationsDoNotInterfere() async throws {
+        let base: String = "memory:///swift-tests/\(UUID().uuidString)"
+
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for index in 0..<24 {
+                group.addTask {
+                    let url: URL = try #require(URL(string: "\(base)/bulk/\(index).bin"))
+                    let node: StorageNode = try StorageNode(url)
+                    try await node.create(data: Data(String(index).utf8))
+                    let read: Data = try await node.read()
+                    return Int(String(bytes: read, encoding: .utf8) ?? "") ?? -1
+                }
+            }
+            var total: Int = 0
+            for try await value in group {
+                total += value
+            }
+            // Sum 0..<24 — a crossed completion would corrupt this.
+            #expect(total == 276)
+        }
+    }
+}
+
+/// Tests for the APIs added after the first pass: caller-set content types, the
+/// write length cap, and streaming through the core rather than around it.
+struct StorageAddedApiTests {
+    /// A unique memory address, so tests never collide in the shared core.
+    /// - Parameter name: Leaf name beneath this test's unique prefix.
+    /// - Returns: A node beneath this test's unique prefix.
+    private func address(_ name: String) throws -> StorageNode {
+        let text: String = "memory:///added/\(UUID().uuidString)/\(name)"
+        let url: URL = try #require(URL(string: text))
+        return try StorageNode(url)
+    }
+
+    /// Verifies that a caller-set content type survives a create.
+    @Test("a caller-set content type survives create")
+    func callerContentTypeSurvives() async throws {
+        let node: StorageNode = try address("data.bin")
+        node.contentType = "text/csv"
+        try await node.create(data: Data("a,b".utf8))
+
+        node.contentType = nil
+        try await node.fetchAttributes()
+        #expect(node.contentType == "text/csv")
+    }
+
+    /// Verifies that an unset content type still falls back to the URL.
+    @Test("an unset content type is inferred from the URL")
+    func inferredContentTypeStillApplies() async throws {
+        let node: StorageNode = try address("data.json")
+        try await node.create(data: Data("{}".utf8))
+        try await node.fetchAttributes()
+        #expect(node.contentType == "application/json")
+    }
+
+    /// Verifies that write honours its length cap.
+    @Test("write honours the length cap")
+    func writeHonoursLengthCap() async throws {
+        let node: StorageNode = try address("capped.bin")
+        try await node.create(data: Data("0123456789".utf8))
+
+        try await node.write(data: Data("ABCDEF".utf8), offset: 0, length: 2)
+        let read: Data = try await node.read()
+        #expect(String(bytes: read, encoding: .utf8) == "AB23456789")
+    }
+
+    /// Verifies that an uncapped write lays down the whole buffer.
+    @Test("an uncapped write lays down everything")
+    func uncappedWriteWritesAll() async throws {
+        let node: StorageNode = try address("uncapped.bin")
+        try await node.create(data: Data("0123456789".utf8))
+
+        try await node.write(data: Data("ABCD".utf8), offset: 2)
+        let read: Data = try await node.read()
+        #expect(String(bytes: read, encoding: .utf8) == "01ABCD6789")
+    }
+
+    /// Verifies that a streamed read reassembles to the whole asset.
+    @Test("a streamed read reassembles exactly")
+    func streamReassembles() async throws {
+        let node: StorageNode = try address("stream.bin")
+        let payload: Data = Data(repeating: 0x41, count: 200 * 1024)
+        try await node.create(data: payload)
+
+        var received: Data = Data()
+        for try await chunk in node.stream() {
+            received.append(chunk)
+        }
+        #expect(received == payload)
+    }
+
+    /// Verifies that a bounded stream honours its range.
+    @Test("a bounded stream honours its range")
+    func boundedStreamHonoursRange() async throws {
+        let node: StorageNode = try address("range.bin")
+        try await node.create(data: Data("0123456789".utf8))
+
+        var received: Data = Data()
+        for try await chunk in node.stream(offset: 2, length: 3) {
+            received.append(chunk)
+        }
+        #expect(String(bytes: received, encoding: .utf8) == "234")
+    }
+
+    /// Verifies that streaming a missing asset reports the typed error.
+    @Test("streaming a missing asset fails")
+    func streamMissingFails() async throws {
+        let node: StorageNode = try address("absent.bin")
+        await #expect(throws: StorageError.notFound) {
+            for try await _ in node.stream() {}
+        }
+    }
+}

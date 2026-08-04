@@ -1,0 +1,585 @@
+const std = @import("std");
+const log = std.log.scoped(.zigstorage_bundle_backend);
+const mod = @import("module.zig");
+
+/// The slice of CoreFoundation this backend needs.
+///
+/// `std` ships no CoreFoundation bindings, so these are hand-declared. Nothing
+/// cross-checks them against the real framework headers — a wrong signature is a
+/// runtime crash, not a compile error — so the set is kept as small as possible
+/// and every `Create`/`Copy` result is released exactly once, per the Create Rule.
+///
+/// Only declared on Darwin; elsewhere the backend never reaches these.
+const CoreFoundation = struct {
+    const Self = @This();
+
+    const Ref = *anyopaque;
+
+    /// `kCFStringEncodingUTF8`.
+    const utf8: u32 = 0x0800_0100;
+
+    extern "c" fn CFRelease(cf: Ref) void;
+    extern "c" fn CFStringCreateWithBytes(alloc: ?Ref, bytes: [*]const u8, num_bytes: c_long, encoding: u32, is_external_representation: bool) ?Ref;
+    extern "c" fn CFURLCreateFromFileSystemRepresentation(alloc: ?Ref, buffer: [*]const u8, buf_len: c_long, is_directory: bool) ?Ref;
+    extern "c" fn CFURLGetFileSystemRepresentation(url: Ref, resolve_against_base: bool, buffer: [*]u8, max_buf_len: c_long) bool;
+    extern "c" fn CFBundleCreate(alloc: ?Ref, bundle_url: Ref) ?Ref;
+    extern "c" fn CFBundleGetMainBundle() ?Ref;
+    extern "c" fn CFBundleGetBundleWithIdentifier(bundle_id: Ref) ?Ref;
+    extern "c" fn CFBundleCopyResourceURL(bundle: Ref, resource_name: Ref, resource_type: ?Ref, sub_dir_name: ?Ref) ?Ref;
+};
+
+/// A bundle resource address split the way `CFBundleCopyResourceURL` wants it.
+const ResourceKey = struct {
+    const Self = @This();
+
+    /// The filename without its extension.
+    name: []const u8,
+    /// The extension, or null when the filename has none — `bundle:///incode`
+    /// must look up a bare name rather than an empty extension.
+    extension: ?[]const u8,
+    /// The leading path components, or null when the resource sits at the root.
+    subdirectory: ?[]const u8,
+
+    /// Split a decoded path into its lookup parts.
+    ///
+    /// - `path`: The decoded resource path.
+    /// - Returns: The parsed value, or null when the text names none.
+    fn parse(path: []const u8) mod.StorageError!Self {
+        if (path.len == 0) return mod.StorageError.InvalidUrl;
+
+        const separator = std.mem.lastIndexOfScalar(u8, path, '/');
+        const filename = if (separator) |index| path[index + 1 ..] else path;
+        if (filename.len == 0) return mod.StorageError.InvalidUrl;
+
+        const subdirectory = if (separator) |index| blk: {
+            break :blk if (index == 0) null else path[0..index];
+        } else null;
+
+        const dot = std.mem.lastIndexOfScalar(u8, filename, '.');
+        if (dot == null or dot.? == 0) {
+            return .{ .name = filename, .extension = null, .subdirectory = subdirectory };
+        }
+        return .{
+            .name = filename[0..dot.?],
+            .extension = filename[dot.? + 1 ..],
+            .subdirectory = subdirectory,
+        };
+    }
+};
+
+/// The `bundle://` backend: bundled resources, resolved through `CFBundle`.
+///
+/// Recreates `Bundle.url(forResource:withExtension:subdirectory:)`, so resolution
+/// honours the bundle's real search behaviour rather than approximating it with a
+/// directory scan. A nested address falls back to a flat lookup at the resource
+/// root, because bundles often flatten resources.
+///
+/// **Read-only**, because a bundle is immutable at runtime: reads resolve a real
+/// `file://` node and forward to the file backend, and every mutation reports
+/// `Unsupported`.
+///
+/// **Darwin only.** Elsewhere the type keeps its shape and every operation
+/// reports `Unsupported`, so `Scheme.bundle` stays routable and the dispatch
+/// union stays exhaustive rather than failing to link.
+pub const BundleBackend = struct {
+    const Self = @This();
+
+    /// The scheme this backend owns.
+    pub const scheme: mod.Scheme = .bundle;
+
+    /// Upper bound on a resolved resource path.
+    const path_max: usize = 4096;
+
+    allocator: std.mem.Allocator,
+    /// The file backend reads are forwarded to.
+    file: *mod.FileBackend,
+    /// Overrides the bundle used for an empty or `localhost` host. Borrowed, and
+    /// the test seam matching Swift's `init(bundle:)` — a filesystem path to a
+    /// bundle directory rather than a live `CFBundleRef`, so it stays plain data.
+    default_bundle_path: ?[]const u8 = null,
+
+    /// Create a backend that resolves against the process's main bundle.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `file`: The file backend every resolved address is forwarded to.
+    /// - Returns: The initialised value.
+    pub fn init(allocator: std.mem.Allocator, file: *mod.FileBackend) Self {
+        return .{ .allocator = allocator, .file = file };
+    }
+
+    /// A backend whose default bundle is the one at `path`.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `file`: The file backend every resolved address is forwarded to.
+    /// - `path`: The path to inspect.
+    /// - Returns: The initialised value.
+    pub fn initWithBundle(allocator: std.mem.Allocator, file: *mod.FileBackend, path: []const u8) Self {
+        return .{ .allocator = allocator, .file = file, .default_bundle_path = path };
+    }
+
+    /// Release the backend. It owns nothing.
+    pub fn deinit(self: *Self) void {
+        _ = self;
+    }
+
+    /// Read up to `range` bytes of the bundled resource.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to read.
+    /// - `range`: The byte range to read; defaults to the whole asset.
+    /// - Returns: The bytes read, zero-based and owned by the caller.
+    pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
+        var resolved = try self.fileNode(node);
+        defer resolved.deinit();
+        return self.file.read(io, &resolved, range);
+    }
+
+    /// Write up to `range` bytes of the bundled resource into `writer`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to stream.
+    /// - `writer`: Where the bytes are written.
+    /// - `range`: The byte range to stream; defaults to the whole asset.
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+        var resolved = try self.fileNode(node);
+        defer resolved.deinit();
+        return self.file.streamTo(io, &resolved, writer, range);
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to write.
+    /// - `options`: The bytes to store, and whether to replace an existing asset.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
+        _ = .{ self, io, node, options };
+        return Self.readOnly("create");
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to write.
+    /// - `source`: The stream to drain, and whether to replace an existing asset.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
+        _ = .{ self, io, node, source };
+        return Self.readOnly("createFrom");
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to overwrite.
+    /// - `options`: The bytes to lay down, where, and how much of them.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
+        _ = .{ self, io, node, options };
+        return Self.readOnly("write");
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to extend.
+    /// - `bytes`: The bytes to append.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        _ = .{ self, io, node, bytes };
+        return Self.readOnly("append");
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to shrink.
+    /// - `length`: The size to shrink to.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+        _ = .{ self, io, node, length };
+        return Self.readOnly("truncate");
+    }
+
+    /// Unsupported: a bundle is immutable at runtime.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to delete.
+    pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io, node };
+        return Self.readOnly("remove");
+    }
+
+    /// Walk a bundle subdirectory, yielding `file://` URLs.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose contents are walked.
+    /// - Returns: An open walk; the caller must close it.
+    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
+        var resolved = try self.fileNode(node);
+        defer resolved.deinit();
+        return self.file.enumerate(io, &resolved);
+    }
+
+    /// Populate the passed `bundle://` node from the resolved resource.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset whose attributes are filled in.
+    pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        var resolved = try self.fileNode(node);
+        defer resolved.deinit();
+
+        try self.file.fetchAttributes(io, &resolved);
+        node.size = resolved.size;
+        node.created = resolved.created;
+        node.modified = resolved.modified;
+        try node.setContentType(resolved.content_type);
+        try node.setEtag(resolved.etag);
+        try node.setOwner(resolved.owner);
+    }
+
+    /// Whether the resource is bundled. A miss is `false`, not an error.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory to test for.
+    /// - Returns: Whether anything exists at the address.
+    pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
+        var resolved = self.fileNode(node) catch |err| switch (err) {
+            mod.StorageError.NotFound => return false,
+            else => return err,
+        };
+        defer resolved.deinit();
+        return self.file.exists(io, &resolved);
+    }
+
+    /// The `file://` node a bundle address resolves to. The caller deinits.
+    ///
+    /// - `node`: The `container://` or `bundle://` address to resolve.
+    /// - Returns: The resolved `file://` node; the caller must deinit it.
+    fn fileNode(self: *Self, node: *mod.Node) mod.StorageError!mod.Node {
+        if (!mod.is_darwin) return Self.unavailable();
+
+        var buffer: [Self.path_max]u8 = undefined;
+        const resolved = try self.resolve(node, &buffer);
+
+        const url = try std.fmt.allocPrint(self.allocator, "file://{s}", .{resolved});
+        defer self.allocator.free(url);
+        return mod.Node.init(self.allocator, url);
+    }
+
+    /// Resolve a bundle address to a filesystem path written into `buffer`.
+    ///
+    /// - `node`: The address to resolve.
+    /// - `buffer`: Where the resolved path is written.
+    /// - Returns: The resolved path, written into `buffer`.
+    fn resolve(self: *Self, node: *mod.Node, buffer: []u8) mod.StorageError![]const u8 {
+        const key = try ResourceKey.parse(node.path());
+
+        const bundle = try self.resolveBundle(node);
+        defer if (self.ownsBundle(node)) CoreFoundation.CFRelease(bundle);
+
+        const name = try Self.string(key.name);
+        defer CoreFoundation.CFRelease(name);
+
+        var extension: ?CoreFoundation.Ref = null;
+        defer if (extension) |value| CoreFoundation.CFRelease(value);
+        if (key.extension) |text| extension = try Self.string(text);
+
+        // The addressed subdirectory first, then a flat lookup at the resource
+        // root — bundles often flatten resources, so a nested address still finds
+        // a bare file, and only a miss on both is `NotFound`.
+        var resource: ?CoreFoundation.Ref = null;
+        if (key.subdirectory) |text| {
+            const subdirectory = try Self.string(text);
+            defer CoreFoundation.CFRelease(subdirectory);
+            resource = CoreFoundation.CFBundleCopyResourceURL(bundle, name, extension, subdirectory);
+        }
+        if (resource == null) {
+            resource = CoreFoundation.CFBundleCopyResourceURL(bundle, name, extension, null);
+        }
+        const url = resource orelse {
+            log.debug("{s}:{d} :: resource not bundled [{s}]", .{
+                @src().file, @src().line, node.path(),
+            });
+            return mod.StorageError.NotFound;
+        };
+        defer CoreFoundation.CFRelease(url);
+
+        if (!CoreFoundation.CFURLGetFileSystemRepresentation(url, true, buffer.ptr, @intCast(buffer.len))) {
+            log.debug("{s}:{d} :: resource path too long [{s}]", .{
+                @src().file, @src().line, node.path(),
+            });
+            return mod.StorageError.Permanent;
+        }
+        return std.mem.sliceTo(buffer, 0);
+    }
+
+    /// The bundle an address selects: the default for an empty or `localhost`
+    /// host, otherwise the loaded bundle with that identifier.
+    ///
+    /// - `node`: The address whose host selects the bundle.
+    /// - Returns: The selected bundle; release it only when `ownsBundle` reports true.
+    fn resolveBundle(self: *Self, node: *mod.Node) mod.StorageError!CoreFoundation.Ref {
+        if (self.identifierHost(node)) |identifier| {
+            const text = try Self.string(identifier);
+            defer CoreFoundation.CFRelease(text);
+            return CoreFoundation.CFBundleGetBundleWithIdentifier(text) orelse {
+                log.debug("{s}:{d} :: no loaded bundle with identifier [{s}]", .{
+                    @src().file, @src().line, identifier,
+                });
+                return mod.StorageError.InvalidUrl;
+            };
+        }
+
+        if (self.default_bundle_path) |path| {
+            const url = CoreFoundation.CFURLCreateFromFileSystemRepresentation(null, path.ptr, @intCast(path.len), true) orelse return mod.StorageError.InvalidUrl;
+            defer CoreFoundation.CFRelease(url);
+            return CoreFoundation.CFBundleCreate(null, url) orelse {
+                log.debug("{s}:{d} :: not a bundle [{s}]", .{ @src().file, @src().line, path });
+                return mod.StorageError.InvalidUrl;
+            };
+        }
+
+        return CoreFoundation.CFBundleGetMainBundle() orelse mod.StorageError.InvalidUrl;
+    }
+
+    /// The host when it names a bundle identifier rather than the default bundle.
+    ///
+    /// - `node`: The address whose host is inspected.
+    /// - Returns: The host when it names a bundle identifier, else null.
+    fn identifierHost(self: *Self, node: *mod.Node) ?[]const u8 {
+        _ = self;
+        const host = node.host() orelse return null;
+        if (std.ascii.eqlIgnoreCase(host, "localhost")) return null;
+        return host;
+    }
+
+    /// Whether `resolveBundle` returned a bundle this call must release.
+    ///
+    /// `CFBundleCreate` follows the Create Rule and hands back an owned reference;
+    /// `CFBundleGetMainBundle` and `CFBundleGetBundleWithIdentifier` follow the Get
+    /// Rule and must not be released.
+    ///
+    /// - `node`: The address whose bundle was resolved.
+    /// - Returns: Whether the resolved bundle carries an owned reference.
+    fn ownsBundle(self: *Self, node: *mod.Node) bool {
+        return self.identifierHost(node) == null and self.default_bundle_path != null;
+    }
+
+    /// A CoreFoundation string from UTF-8 bytes. The caller releases it.
+    ///
+    /// - `text`: UTF-8 text to convert.
+    /// - Returns: A CoreFoundation string; the caller must release it.
+    fn string(text: []const u8) mod.StorageError!CoreFoundation.Ref {
+        return CoreFoundation.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), CoreFoundation.utf8, false) orelse mod.StorageError.OutOfMemory;
+    }
+
+    /// Every mutation, uniformly.
+    ///
+    /// - `operation`: Name of the rejected operation, for the diagnostic.
+    /// - Returns: Always `Unsupported`.
+    fn readOnly(operation: []const u8) mod.StorageError {
+        log.debug("{s}:{d} :: bundle is read-only [{s}]", .{ @src().file, @src().line, operation });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Off Darwin there is no `CFBundle` to resolve against.
+    /// - Returns: Always `Unsupported`.
+    fn unavailable() mod.StorageError {
+        log.debug("{s}:{d} :: bundle:// requires CoreFoundation", .{ @src().file, @src().line });
+        return mod.StorageError.Unsupported;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unit Tests
+
+/// The committed fixture bundle, addressed absolutely so the tests do not depend
+/// on the working directory the test runner happens to use.
+///
+/// - `allocator`: Allocator the path is taken from.
+/// - Returns: The fixture bundle's path, owned by the caller.
+fn fixtureBundle(allocator: std.mem.Allocator) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}/Tests/Fixtures/Sample.bundle", .{mod.build_options.source_root});
+}
+
+test "bundle backend resolves a root resource" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    defer node.deinit();
+
+    const bytes = try backend.read(io, &node, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("{\"name\":\"reference\"}", bytes);
+}
+
+test "bundle backend resolves a subdirectory resource" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///Config/defaults.json");
+    defer node.deinit();
+
+    const bytes = try backend.read(io, &node, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("{\"theme\":\"dark\"}", bytes);
+}
+
+test "bundle backend falls back from a subdirectory to a flat lookup" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    // `Reference.json` lives at the resource root, not under `Nested/`; the
+    // flat-lookup fallback is what still finds it.
+    var node = try mod.Node.init(allocator, "bundle:///Nested/Reference.json");
+    defer node.deinit();
+
+    const bytes = try backend.read(io, &node, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("{\"name\":\"reference\"}", bytes);
+}
+
+test "bundle backend resolves a resource with no extension" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///incode");
+    defer node.deinit();
+
+    const bytes = try backend.read(io, &node, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("no extension here", bytes);
+}
+
+test "bundle backend reports a missing resource as not found" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///Absent.json");
+    defer node.deinit();
+
+    try std.testing.expectError(mod.StorageError.NotFound, backend.read(io, &node, .all));
+    try std.testing.expect(!try backend.exists(io, &node));
+}
+
+test "bundle backend rejects every mutation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.init(allocator, &file);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    defer node.deinit();
+
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, .{ .bytes = "x" }));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, .{ .bytes = "x" }));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));
+}
+
+test "bundle backend rejects an unknown bundle identifier" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.init(allocator, &file);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle://com.example.nothing/Reference.json");
+    defer node.deinit();
+
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &node, .all));
+}
+
+test "bundle backend populates attributes from the resolved resource" {
+    if (!mod.is_darwin) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const fixture = try fixtureBundle(allocator);
+    defer allocator.free(fixture);
+
+    var file = mod.FileBackend.init(allocator);
+    defer file.deinit();
+    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    defer node.deinit();
+
+    try backend.fetchAttributes(io, &node);
+    try std.testing.expectEqual(@as(?u64, 20), node.size);
+    try std.testing.expectEqualStrings("application/json", node.content_type.?);
+}
+
+test "resource key splits a bundle path" {
+    const root = try ResourceKey.parse("Reference.json");
+    try std.testing.expectEqualStrings("Reference", root.name);
+    try std.testing.expectEqualStrings("json", root.extension.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), root.subdirectory);
+
+    const nested = try ResourceKey.parse("Config/defaults.json");
+    try std.testing.expectEqualStrings("defaults", nested.name);
+    try std.testing.expectEqualStrings("json", nested.extension.?);
+    try std.testing.expectEqualStrings("Config", nested.subdirectory.?);
+
+    const bare = try ResourceKey.parse("incode");
+    try std.testing.expectEqualStrings("incode", bare.name);
+    try std.testing.expectEqual(@as(?[]const u8, null), bare.extension);
+
+    const deep = try ResourceKey.parse("a/b/c.txt");
+    try std.testing.expectEqualStrings("a/b", deep.subdirectory.?);
+}
+
+test "resource key rejects an empty path" {
+    try std.testing.expectError(mod.StorageError.InvalidUrl, ResourceKey.parse(""));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, ResourceKey.parse("dir/"));
+}

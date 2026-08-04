@@ -1,0 +1,292 @@
+/*
+ * inferise_storage.h — C interface to Zig Storage.
+ *
+ * Byte storage over scheme-routed backends (memory, file, container, bundle)
+ * behind one interface, with a JSON format layer above it.
+ *
+ * Threading
+ * ---------
+ * The library is thread-safe once initialised. Operations are submitted and
+ * complete on a worker thread, so a completion callback may run on any thread and
+ * must be reentrancy-safe. When the runtime cannot spawn, an operation runs inline
+ * and its callback fires *before* the submitting call returns — callers must
+ * tolerate both orderings.
+ *
+ * Lifetimes
+ * ---------
+ * A node handle and the callback context must stay valid until that operation's
+ * callback has run. Byte buffers passed to create/write/append need only be valid
+ * for the duration of the submitting call — the library copies them — so a
+ * scoped buffer is safe. Bytes delivered by a read callback are owned by the
+ * caller and must be released with inferise_storage_free.
+ *
+ * This header is hand-written and kept in step with src/ffi.zig by a test that
+ * compiles the two against each other.
+ */
+
+#ifndef INFERISE_STORAGE_H
+#define INFERISE_STORAGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Errors                                                                      */
+
+/* Zero is success; every other value maps onto one storage error case. */
+typedef enum {
+    INFERISE_STORAGE_OK = 0,
+    INFERISE_STORAGE_NOT_FOUND = 1,
+    INFERISE_STORAGE_ALREADY_EXISTS = 2,
+    INFERISE_STORAGE_INVALID_URL = 3,
+    INFERISE_STORAGE_PERMISSION = 4,
+    INFERISE_STORAGE_DIRECTORY_NOT_EMPTY = 5,
+    INFERISE_STORAGE_NOT_A_DIRECTORY = 6,
+    INFERISE_STORAGE_UNSUPPORTED = 7,
+    INFERISE_STORAGE_TRANSIENT = 8,
+    INFERISE_STORAGE_PERMANENT = 9,
+    INFERISE_STORAGE_CANCELLED = 10,
+    INFERISE_STORAGE_OUT_OF_MEMORY = 11,
+    /* Not initialised, or a required argument was null. */
+    INFERISE_STORAGE_INVALID_STATE = 12
+} inferise_storage_error;
+
+/* -------------------------------------------------------------------------- */
+/* Types                                                                       */
+
+/* An address. Created with inferise_storage_node_create. */
+typedef struct inferise_storage_node inferise_storage_node;
+
+/* An open directory walk. Created with inferise_storage_enumerate_open. */
+typedef struct inferise_storage_iterator inferise_storage_iterator;
+
+/*
+ * The outcome of one operation.
+ *
+ * `bytes`/`length` are populated only by read, and are owned by the caller from
+ * the moment the callback fires. `present` carries the answer from exists.
+ */
+typedef struct {
+    inferise_storage_error code;
+    const uint8_t *bytes;
+    size_t length;
+    bool present;
+} inferise_storage_result;
+
+/* Invoked exactly once per submitted operation. See Threading above. */
+typedef void (*inferise_storage_completion)(void *context,
+                                            const inferise_storage_result *result);
+
+/*
+ * Per-call configuration.
+ *
+ * Overrides travel with the call rather than being stored globally, so two
+ * callers configured differently never interfere. Null fields fall back to the
+ * defaults supplied at init.
+ */
+typedef struct {
+    /* Base directory `Application Support` resolves to, for container://. */
+    const char *container_root;
+    /* Bundle directory used for bundle:// with an empty or localhost host. */
+    const char *bundle_path;
+} inferise_storage_options;
+
+/*
+ * A node's attributes.
+ *
+ * String fields borrow from the node and stay valid until it is freed or its
+ * attributes are refetched. The has_* flags distinguish "unset" from zero.
+ */
+typedef struct {
+    uint64_t size;
+    bool has_size;
+    int64_t created;
+    bool has_created;
+    int64_t modified;
+    bool has_modified;
+    const char *content_type;
+    const char *etag;
+    const char *owner;
+} inferise_storage_attributes;
+
+/* Parameters for read. has_length false means "to the end of the asset". */
+typedef struct {
+    uint64_t offset;
+    uint64_t length;
+    bool has_length;
+    const inferise_storage_options *options;
+} inferise_storage_read_request;
+
+/* Parameters for create, write, and append. */
+typedef struct {
+    const uint8_t *bytes;
+    size_t length;
+    /* write only: must be within the asset — writing past the end fails. */
+    uint64_t offset;
+    /* write only: how many bytes of `bytes` to lay down. */
+    uint64_t limit;
+    /* false means "all of `bytes`". */
+    bool has_limit;
+    /* create only: when false, an existing asset yields ALREADY_EXISTS. */
+    bool replace;
+    /* create only: content type to record, or null to infer it from the URL. */
+    const char *content_type;
+    const inferise_storage_options *options;
+} inferise_storage_write_request;
+
+/*
+ * Receives one chunk of a streamed read.
+ *
+ * Bytes are borrowed for the duration of the call and must be copied, never
+ * retained. Called on the thread running the operation, before that operation's
+ * completion fires.
+ */
+typedef void (*inferise_storage_chunk)(void *context, const uint8_t *bytes, size_t length);
+
+/* Diagnostic severity, ordered least to most severe. */
+typedef enum {
+    INFERISE_STORAGE_LOG_DEBUG = 0,
+    INFERISE_STORAGE_LOG_INFO = 1,
+    INFERISE_STORAGE_LOG_WARN = 2,
+    INFERISE_STORAGE_LOG_ERROR = 3
+} inferise_storage_log_level;
+
+/*
+ * Diagnostics sink. `scope` and `message` are borrowed for the duration of the
+ * call only and must be copied, never retained.
+ */
+typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
+                                              const char *scope,
+                                              const char *message);
+
+/* -------------------------------------------------------------------------- */
+/* Lifecycle                                                                   */
+
+/* Initialise the library. Idempotent. `options` may be null. */
+inferise_storage_error inferise_storage_init(const inferise_storage_options *options);
+
+/* Wait for in-flight operations, then release everything the library owns. */
+void inferise_storage_deinit(void);
+
+/* The package version, a static NUL-terminated string. */
+const char *inferise_storage_version(void);
+
+/* Release bytes delivered by a read callback. */
+void inferise_storage_free(const uint8_t *bytes, size_t length);
+
+/* -------------------------------------------------------------------------- */
+/* Diagnostics                                                                 */
+
+/* Install a diagnostics sink, or pass null to return to stderr. */
+void inferise_storage_set_log_callback(inferise_storage_log_callback callback);
+
+/* Drop diagnostics below `level`. Defaults to debug in debug builds. */
+void inferise_storage_set_log_level(inferise_storage_log_level level);
+
+/* -------------------------------------------------------------------------- */
+/* Nodes                                                                       */
+
+/* Address `url`. Returns null when the URL is malformed or carries no scheme. */
+inferise_storage_node *inferise_storage_node_create(const char *url);
+
+void inferise_storage_node_free(inferise_storage_node *node);
+
+/* The node's URL, borrowed for the node's lifetime. `length` may be null. */
+const uint8_t *inferise_storage_node_url(inferise_storage_node *node, size_t *length);
+
+/* Copy the node's currently-known attributes into `out`. */
+inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *node,
+                                                        inferise_storage_attributes *out);
+
+/* -------------------------------------------------------------------------- */
+/* Operations                                                                  */
+/*                                                                             */
+/* Each submits and returns immediately. A non-OK return means nothing was      */
+/* submitted and the callback will NOT run; OK means it will run exactly once.  */
+
+inferise_storage_error inferise_storage_read(inferise_storage_node *node,
+                                             const inferise_storage_read_request *request,
+                                             void *context,
+                                             inferise_storage_completion completion);
+
+/*
+ * Stream a read into `chunk` rather than materialising it.
+ *
+ * Unlike read, the backend holds its lock or file handle for the whole transfer,
+ * so a concurrent writer cannot tear the result. `context` is passed to both the
+ * chunk callback and the completion.
+ */
+inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
+                                               const inferise_storage_read_request *request,
+                                               inferise_storage_chunk chunk,
+                                               void *context,
+                                               inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_create(inferise_storage_node *node,
+                                               const inferise_storage_write_request *request,
+                                               void *context,
+                                               inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_write(inferise_storage_node *node,
+                                              const inferise_storage_write_request *request,
+                                              void *context,
+                                              inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_append(inferise_storage_node *node,
+                                               const inferise_storage_write_request *request,
+                                               void *context,
+                                               inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
+                                                 uint64_t length,
+                                                 const inferise_storage_options *options,
+                                                 void *context,
+                                                 inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
+                                               const inferise_storage_options *options,
+                                               void *context,
+                                               inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
+                                               const inferise_storage_options *options,
+                                               void *context,
+                                               inferise_storage_completion completion);
+
+inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *node,
+                                                         const inferise_storage_options *options,
+                                                         void *context,
+                                                         inferise_storage_completion completion);
+
+/* -------------------------------------------------------------------------- */
+/* Enumeration                                                                 */
+/*                                                                             */
+/* Pull-based: the consumer decides when to advance. `next` performs I/O on     */
+/* disk-backed walks, so drive it from a task rather than a latency-sensitive   */
+/* thread.                                                                     */
+
+inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *node,
+                                                       const inferise_storage_options *options,
+                                                       inferise_storage_iterator **out);
+
+/*
+ * Advance the walk. Sets *url to null and *length to 0 when exhausted.
+ * The URL is borrowed until the next call to next or close.
+ */
+inferise_storage_error inferise_storage_enumerate_next(inferise_storage_iterator *iterator,
+                                                       const uint8_t **url,
+                                                       size_t *length);
+
+/* Release the walk. Required even when abandoned: a disk walk holds a handle. */
+void inferise_storage_enumerate_close(inferise_storage_iterator *iterator);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* INFERISE_STORAGE_H */

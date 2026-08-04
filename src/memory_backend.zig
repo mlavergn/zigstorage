@@ -1,0 +1,498 @@
+const std = @import("std");
+const log = std.log.scoped(.zigstorage_memory_backend);
+const mod = @import("module.zig");
+
+/// A stored in-memory asset: its bytes and the attributes carried alongside them.
+///
+/// Attributes live in the cache *value*, not on the key, so every point operation
+/// is an O(1) lookup rather than a scan for the stored key.
+const MemoryEntry = struct {
+    const Self = @This();
+
+    /// The stored bytes. An `ArrayList` so `append`, `write`, and `truncate`
+    /// mutate in place — the copy-on-write choreography the Swift package needs is
+    /// simply not a concern here.
+    data: std.ArrayList(u8),
+
+    /// The decoded path, kept so enumeration can prefix-match without reparsing
+    /// the URL of every entry.
+    path: []const u8,
+
+    /// MIME type, from the caller or inferred from the URL at store time.
+    content_type: []const u8,
+
+    /// Opaque entity tag, bumped on every mutation.
+    etag: []const u8,
+
+    /// Creation time, Unix seconds, preserved across overwrites.
+    created: i64,
+
+    /// Last-modified time, Unix seconds.
+    modified: i64,
+
+    /// Release the entry's bytes and attribute strings.
+    ///
+    /// - `allocator`: Allocator the value was taken from.
+    fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+        self.data.deinit(allocator);
+        allocator.free(self.path);
+        allocator.free(self.content_type);
+        allocator.free(self.etag);
+    }
+};
+
+/// The `memory://` backend: a map of URL to bytes under a reader-writer lock.
+///
+/// Virtual and S3-like rather than disk-like — directories are implicit prefixes,
+/// so an empty directory cannot exist. The cache never evicts; it is a store, not
+/// a cache, and a process that keeps writing without removing grows without bound.
+/// That is the Swift package's behaviour and is deliberate.
+///
+/// Unlike the file backend, every mutation populates the passed node's attributes
+/// in place, because the bytes and attributes are already in hand under the lock.
+pub const MemoryBackend = struct {
+    const Self = @This();
+
+    /// The scheme this backend owns.
+    pub const scheme: mod.Scheme = .memory;
+
+    allocator: std.mem.Allocator,
+    /// Guards `cache` and `sequence`. `std.Io.RwLock`, never `std.Thread.RwLock` —
+    /// the thread lock parks an OS thread and would stall a fiber scheduler.
+    lock: std.Io.RwLock = .init,
+    /// Stored assets, keyed by the owned URL text.
+    cache: std.StringHashMapUnmanaged(MemoryEntry) = .empty,
+    /// Source of monotonically increasing entity tags.
+    sequence: u64 = 0,
+
+    /// Create an empty store.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - Returns: The initialised value.
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{ .allocator = allocator };
+    }
+
+    /// Release every stored asset.
+    pub fn deinit(self: *Self) void {
+        var entries = self.cache.iterator();
+        while (entries.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.cache.deinit(self.allocator);
+    }
+
+    /// Read up to `range` bytes. The result is zero-based regardless of `range`,
+    /// and is owned by the caller.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to read.
+    /// - `range`: The byte range to read; defaults to the whole asset.
+    /// - Returns: The bytes read, zero-based and owned by the caller.
+    pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockShared(io);
+        defer self.lock.unlockShared(io);
+
+        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const clamped = range.clamp(entry.data.items.len);
+        const start: usize = @intCast(clamped.start);
+        const count: usize = @intCast(clamped.count);
+        return self.allocator.dupe(u8, entry.data.items[start..][0..count]);
+    }
+
+    /// Write up to `range` bytes into `writer`, without materialising a copy.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to stream.
+    /// - `writer`: Where the bytes are written.
+    /// - `range`: The byte range to stream; defaults to the whole asset.
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockShared(io);
+        defer self.lock.unlockShared(io);
+
+        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const clamped = range.clamp(entry.data.items.len);
+        const start: usize = @intCast(clamped.start);
+        const count: usize = @intCast(clamped.count);
+        writer.writeAll(entry.data.items[start..][0..count]) catch |err| {
+            log.debug("{s}:{d} :: stream failed [{t}]", .{ @src().file, @src().line, err });
+            return mod.StorageError.Permanent;
+        };
+    }
+
+    /// Store `options.bytes` at the address, replacing any existing asset unless
+    /// `options.replace` is false. Populates the node's attributes in place.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to write.
+    /// - `options`: The bytes to store, and whether to replace an existing asset.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        if (self.cache.getPtr(node.url)) |existing| {
+            if (!options.replace) return mod.StorageError.AlreadyExists;
+            existing.data.clearRetainingCapacity();
+            try existing.data.appendSlice(self.allocator, options.bytes);
+            try self.refresh(io, node, existing);
+            return;
+        }
+        try self.insert(io, node, options.bytes);
+    }
+
+    /// Write the asset whole from a stream.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to write.
+    /// - `source`: The stream to drain, and whether to replace an existing asset.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        // Drained before the lock is taken: a lock is never held across an `Io`
+        // operation, and memory holds the whole asset anyway.
+
+        var collected: std.Io.Writer.Allocating = .init(self.allocator);
+        defer collected.deinit();
+        _ = source.reader.streamRemaining(&collected.writer) catch |err| {
+            log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
+            return mod.StorageError.Permanent;
+        };
+        return self.create(io, node, .{ .bytes = collected.written(), .replace = source.replace });
+    }
+
+    /// Overwrite bytes at `options.offset`, extending the asset if the write runs
+    /// past the end. The asset must exist, and the offset must be within it.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to overwrite.
+    /// - `options`: The bytes to lay down, where, and how much of them.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const start: usize = @intCast(options.offset);
+        if (start > entry.data.items.len) {
+            log.debug("{s}:{d} :: write offset {d} beyond end {d}", .{
+                @src().file, @src().line, start, entry.data.items.len,
+            });
+            return mod.StorageError.Permanent;
+        }
+
+        const count: usize = @intCast(options.count());
+        const end = start + count;
+        if (end > entry.data.items.len) {
+            try entry.data.resize(self.allocator, end);
+        }
+        @memcpy(entry.data.items[start..end], options.bytes[0..count]);
+        try self.refresh(io, node, entry);
+    }
+
+    /// Append to the end of an asset that must already exist.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to extend.
+    /// - `bytes`: The bytes to append.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        try entry.data.appendSlice(self.allocator, bytes);
+        try self.refresh(io, node, entry);
+    }
+
+    /// Shrink an asset to at most `length` bytes. Never extends: a length at or
+    /// past the current size is a no-op.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to shrink.
+    /// - `length`: The size to shrink to.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const target: usize = @intCast(@min(length, entry.data.items.len));
+        entry.data.shrinkRetainingCapacity(target);
+        try self.refresh(io, node, entry);
+    }
+
+    /// Open a walk over every asset stored beneath the address.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose contents are walked.
+    /// - Returns: An open walk; the caller must close it.
+    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.MemoryIterator {
+        const prefix = try self.directoryPrefix(node);
+        defer self.allocator.free(prefix);
+
+        var urls: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (urls.items) |url| self.allocator.free(url);
+            urls.deinit(self.allocator);
+        }
+
+        {
+            try self.lockShared(io);
+            defer self.lock.unlockShared(io);
+
+            var entries = self.cache.iterator();
+            while (entries.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
+                try urls.append(self.allocator, try self.allocator.dupe(u8, entry.key_ptr.*));
+            }
+        }
+
+        return .{
+            .allocator = self.allocator,
+            .urls = try urls.toOwnedSlice(self.allocator),
+        };
+    }
+
+    /// Copy the stored attributes onto the node. An implicit directory exists but
+    /// has no attributes of its own.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset whose attributes are filled in.
+    pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        const prefix = try self.directoryPrefix(node);
+        defer self.allocator.free(prefix);
+
+        try self.lockShared(io);
+        defer self.lock.unlockShared(io);
+
+        if (self.cache.getPtr(node.url)) |entry| {
+            return self.populate(node, entry);
+        }
+        if (self.hasPrefixLocked(prefix)) return;
+        return mod.StorageError.NotFound;
+    }
+
+    /// Delete an asset, failing if it is not there.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to delete.
+    pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        const removed = self.cache.fetchRemove(node.url) orelse return mod.StorageError.NotFound;
+        self.allocator.free(removed.key);
+        var entry = removed.value;
+        entry.deinit(self.allocator);
+    }
+
+    /// Whether an asset or an implicit-prefix directory exists at the address.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory to test for.
+    /// - Returns: Whether anything exists at the address.
+    pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
+        const prefix = try self.directoryPrefix(node);
+        defer self.allocator.free(prefix);
+
+        try self.lockShared(io);
+        defer self.lock.unlockShared(io);
+
+        if (self.cache.contains(node.url)) return true;
+        return self.hasPrefixLocked(prefix);
+    }
+
+    /// Take the write lock, mapping cancellation onto the storage error set.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    fn lockExclusive(self: *Self, io: std.Io) mod.StorageError!void {
+        self.lock.lock(io) catch return mod.StorageError.Cancelled;
+    }
+
+    /// Take the read lock, mapping cancellation onto the storage error set.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    fn lockShared(self: *Self, io: std.Io) mod.StorageError!void {
+        self.lock.lockShared(io) catch return mod.StorageError.Cancelled;
+    }
+
+    /// Insert a new entry. Called with the write lock held.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset being stored.
+    /// - `bytes`: The bytes to store.
+    fn insert(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        const key = try self.allocator.dupe(u8, node.url);
+        errdefer self.allocator.free(key);
+
+        var data: std.ArrayList(u8) = .empty;
+        errdefer data.deinit(self.allocator);
+        try data.appendSlice(self.allocator, bytes);
+
+        const path = try self.allocator.dupe(u8, node.path());
+        errdefer self.allocator.free(path);
+
+        const content_type = try self.allocator.dupe(u8, node.effectiveContentType());
+        errdefer self.allocator.free(content_type);
+
+        const now = Self.nowSeconds(io);
+        self.sequence += 1;
+        const etag = try std.fmt.allocPrint(self.allocator, "{d}", .{self.sequence});
+        errdefer self.allocator.free(etag);
+
+        try self.cache.put(self.allocator, key, .{
+            .data = data,
+            .path = path,
+            .content_type = content_type,
+            .etag = etag,
+            .created = now,
+            .modified = now,
+        });
+        try self.populate(node, self.cache.getPtr(key).?);
+    }
+
+    /// Refresh size, etag, and modification time after a mutation, then copy the
+    /// attributes onto the node. Called with the write lock held.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset whose attributes are refreshed.
+    /// - `entry`: The stored entry to copy from.
+    fn refresh(self: *Self, io: std.Io, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
+        self.sequence += 1;
+        const etag = try std.fmt.allocPrint(self.allocator, "{d}", .{self.sequence});
+        self.allocator.free(entry.etag);
+        entry.etag = etag;
+        entry.modified = Self.nowSeconds(io);
+        try self.populate(node, entry);
+    }
+
+    /// Copy an entry's attributes onto the node, honouring the in-place contract.
+    ///
+    /// - `node`: The asset the attributes are copied onto.
+    /// - `entry`: The stored entry to copy from.
+    fn populate(self: *Self, node: *mod.Node, entry: *const MemoryEntry) mod.StorageError!void {
+        _ = self;
+        node.size = entry.data.items.len;
+        node.created = entry.created;
+        node.modified = entry.modified;
+        try node.setContentType(entry.content_type);
+        try node.setEtag(entry.etag);
+    }
+
+    /// The path prefix matching everything stored *under* the address, and nothing
+    /// merely sharing a name with it.
+    ///
+    /// - `node`: The directory address.
+    /// - Returns: The prefix, owned by the caller.
+    fn directoryPrefix(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
+        const path = node.path();
+        if (std.mem.endsWith(u8, path, "/")) return self.allocator.dupe(u8, path);
+        return std.fmt.allocPrint(self.allocator, "{s}/", .{path});
+    }
+
+    /// Whether any stored asset lies under `prefix`. Called with a lock held.
+    ///
+    /// - `prefix`: The path prefix to match.
+    /// - Returns: Whether any stored asset lies under the prefix.
+    fn hasPrefixLocked(self: *Self, prefix: []const u8) bool {
+        var entries = self.cache.valueIterator();
+        while (entries.next()) |entry| {
+            if (std.mem.startsWith(u8, entry.path, prefix)) return true;
+        }
+        return false;
+    }
+
+    /// Wall-clock time in Unix seconds.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - Returns: Wall-clock time in Unix seconds.
+    fn nowSeconds(io: std.Io) i64 {
+        const timestamp = std.Io.Clock.real.now(io);
+        return @intCast(@divTrunc(timestamp.nanoseconds, std.time.ns_per_s));
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unit Tests
+
+test "memory backend passes the conformance suite" {
+    const allocator = std.testing.allocator;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    try mod.Conformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+}
+
+test "memory backend populates node attributes on every write" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "memory:///attrs.json");
+    defer node.deinit();
+
+    try backend.create(io, &node, .{ .bytes = "{}" });
+    try std.testing.expectEqual(@as(?u64, 2), node.size);
+    try std.testing.expectEqualStrings("application/json", node.content_type.?);
+    const first_etag = try allocator.dupe(u8, node.etag.?);
+    defer allocator.free(first_etag);
+
+    try backend.append(io, &node, "  ");
+    try std.testing.expectEqual(@as(?u64, 4), node.size);
+    // The etag must move on every mutation, or change detection is a lie.
+    try std.testing.expect(!std.mem.eql(u8, first_etag, node.etag.?));
+}
+
+test "memory backend keeps creation time across overwrites" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, "memory:///stable.bin");
+    defer node.deinit();
+
+    try backend.create(io, &node, .{ .bytes = "one" });
+    const created = node.created.?;
+
+    try backend.create(io, &node, .{ .bytes = "two" });
+    try std.testing.expectEqual(created, node.created.?);
+}
+
+test "memory backend never evicts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var index: usize = 0;
+    while (index < 64) : (index += 1) {
+        var buffer: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buffer, "memory:///bulk/{d}.bin", .{index});
+        var node = try mod.Node.init(allocator, url);
+        defer node.deinit();
+        try backend.create(io, &node, .{ .bytes = "x" });
+    }
+
+    var root = try mod.Node.init(allocator, "memory:///bulk/");
+    defer root.deinit();
+    var iterator = try backend.enumerate(io, &root);
+    defer iterator.close();
+
+    var seen: usize = 0;
+    while (try iterator.next()) |_| seen += 1;
+    try std.testing.expectEqual(64, seen);
+}
