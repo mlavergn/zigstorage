@@ -11,7 +11,9 @@ pub const StorageError = error{
     /// Read / attributes / delete of an asset that does not exist.
     NotFound,
 
-    /// `create` with `replace = false` against an asset that already exists.
+    /// A native path-already-exists failure. No operation raises it deliberately:
+    /// `create` always replaces, so this only surfaces when the filesystem itself
+    /// reports the collision — a directory in the way of a parent chain, say.
     AlreadyExists,
 
     /// A malformed address, or a scheme no backend owns.
@@ -41,6 +43,20 @@ pub const StorageError = error{
 
     /// Allocation failed.
     OutOfMemory,
+
+    /// A durability request could not be honoured: the write reached the
+    /// filesystem but the `fsync` behind `sync = true` failed.
+    ///
+    /// Whether the asset changed depends on which operation returned this.
+    /// `create` and `createFrom` sync a temp file before the rename, so the
+    /// destination was never touched and a retry is safe. `write`, `append`, and
+    /// `truncate` mutate in place, so the change is already visible to readers and
+    /// only its durability is unknown — retrying an `append` would append twice.
+    ///
+    /// Deliberately off the `Transient` / `Permanent` axis: it is not a retry
+    /// hint, and treating it as one is how a caller corrupts an asset that was
+    /// merely at risk.
+    NotDurable,
 };
 
 // -----------------------------------------------------------------------------
@@ -49,7 +65,7 @@ pub const StorageError = error{
 test "storage error set is closed and distinct" {
     const mod = @import("module.zig");
     const fields = @typeInfo(mod.StorageError).error_set.?;
-    try std.testing.expectEqual(11, fields.len);
+    try std.testing.expectEqual(12, fields.len);
 }
 
 test "storage errors are comparable" {

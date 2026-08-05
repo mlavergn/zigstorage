@@ -61,7 +61,7 @@ defer storage.deinit();
 var node = try storage.url("memory:///settings.json");
 defer node.deinit();
 
-try storage.create(&node, .{ .bytes = "{}" });
+try storage.create(&node, "{}", false);
 const bytes = try storage.read(&node, .all);
 defer allocator.free(bytes);
 ```
@@ -89,7 +89,7 @@ Tests/       Swift tests, and the committed fixture bundle
 Four scheme-routed backends, each owning exactly one scheme:
 
 - **`memory://`** — a hash map under a reader-writer lock. Directories are implicit prefixes, so an empty directory cannot exist; the store never evicts.
-- **`file://`** — the real filesystem, addressed directly. No configured root and no sandbox: a node can touch anything the process can. Positional reads, and an atomic create by temp-file-and-rename.
+- **`file://`** — the real filesystem, addressed directly. No configured root and no sandbox: a node can touch anything the process can. Positional reads, and an atomic create by temp-file-and-rename. Every mutation takes `sync`, which `fsync`s before the rename commits, so a crash cannot leave a half-written asset.
 - **`container://`** — resolves a well-known base directory and forwards to disk. `Application Support` is the **portable token on every platform**, mapping to `~/Library/Application Support`, `$XDG_DATA_HOME`, or `%APPDATA%` — one URL resolves correctly everywhere, which is the reason this scheme exists instead of `file://`.
 - **`bundle://`** — read-only, resolved through CoreFoundation `CFBundle`, so bundle search semantics are real rather than approximated. Every mutation reports `Unsupported`, because a bundle is immutable at runtime.
 
@@ -97,7 +97,7 @@ Operations: `read`, `streamTo`, `create`, `createFrom`, `write`, `append`, `trun
 
 ### Format layer
 
-`JsonFormat` sits **on top of** the byte layer, so the same JSON persistence works over every backend. Whole-file `load`/`save` plus partial-key `loadKey`/`updateKey`, where several stores share one file and each owns one top-level key. Best-effort throughout: a missing, corrupt, or undecodable asset resolves to null rather than an error. Output is byte-stable and diffable — keys are sorted, so re-saving unchanged values reproduces identical bytes.
+`JsonFormat` sits **on top of** the byte layer, so the same JSON persistence works over every backend. Its writes are always durable — configuration is exactly what must not be half-written after a crash, so there is no opt-out. Whole-file `load`/`save` plus partial-key `loadKey`/`updateKey`, where several stores share one file and each owns one top-level key. Best-effort throughout: a missing, corrupt, or undecodable asset resolves to null rather than an error. Output is byte-stable and diffable — keys are sorted, so re-saving unchanged values reproduces identical bytes.
 
 ### The conformance suite is the specification
 
@@ -109,8 +109,11 @@ Operations: `read`, `streamTo`, `create`, `createFrom`, `write`, `append`, `trun
 
 ## Notes
 
+- **`create` always replaces.** There is no non-replacing mode and no `AlreadyExists` guard: a caller that must not clobber an existing asset calls `exists` first. Guarding it inside `create` would have been a race regardless, since another writer can win between the check and the rename.
 - **`created` is null for `file://`.** The platform stat the core uses carries no creation time; `modified` is fully populated. A documented divergence from the Swift package.
 - **Windows `create` is not atomic.** POSIX `rename` replaces atomically; Windows needs the destination unlinked first, leaving a window.
+- **`sync` syncs the file, not its parent directory.** A crash right after the rename can leave the destination holding its *previous* contents — a lost update, never a torn asset. Closing that window needs a directory `fsync`, which `std.Io.Dir` does not expose. `remove` takes no `sync` for the same reason.
+- **On Darwin, `sync` is `fsync(2)`, not `F_FULLFSYNC`.** The bytes reach the device but not through its own write cache, so the guarantee is "survives a crash", not "survives power loss". `std.Io` exposes no `fcntl`.
 - **CoreFoundation bindings are hand-declared.** No standard-library bindings exist, so nothing cross-checks the signatures at compile time.
 - **`create(stream:)` drains before writing.** The Zig core streams input for real — the file backend writes the reader straight into its temp file — but that path is not exported over the C-FFI, so the Swift wrapper collects the stream first, exactly as the Swift package does.
 - **On Darwin, `make` re-archives the static library.** `zig build` can emit a member that is not 8-byte aligned, which Apple's linker rejects; the `repack` target fixes it. Link through `make`, not against `zig-out` directly.

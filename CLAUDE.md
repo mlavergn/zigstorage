@@ -45,7 +45,7 @@ The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_t
 
 ## Streaming, and the one remaining asymmetry
 
-`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
+`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Atomicity is not durability: a create is torn-proof by construction, but only survives a crash when the caller passes `sync`. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
 
 `createFrom` streams the other way and is **not** on the C surface, deliberately. The file backend writes the reader straight into the temp file, so a Zig caller can store an asset larger than memory. Swift's `create(stream:)` drains into `Data` first — exactly what the Swift package always did — because a pull-callback across C buys nothing for a consumer that already has the bytes in an `AsyncThrowingStream`. Export it only if a Swift caller genuinely needs to write something it cannot hold.
 
@@ -75,6 +75,11 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | Swift keeps `StorageServiceProtocol` and the four services | Drop-in fidelity for existing callers. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped instead. |
 | Linux and Windows are compile-only | Catches the compile-time platform mistakes, which is most of them, at near-zero cost. |
 | The C surface carries `content_type` and a write `limit` | Both existed in the byte layer but were missing from the FFI's request structs, so a caller-set content type was silently dropped and `write(length:)` could not be expressed. |
+| Durability is a plain `sync: bool`, last parameter on all five mutators | An options struct was rejected for the same reason `CreateOptions` was, and an enum is a type a caller has to learn for one bit. With `replace` gone it is the only bool on `create`, so the call site reads unambiguously. |
+| `create` always replaces; there is no `replace` flag | Checking for an existing asset inside `create` could never be race-free — another writer can win between the check and the rename — so the guarantee was illusory. Ownership moves to the caller, who calls `exists` when it matters. This removed the flag from the Zig API, the C struct, and the Swift surface alike. |
+| `sync` syncs the file, never the parent directory | The `fsync` before the rename is what stops a half-written asset. A directory sync would only close a *lost-update* window, has no spelling in `std.Io.Dir`, and fails on Windows. `remove` therefore takes no `sync` at all — a durable unlink is exactly the directory sync ruled out. |
+| A failed `fsync` is its own error, `NotDurable` | Collapsing it into `Permanent` would make "the write failed" and "the write landed but may not survive" indistinguishable. It is deliberately off the `Transient`/`Permanent` retry axis: retrying an `append` that already landed appends twice. Which of the two happened is told by the *method*, not the code — `create` leaves the destination untouched, the in-place three do not. |
+| Both JSON layers always sync | Configuration is precisely what must not be half-written after a crash, so `JsonFormat` and `StorageJSONFormat` pass `true` with no opt-out. |
 
 **One finding worth keeping:** `std.Uri` is *more* permissive than `Foundation.URL` — raw spaces and unicode round-trip byte-for-byte — so the Swift package's "URL-hostile keys cannot round-trip" caveat does not carry over. The corollary is that `memory:///a b.json` and `memory:///a%20b.json` decode to the same path but are **different nodes**, because identity is the URL.
 

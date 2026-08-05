@@ -35,6 +35,22 @@ struct StorageBoundaryTests {
         #expect(read == payload)
     }
 
+    /// Verifies that the durability flag crosses the boundary and changes nothing
+    /// a caller can observe. The guarantee itself is only visible across a crash,
+    /// so what is asserted is that `sync` reaches the C layer and round-trips.
+    @Test("a durable write crosses the boundary")
+    func durableWriteRoundTrips() async throws {
+        let node: StorageNode = try address("durable.bin")
+        let payload: Data = Data("durably through the boundary".utf8)
+
+        try await node.create(data: payload, sync: true)
+        try await node.append(data: Data("!".utf8), sync: true)
+        try await node.truncate(length: Int64(payload.count), sync: true)
+
+        let read: Data = try await node.read()
+        #expect(read == payload)
+    }
+
     /// Verifies that an empty asset round-trips without a null buffer.
     @Test("an empty asset round-trips without a null buffer")
     func emptyRoundTrip() async throws {

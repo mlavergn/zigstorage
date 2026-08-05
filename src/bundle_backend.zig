@@ -151,9 +151,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `replace`: Whether an existing asset is overwritten.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, replace };
+    /// - `sync`: Whether the contents must reach the storage medium.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, sync };
         return Self.readOnly("create");
     }
 
@@ -162,9 +162,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from.
-    /// - `replace`: Whether an existing asset is overwritten.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
-        _ = .{ self, io, node, reader, replace };
+    /// - `sync`: Whether the contents must reach the storage medium.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, reader, sync };
         return Self.readOnly("createFrom");
     }
 
@@ -175,8 +175,9 @@ pub const BundleBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, offset, length };
+    /// - `sync`: Whether the bytes must reach the storage medium.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, offset, length, sync };
         return Self.readOnly("write");
     }
 
@@ -185,8 +186,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        _ = .{ self, io, node, bytes };
+    /// - `sync`: Whether the bytes must reach the storage medium.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, sync };
         return Self.readOnly("append");
     }
 
@@ -195,8 +197,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
-        _ = .{ self, io, node, length };
+    /// - `sync`: Whether the new size must reach the storage medium.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, length, sync };
         return Self.readOnly("truncate");
     }
 
@@ -520,10 +523,10 @@ test "bundle backend rejects every mutation" {
     var node = try mod.Node.init(allocator, "bundle:///Reference.json");
     defer node.deinit();
 
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, "x", true));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, "x", false));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited, false));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x", false));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0, false));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));
 }
 

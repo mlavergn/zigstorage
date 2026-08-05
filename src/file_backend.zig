@@ -14,6 +14,18 @@ const mod = @import("module.zig");
 /// side, and concurrent writers to one path are arbitrated by the filesystem
 /// rather than by this backend.
 ///
+/// Atomicity is not durability, and the mutating operations take `sync` to ask
+/// for both. Two boundaries bound what `sync` buys:
+///
+/// Only the file is synced, never its parent directory. A crash immediately after
+/// the rename can therefore leave the destination holding its *previous*
+/// contents — a lost update, never a torn or zero-filled asset. Closing that
+/// window needs a directory `fsync`, which `std.Io.Dir` does not expose and which
+/// has no portable spelling on Windows.
+///
+/// `remove` takes no `sync` and cannot: a durable unlink is exactly the directory
+/// sync ruled out above, so deletion stays best-effort by construction.
+///
 /// Unlike memory, a write does **not** populate the node's attributes: that would
 /// cost an extra stat per write, and a post-write stat failure would spuriously
 /// fail a durable write. Disk attributes come only from `fetchAttributes`.
@@ -107,26 +119,31 @@ pub const FileBackend = struct {
         }
     }
 
-    /// Write the asset whole. Either the new contents land or the previous ones
-    /// survive — never a partial asset.
+    /// Write the asset whole, replacing whatever was there. Either the new
+    /// contents land or the previous ones survive — never a partial asset.
+    ///
+    /// Existing contents are always overwritten. A caller that must not clobber
+    /// an asset checks `exists` first; guarding it here would have been a race
+    /// anyway, since another writer can win between the check and the rename.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
-        // `std.Io.Dir` has no `AtomicFile`, so the temp-then-rename sequence is
-        // hand-rolled. It has to be: the JSON format layer's read-merge-write
-        // depends on a create either fully landing or not landing at all.
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync fails the whole operation with
+    ///   `NotDurable`, leaving the destination untouched.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+        // `std.Io.Dir.createFileAtomic` exists but is not usable here: it opens an
+        // unnamed ephemeral file, which several filesystems refuse, and it offers
+        // no sync point between the write and the rename. The temp-then-rename
+        // sequence is hand-rolled so that point exists — the JSON format layer's
+        // read-merge-write depends on a create either fully landing or not landing
+        // at all.
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        if (!replace and try self.statPath(io, path) != null) {
-            return mod.StorageError.AlreadyExists;
-        }
         try self.ensureParent(io, path);
 
         const temp = try self.temporaryPath(path);
@@ -136,10 +153,19 @@ pub const FileBackend = struct {
             var file = std.Io.Dir.createFileAbsolute(io, temp, .{}) catch |err| {
                 return Self.mapError(err);
             };
+            // Registered before the write, not after the block: a failure inside it
+            // would otherwise leave the temp file behind.
+            errdefer std.Io.Dir.deleteFileAbsolute(io, temp) catch |err| {
+                log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{ @src().file, @src().line, temp, err });
+            };
             defer file.close(io);
+
             file.writePositionalAll(io, bytes, 0) catch |err| {
                 return Self.mapError(err);
             };
+            // Before the rename, so the commit point is never reached with the
+            // contents still only in the page cache.
+            if (sync) try Self.syncFile(io, file);
         }
         errdefer std.Io.Dir.deleteFileAbsolute(io, temp) catch |err| {
             log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{ @src().file, @src().line, temp, err });
@@ -148,7 +174,7 @@ pub const FileBackend = struct {
         // The rename is the commit point. POSIX replaces atomically; Windows
         // needs the destination gone first, so a replace there is not atomic —
         // a documented platform divergence rather than a silent one.
-        if (mod.is_windows and replace) {
+        if (mod.is_windows) {
             // Absence is the normal case here; anything else surfaces on the
             // rename below, which is the real commit point.
             std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
@@ -158,23 +184,22 @@ pub const FileBackend = struct {
         std.Io.Dir.renameAbsolute(temp, path, io) catch |err| return Self.mapError(err);
     }
 
-    /// Write the asset whole from a stream, atomically. The body is never held in
-    /// memory, so an asset larger than RAM can still be stored.
+    /// Write the asset whole from a stream, atomically, replacing whatever was
+    /// there. The body is never held in memory, so an asset larger than RAM can
+    /// still be stored.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync fails the whole operation with
+    ///   `NotDurable`, leaving the destination untouched.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        if (!replace and try self.statPath(io, path) != null) {
-            return mod.StorageError.AlreadyExists;
-        }
         try self.ensureParent(io, path);
 
         const temp = try self.temporaryPath(path);
@@ -183,6 +208,11 @@ pub const FileBackend = struct {
         {
             var file = std.Io.Dir.createFileAbsolute(io, temp, .{}) catch |err| {
                 return Self.mapError(err);
+            };
+            // Registered before the drain, not after the block: a failure inside it
+            // would otherwise leave the temp file behind.
+            errdefer std.Io.Dir.deleteFileAbsolute(io, temp) catch |err| {
+                log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{ @src().file, @src().line, temp, err });
             };
             defer file.close(io);
 
@@ -196,12 +226,15 @@ pub const FileBackend = struct {
                 log.debug("{s}:{d} :: flush failed [{t}]", .{ @src().file, @src().line, err });
                 return mod.StorageError.Permanent;
             };
+            // The flush only moves bytes from the writer's buffer into the kernel,
+            // so the sync has to follow it rather than replace it.
+            if (sync) try Self.syncFile(io, file);
         }
         errdefer std.Io.Dir.deleteFileAbsolute(io, temp) catch |err| {
             log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{ @src().file, @src().line, temp, err });
         };
 
-        if (mod.is_windows and replace) {
+        if (mod.is_windows) {
             std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
                 log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
             };
@@ -217,7 +250,10 @@ pub const FileBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and unlike `create`
+    ///   the overwrite has already happened and is visible to readers.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
         var file = try self.openMutable(io, node);
         defer file.close(io);
 
@@ -237,6 +273,7 @@ pub const FileBackend = struct {
         file.writePositionalAll(io, bytes[0..count], offset) catch |err| {
             return Self.mapError(err);
         };
+        if (sync) try Self.syncFile(io, file);
     }
 
     /// Append to the end of an asset that must already exist.
@@ -244,12 +281,16 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the append has
+    ///   already happened — retrying it would append the bytes twice.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
         var file = try self.openMutable(io, node);
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
         file.writePositionalAll(io, bytes, stat.size) catch |err| return Self.mapError(err);
+        if (sync) try Self.syncFile(io, file);
     }
 
     /// Shrink an asset to at most `length` bytes. Never extends.
@@ -257,13 +298,17 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+    /// - `sync`: Whether the new size must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the asset has
+    ///   already been shrunk.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
         var file = try self.openMutable(io, node);
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
         const new_length = @min(length, stat.size);
         file.setLength(io, new_length) catch |err| return Self.mapError(err);
+        if (sync) try Self.syncFile(io, file);
     }
 
     /// Open a recursive walk over the regular files beneath the address.
@@ -371,6 +416,26 @@ pub const FileBackend = struct {
 
         return std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }) catch |err| {
             return Self.mapError(err);
+        };
+    }
+
+    /// Push a file's contents to the storage medium.
+    ///
+    /// Every failure becomes `NotDurable` rather than going through `mapError`:
+    /// the caller asked for durability specifically, and collapsing that into the
+    /// ordinary write errors would lose the one distinction the flag exists to
+    /// make.
+    ///
+    /// On Darwin this is `fsync(2)`, which reaches the device but not through its
+    /// own write cache — that needs `F_FULLFSYNC`, which `std.Io` does not expose.
+    /// The guarantee is therefore "survives a crash", not "survives power loss".
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `file`: The open file to flush.
+    fn syncFile(io: std.Io, file: std.Io.File) mod.StorageError!void {
+        file.sync(io) catch |err| {
+            log.warn("{s}:{d} :: sync failed [{t}]", .{ @src().file, @src().line, err });
+            return mod.StorageError.NotDurable;
         };
     }
 
@@ -560,7 +625,7 @@ test "file backend creates missing parent directories" {
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
 
-    try backend.create(io, &node, "made it", true);
+    try backend.create(io, &node, "made it", false);
     const bytes = try backend.read(io, &node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("made it", bytes);
@@ -581,7 +646,9 @@ test "file backend leaves no temp files behind after create" {
 
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
-    try backend.create(io, &node, "one", true);
+    // Both durability modes: the synced path takes a different route through the
+    // temp-file block, so a leak there would otherwise go unnoticed.
+    try backend.create(io, &node, "one", false);
     try backend.create(io, &node, "two", true);
 
     var directory = try std.Io.Dir.openDirAbsolute(io, temp.path, .{ .iterate = true });
@@ -613,7 +680,7 @@ test "file backend does not populate attributes on write" {
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
 
-    try backend.create(io, &node, "{}", true);
+    try backend.create(io, &node, "{}", false);
     // Disk deliberately does not fill attributes in place — memory does.
     try std.testing.expectEqual(@as(?u64, null), node.size);
 
@@ -644,7 +711,7 @@ test "file backend reads a slice without loading the whole file" {
     const payload = try allocator.alloc(u8, 200 * 1024);
     defer allocator.free(payload);
     for (payload, 0..) |*byte, index| byte.* = @intCast(index % 251);
-    try backend.create(io, &node, payload, true);
+    try backend.create(io, &node, payload, false);
 
     const slice = try backend.read(io, &node, .{ .offset = 100 * 1024, .length = .{ .bytes = 4 } });
     defer allocator.free(slice);
@@ -670,7 +737,7 @@ test "file backend streams a large asset in chunks" {
     const payload = try allocator.alloc(u8, 150 * 1024);
     defer allocator.free(payload);
     @memset(payload, 'z');
-    try backend.create(io, &node, payload, true);
+    try backend.create(io, &node, payload, false);
 
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();

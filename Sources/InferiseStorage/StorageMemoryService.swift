@@ -39,22 +39,27 @@ public struct StorageMemoryService: StorageServiceProtocol {
         StorageStreamService.stream(node, offset: offset, length: length, options: self.options)
     }
 
-    /// Write `data` as the asset's whole body.
+    /// Write `data` as the asset's whole body, replacing whatever was there.
     /// - Parameters:
     ///   - node: The asset to write.
     ///   - data: The bytes to store.
-    ///   - replace: When false, an existing asset fails instead of being replaced.
-    public func create(_ node: StorageNode, data: Data, replace: Bool = true) async throws(StorageError) {
-        try await StorageOperationService.create(node, data: data, replace: replace, options: self.options)
+    ///   - sync: When true, the bytes must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable` and leaves the previous
+    ///     contents in place.
+    public func create(_ node: StorageNode, data: Data, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.create(node, data: data, sync: sync, options: self.options)
     }
 
-    /// Drain a streamed body and write it as the asset's whole body.
+    /// Drain a streamed body and write it as the asset's whole body, replacing
+    /// whatever was there.
     /// - Parameters:
     ///   - node: The asset to write.
     ///   - stream: The streamed body to drain.
-    ///   - replace: When false, an existing asset fails instead of being replaced.
-    public func create(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, replace: Bool = true) async throws(StorageError) {
-        try await StorageOperationService.create(node, data: StorageDrainService.drain(stream), replace: replace, options: self.options)
+    ///   - sync: When true, the bytes must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable` and leaves the previous
+    ///     contents in place.
+    public func create(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.create(node, data: StorageDrainService.drain(stream), sync: sync, options: self.options)
     }
 
     /// Overwrite bytes at `offset` in an asset that must already exist.
@@ -63,8 +68,11 @@ public struct StorageMemoryService: StorageServiceProtocol {
     ///   - data: The bytes to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    public func write(_ node: StorageNode, data: Data, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
-        try await StorageOperationService.write(node, data: data, offset: offset, length: length, options: self.options)
+    ///   - sync: When true, the change must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable`, and the change has already
+    ///     happened.
+    public func write(_ node: StorageNode, data: Data, offset: Int64 = 0, length: Int64 = Int64.max, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.write(node, data: data, offset: offset, length: length, sync: sync, options: self.options)
     }
 
     /// Drain a streamed body and overwrite bytes at `offset`.
@@ -73,32 +81,44 @@ public struct StorageMemoryService: StorageServiceProtocol {
     ///   - stream: The streamed body to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    public func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
-        try await StorageOperationService.write(node, data: StorageDrainService.drain(stream), offset: offset, length: length, options: self.options)
+    ///   - sync: When true, the change must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable`, and the change has already
+    ///     happened.
+    public func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.write(node, data: StorageDrainService.drain(stream), offset: offset, length: length, sync: sync, options: self.options)
     }
 
     /// Append to the end of an asset that must already exist.
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - data: The bytes to append.
-    public func append(_ node: StorageNode, data: Data) async throws(StorageError) {
-        try await StorageOperationService.append(node, data: data, options: self.options)
+    ///   - sync: When true, the change must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable`, and the change has already
+    ///     happened.
+    public func append(_ node: StorageNode, data: Data, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.append(node, data: data, sync: sync, options: self.options)
     }
 
     /// Drain a streamed body and append it.
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - stream: The streamed body to append.
-    public func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
-        try await StorageOperationService.append(node, data: StorageDrainService.drain(stream), options: self.options)
+    ///   - sync: When true, the change must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable`, and the change has already
+    ///     happened.
+    public func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.append(node, data: StorageDrainService.drain(stream), sync: sync, options: self.options)
     }
 
     /// Shrink the asset to at most `length` bytes. Never extends.
     /// - Parameters:
     ///   - node: The asset to shrink.
     ///   - length: The size to shrink to.
-    public func truncate(_ node: StorageNode, length: Int64) async throws(StorageError) {
-        try await StorageOperationService.truncate(node, length: length, options: self.options)
+    ///   - sync: When true, the change must reach the storage medium before this
+    ///     returns; a failed sync throws `.notDurable`, and the change has already
+    ///     happened.
+    public func truncate(_ node: StorageNode, length: Int64, sync: Bool = false) async throws(StorageError) {
+        try await StorageOperationService.truncate(node, length: length, sync: sync, options: self.options)
     }
 
     /// Stream every asset under `node`, recursively.

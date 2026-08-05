@@ -9,7 +9,9 @@ import Foundation
 public enum StorageError: Error, Sendable, Equatable {
     /// Read, attributes, or delete of an asset that does not exist.
     case notFound
-    /// `create(replace: false)` against an asset that already exists.
+    /// A native path-already-exists failure. No operation raises it deliberately:
+    /// `create` always replaces, so this only surfaces when the filesystem itself
+    /// reports the collision.
     case alreadyExists
     /// A malformed address, or a scheme no backend owns.
     case invalidURL
@@ -31,6 +33,13 @@ public enum StorageError: Error, Sendable, Equatable {
     case outOfMemory
     /// The library was not initialised, or a required argument was missing.
     case invalidState
+    /// A `sync` request could not be honoured. Whether the asset changed depends
+    /// on the operation: `create` leaves the previous contents in place, while the
+    /// in-place mutations have already landed and are visible to readers.
+    ///
+    /// Deliberately off the `transient` / `permanent` retry axis — retrying an
+    /// `append` that already landed would append twice.
+    case notDurable
 
     /// Rebuild the typed case from the code the C boundary reports.
     /// - Parameter code: The code the C boundary reported.
@@ -48,6 +57,7 @@ public enum StorageError: Error, Sendable, Equatable {
         case INFERISE_STORAGE_PERMANENT: .permanent
         case INFERISE_STORAGE_CANCELLED: .cancelled
         case INFERISE_STORAGE_OUT_OF_MEMORY: .outOfMemory
+        case INFERISE_STORAGE_NOT_DURABLE: .notDurable
         default: .invalidState
         }
     }

@@ -97,33 +97,39 @@ pub const Storage = struct {
         };
     }
 
-    /// Write an asset whole.
+    /// Write an asset whole, replacing whatever was there.
+    ///
+    /// There is no guard against overwriting: a caller that must not clobber an
+    /// existing asset calls `exists` first. Nothing here could have made that
+    /// check race-free anyway.
     ///
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn create(self: *Self, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable` and leaves the
+    ///   previous contents in place. Ignored by backends with no medium.
+    pub fn create(self: *Self, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.create(self.io, node, bytes, replace),
-            .memory => |backend| backend.create(self.io, node, bytes, replace),
-            .container => |backend| backend.create(self.io, node, bytes, replace),
-            .bundle => |backend| backend.create(self.io, node, bytes, replace),
+            .file => |backend| backend.create(self.io, node, bytes, sync),
+            .memory => |backend| backend.create(self.io, node, bytes, sync),
+            .container => |backend| backend.create(self.io, node, bytes, sync),
+            .bundle => |backend| backend.create(self.io, node, bytes, sync),
         };
     }
 
-    /// Write an asset whole by draining a reader.
+    /// Write an asset whole by draining a reader, replacing whatever was there.
     ///
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn createFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable` and leaves the
+    ///   previous contents in place. Ignored by backends with no medium.
+    pub fn createFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.createFrom(self.io, node, reader, replace),
-            .memory => |backend| backend.createFrom(self.io, node, reader, replace),
-            .container => |backend| backend.createFrom(self.io, node, reader, replace),
-            .bundle => |backend| backend.createFrom(self.io, node, reader, replace),
+            .file => |backend| backend.createFrom(self.io, node, reader, sync),
+            .memory => |backend| backend.createFrom(self.io, node, reader, sync),
+            .container => |backend| backend.createFrom(self.io, node, reader, sync),
+            .bundle => |backend| backend.createFrom(self.io, node, reader, sync),
         };
     }
 
@@ -134,12 +140,15 @@ pub const Storage = struct {
     /// - `offset`: Where the overwrite starts. Must be within the asset —
     ///   writing past the end fails rather than leaving a hole.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and unlike `create`
+    ///   the overwrite has already happened. Ignored by backends with no medium.
+    pub fn write(self: *Self, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.write(self.io, node, bytes, offset, length),
-            .memory => |backend| backend.write(self.io, node, bytes, offset, length),
-            .container => |backend| backend.write(self.io, node, bytes, offset, length),
-            .bundle => |backend| backend.write(self.io, node, bytes, offset, length),
+            .file => |backend| backend.write(self.io, node, bytes, offset, length, sync),
+            .memory => |backend| backend.write(self.io, node, bytes, offset, length, sync),
+            .container => |backend| backend.write(self.io, node, bytes, offset, length, sync),
+            .bundle => |backend| backend.write(self.io, node, bytes, offset, length, sync),
         };
     }
 
@@ -147,12 +156,15 @@ pub const Storage = struct {
     ///
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    pub fn append(self: *Self, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the append has
+    ///   already happened. Ignored by backends with no medium.
+    pub fn append(self: *Self, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.append(self.io, node, bytes),
-            .memory => |backend| backend.append(self.io, node, bytes),
-            .container => |backend| backend.append(self.io, node, bytes),
-            .bundle => |backend| backend.append(self.io, node, bytes),
+            .file => |backend| backend.append(self.io, node, bytes, sync),
+            .memory => |backend| backend.append(self.io, node, bytes, sync),
+            .container => |backend| backend.append(self.io, node, bytes, sync),
+            .bundle => |backend| backend.append(self.io, node, bytes, sync),
         };
     }
 
@@ -160,12 +172,15 @@ pub const Storage = struct {
     ///
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    pub fn truncate(self: *Self, node: *mod.Node, length: u64) mod.StorageError!void {
+    /// - `sync`: Whether the new size must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the asset has
+    ///   already been shrunk. Ignored by backends with no medium.
+    pub fn truncate(self: *Self, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.truncate(self.io, node, length),
-            .memory => |backend| backend.truncate(self.io, node, length),
-            .container => |backend| backend.truncate(self.io, node, length),
-            .bundle => |backend| backend.truncate(self.io, node, length),
+            .file => |backend| backend.truncate(self.io, node, length, sync),
+            .memory => |backend| backend.truncate(self.io, node, length, sync),
+            .container => |backend| backend.truncate(self.io, node, length, sync),
+            .bundle => |backend| backend.truncate(self.io, node, length, sync),
         };
     }
 
@@ -253,7 +268,7 @@ test "storage routes memory addresses to the memory backend" {
     var node = try storage.url("memory:///routed.json");
     defer node.deinit();
 
-    try storage.create(&node, "{}", true);
+    try storage.create(&node, "{}", false);
     const bytes = try storage.read(&node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("{}", bytes);
@@ -281,7 +296,7 @@ test "storage rejects mutations through bundle addresses" {
     defer bundle.deinit();
     try std.testing.expectError(
         mod.StorageError.Unsupported,
-        storage.create(&bundle, "x", true),
+        storage.create(&bundle, "x", false),
     );
 }
 
@@ -319,7 +334,7 @@ test "storage routes file addresses to the file backend" {
     var node = try storage.url(url);
     defer node.deinit();
 
-    try storage.create(&node, "{}", true);
+    try storage.create(&node, "{}", false);
     const bytes = try storage.read(&node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("{}", bytes);
@@ -332,11 +347,11 @@ test "storage enumerates through the iterator union" {
 
     var first = try storage.url("memory:///tree/a.bin");
     defer first.deinit();
-    try storage.create(&first, "a", true);
+    try storage.create(&first, "a", false);
 
     var second = try storage.url("memory:///tree/deep/b.bin");
     defer second.deinit();
-    try storage.create(&second, "b", true);
+    try storage.create(&second, "b", false);
 
     var directory = try storage.url("memory:///tree/");
     defer directory.deinit();
@@ -357,9 +372,9 @@ test "storage nodes outlive individual operations" {
     var node = try storage.url("memory:///reused.bin");
     defer node.deinit();
 
-    try storage.create(&node, "one", true);
-    try storage.append(&node, "two");
-    try storage.truncate(&node, 4);
+    try storage.create(&node, "one", false);
+    try storage.append(&node, "two", false);
+    try storage.truncate(&node, 4, false);
 
     const bytes = try storage.read(&node, .all);
     defer allocator.free(bytes);

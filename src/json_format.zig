@@ -61,6 +61,10 @@ pub const JsonFormat = struct {
 
     /// Encode `value` as the asset's whole body. Returns whether it landed.
     ///
+    /// The write is always durable: a JSON asset is configuration a caller expects
+    /// to survive a crash, and there is no opt-out because a half-written config
+    /// file is exactly the failure this layer exists to prevent.
+    ///
     /// - `value`: The value to encode.
     /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to write.
@@ -111,8 +115,9 @@ pub const JsonFormat = struct {
     /// object back. Returns whether it landed.
     ///
     /// Lets several stores share one file, each owning one top-level key.
-    /// Last-write-wins: atomicity belongs to the backend, and there is no lock
-    /// here because JSON is I/O, not a concurrency mechanism.
+    /// Last-write-wins: atomicity and durability both belong to the backend, and
+    /// there is no lock here because JSON is I/O, not a concurrency mechanism.
+    /// As with `save`, the write is always durable.
     ///
     /// - `value`: The value to encode.
     /// - `storage`: The storage the operation goes through.
@@ -370,7 +375,7 @@ test "json format load returns null for corrupt json" {
 
     var node = try storage.url("memory:///corrupt.json");
     defer node.deinit();
-    try storage.create(&node, "{not json", true);
+    try storage.create(&node, "{not json", false);
 
     try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &storage, &node));
 }
@@ -452,7 +457,7 @@ test "json format updateKey resets a corrupt asset rather than failing" {
 
     var node = try storage.url("memory:///damaged.json");
     defer node.deinit();
-    try storage.create(&node, "}{ broken", true);
+    try storage.create(&node, "}{ broken", false);
 
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "fresh"));
 

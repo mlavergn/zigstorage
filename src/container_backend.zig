@@ -97,34 +97,34 @@ pub const ContainerBackend = struct {
         return self.file.streamTo(io, &resolved, writer, range);
     }
 
-    /// Write the resolved asset whole.
+    /// Write the resolved asset whole, replacing whatever was there.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success; forwarded to the file backend.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
         // The content type is the caller's, or the one the container URL implies —
         // resolve it before forwarding so the synthesized node agrees.
         try resolved.setContentType(node.effectiveContentType());
-        return self.file.create(io, &resolved, bytes, replace);
+        return self.file.create(io, &resolved, bytes, sync);
     }
 
-    /// Write the resolved asset from a stream.
+    /// Write the resolved asset from a stream, replacing whatever was there.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
+    /// - `sync`: Whether the contents must reach the storage medium before this
+    ///   reports success; forwarded to the file backend.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
         try resolved.setContentType(node.effectiveContentType());
-        return self.file.createFrom(io, &resolved, reader, replace);
+        return self.file.createFrom(io, &resolved, reader, sync);
     }
 
     /// Overwrite part of the resolved asset, which must already exist.
@@ -134,10 +134,12 @@ pub const ContainerBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success; forwarded to the file backend.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.write(io, &resolved, bytes, offset, length);
+        return self.file.write(io, &resolved, bytes, offset, length, sync);
     }
 
     /// Append to the resolved asset, which must already exist.
@@ -145,10 +147,12 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+    /// - `sync`: Whether the bytes must reach the storage medium before this
+    ///   reports success; forwarded to the file backend.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.append(io, &resolved, bytes);
+        return self.file.append(io, &resolved, bytes, sync);
     }
 
     /// Shrink the resolved asset. Never extends.
@@ -156,10 +160,12 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+    /// - `sync`: Whether the new size must reach the storage medium before this
+    ///   reports success; forwarded to the file backend.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.truncate(io, &resolved, length);
+        return self.file.truncate(io, &resolved, length, sync);
     }
 
     /// Walk the resolved directory. Yields `file://` URLs, not `container://` ones.
@@ -388,7 +394,7 @@ test "container backend accepts an empty host and localhost" {
 
     var empty_host = try mod.Node.init(allocator, "container:///Application Support/a.json");
     defer empty_host.deinit();
-    try backend.create(io, &empty_host, "{}", true);
+    try backend.create(io, &empty_host, "{}", false);
 
     var local = try mod.Node.init(allocator, "container://localhost/Application Support/a.json");
     defer local.deinit();
@@ -443,7 +449,7 @@ test "container backend resolves the percent-encoded spelling identically" {
 
     var encoded = try mod.Node.init(allocator, "container:///Application%20Support/enc.json");
     defer encoded.deinit();
-    try backend.create(io, &encoded, "{}", true);
+    try backend.create(io, &encoded, "{}", false);
 
     // The token is matched after decoding, so both spellings address one file.
     var raw = try mod.Node.init(allocator, "container:///Application Support/enc.json");
@@ -465,7 +471,7 @@ test "container backend copies attributes back onto the container node" {
 
     var node = try mod.Node.init(allocator, "container:///Application Support/attrs.json");
     defer node.deinit();
-    try backend.create(io, &node, "{\"a\":1}", true);
+    try backend.create(io, &node, "{\"a\":1}", false);
 
     try backend.fetchAttributes(io, &node);
     try std.testing.expectEqual(@as(?u64, 7), node.size);
@@ -487,7 +493,7 @@ test "container backend enumerate yields file urls" {
 
     var asset = try mod.Node.init(allocator, "container:///Application Support/walk/one.json");
     defer asset.deinit();
-    try backend.create(io, &asset, "{}", true);
+    try backend.create(io, &asset, "{}", false);
 
     var directory = try mod.Node.init(allocator, "container:///Application Support/walk/");
     defer directory.deinit();

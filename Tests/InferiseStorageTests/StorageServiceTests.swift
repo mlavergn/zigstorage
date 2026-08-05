@@ -36,7 +36,9 @@ struct StorageServiceTests {
         let node: StorageNode = try StorageNode(url)
         let service: any StorageServiceProtocol = StorageMemoryService.shared
 
-        try await service.create(node, data: Data("via protocol".utf8), replace: true)
+        // Through the existential the requirement's full signature applies, so
+        // `sync` is explicit here even though the concrete methods default it.
+        try await service.create(node, data: Data("via protocol".utf8), sync: false)
         let read: Data = try await service.read(node, offset: 0, length: Int64.max)
         #expect(String(bytes: read, encoding: .utf8) ?? "" == "via protocol")
     }
@@ -56,7 +58,7 @@ struct StorageServiceTests {
         let url: URL = try #require(URL(string: "container:///Application%20Support/shared-name.json"))
         let node: StorageNode = try StorageNode(url)
 
-        try await alpha.create(node, data: Data("alpha".utf8), replace: true)
+        try await alpha.create(node, data: Data("alpha".utf8))
 
         // Same address, different roots: the second service must not see it.
         let inBeta: Bool = try await beta.exists(node)

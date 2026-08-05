@@ -125,22 +125,22 @@ pub const MemoryBackend = struct {
         };
     }
 
-    /// Store `bytes` at the address, replacing any existing asset unless `replace`
-    /// is false. Populates the node's attributes in place.
+    /// Store `bytes` at the address, replacing any existing asset. Populates the
+    /// node's attributes in place.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
+    /// - `sync`: Ignored. Nothing here outlives the process, so there is no medium
+    ///   to reach; the parameter exists so every backend presents one interface.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+        _ = sync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
 
         if (self.cache.getPtr(node.url)) |existing| {
-            if (!replace) return mod.StorageError.AlreadyExists;
             existing.data.clearRetainingCapacity();
             try existing.data.appendSlice(self.allocator, bytes);
             try self.refresh(io, node, existing);
@@ -149,14 +149,13 @@ pub const MemoryBackend = struct {
         try self.insert(io, node, bytes);
     }
 
-    /// Write the asset whole from a stream.
+    /// Write the asset whole from a stream, replacing any existing asset.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `replace`: Whether an existing asset is overwritten; when false, one
-    ///   already there fails with `AlreadyExists`.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
+    /// - `sync`: Ignored, as on `create`.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         // Drained before the lock is taken: a lock is never held across an `Io`
@@ -168,7 +167,7 @@ pub const MemoryBackend = struct {
             log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
             return mod.StorageError.Permanent;
         };
-        return self.create(io, node, collected.written(), replace);
+        return self.create(io, node, collected.written(), sync);
     }
 
     /// Overwrite bytes at `offset`, extending the asset if the write runs past the
@@ -179,7 +178,9 @@ pub const MemoryBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    /// - `sync`: Ignored, as on `create`.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
+        _ = sync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -212,7 +213,9 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+    /// - `sync`: Ignored, as on `create`.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+        _ = sync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -229,7 +232,9 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+    /// - `sync`: Ignored, as on `create`.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
+        _ = sync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -454,13 +459,13 @@ test "memory backend populates node attributes on every write" {
     var node = try mod.Node.init(allocator, "memory:///attrs.json");
     defer node.deinit();
 
-    try backend.create(io, &node, "{}", true);
+    try backend.create(io, &node, "{}", false);
     try std.testing.expectEqual(@as(?u64, 2), node.size);
     try std.testing.expectEqualStrings("application/json", node.content_type.?);
     const first_etag = try allocator.dupe(u8, node.etag.?);
     defer allocator.free(first_etag);
 
-    try backend.append(io, &node, "  ");
+    try backend.append(io, &node, "  ", false);
     try std.testing.expectEqual(@as(?u64, 4), node.size);
     // The etag must move on every mutation, or change detection is a lie.
     try std.testing.expect(!std.mem.eql(u8, first_etag, node.etag.?));
@@ -475,10 +480,10 @@ test "memory backend keeps creation time across overwrites" {
     var node = try mod.Node.init(allocator, "memory:///stable.bin");
     defer node.deinit();
 
-    try backend.create(io, &node, "one", true);
+    try backend.create(io, &node, "one", false);
     const created = node.created.?;
 
-    try backend.create(io, &node, "two", true);
+    try backend.create(io, &node, "two", false);
     try std.testing.expectEqual(created, node.created.?);
 }
 
@@ -494,7 +499,7 @@ test "memory backend never evicts" {
         const url = try std.fmt.bufPrint(&buffer, "memory:///bulk/{d}.bin", .{index});
         var node = try mod.Node.init(allocator, url);
         defer node.deinit();
-        try backend.create(io, &node, "x", true);
+        try backend.create(io, &node, "x", false);
     }
 
     var root = try mod.Node.init(allocator, "memory:///bulk/");

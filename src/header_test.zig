@@ -35,6 +35,7 @@ test "header error codes match the exported enum" {
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.cancelled), c.INFERISE_STORAGE_CANCELLED);
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.outOfMemory), c.INFERISE_STORAGE_OUT_OF_MEMORY);
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.invalidState), c.INFERISE_STORAGE_INVALID_STATE);
+    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.notDurable), c.INFERISE_STORAGE_NOT_DURABLE);
 }
 
 test "header log levels match the exported enum" {
@@ -72,16 +73,16 @@ test "header struct fields sit at the same offsets" {
         @offsetOf(c.inferise_storage_attributes, "modified"),
     );
     try std.testing.expectEqual(
-        @offsetOf(mod.ffi.WriteRequest, "replace"),
-        @offsetOf(c.inferise_storage_write_request, "replace"),
-    );
-    try std.testing.expectEqual(
         @offsetOf(mod.ffi.WriteRequest, "content_type"),
         @offsetOf(c.inferise_storage_write_request, "content_type"),
     );
     try std.testing.expectEqual(
         @offsetOf(mod.ffi.WriteRequest, "limit"),
         @offsetOf(c.inferise_storage_write_request, "limit"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(mod.ffi.WriteRequest, "sync"),
+        @offsetOf(c.inferise_storage_write_request, "sync"),
     );
 }
 
@@ -128,9 +129,9 @@ test "c surface round-trips a memory asset" {
         .offset = 0,
         .limit = 0,
         .has_limit = false,
-        .replace = true,
         .content_type = "text/plain",
         .options = null,
+        .sync = true,
     };
     try std.testing.expectEqual(
         c.INFERISE_STORAGE_OK,

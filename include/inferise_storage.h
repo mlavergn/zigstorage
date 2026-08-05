@@ -53,7 +53,13 @@ typedef enum {
     INFERISE_STORAGE_CANCELLED = 10,
     INFERISE_STORAGE_OUT_OF_MEMORY = 11,
     /* Not initialised, or a required argument was null. */
-    INFERISE_STORAGE_INVALID_STATE = 12
+    INFERISE_STORAGE_INVALID_STATE = 12,
+    /*
+     * A `sync` request could not be honoured. Whether the asset changed depends
+     * on the operation: create leaves the previous contents in place, while the
+     * in-place mutations have already landed and are visible.
+     */
+    INFERISE_STORAGE_NOT_DURABLE = 13
 } inferise_storage_error;
 
 /* -------------------------------------------------------------------------- */
@@ -132,11 +138,15 @@ typedef struct {
     uint64_t limit;
     /* false means "all of `bytes`". */
     bool has_limit;
-    /* create only: when false, an existing asset yields ALREADY_EXISTS. */
-    bool replace;
     /* create only: content type to record, or null to infer it from the URL. */
     const char *content_type;
     const inferise_storage_options *options;
+    /*
+     * Whether the bytes must reach the storage medium before the callback
+     * reports success. A failed sync yields NOT_DURABLE. False is the default a
+     * zeroed struct gets, and matches the behaviour before 1.2.0.
+     */
+    bool sync;
 } inferise_storage_write_request;
 
 /*
@@ -244,6 +254,7 @@ inferise_storage_error inferise_storage_append(inferise_storage_node *node,
 
 inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
                                                  uint64_t length,
+                                                 bool sync,
                                                  const inferise_storage_options *options,
                                                  void *context,
                                                  inferise_storage_completion completion);

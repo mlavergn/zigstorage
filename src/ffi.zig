@@ -26,6 +26,10 @@ pub const ErrorCode = enum(c_int) {
     outOfMemory = 11,
     /// The library was not initialised, or a handle was null.
     invalidState = 12,
+    /// A `sync` request could not be honoured. Whether the asset changed depends
+    /// on the operation: `create` leaves the previous contents in place, while the
+    /// in-place mutations have already landed.
+    notDurable = 13,
 
     /// The code a C caller sees for `err`.
     ///
@@ -44,6 +48,7 @@ pub const ErrorCode = enum(c_int) {
             mod.StorageError.Permanent => .permanent,
             mod.StorageError.Cancelled => .cancelled,
             mod.StorageError.OutOfMemory => .outOfMemory,
+            mod.StorageError.NotDurable => .notDurable,
         };
     }
 };
@@ -353,8 +358,7 @@ export fn inferise_storage_read(handle: ?*NodeHandle, request: ?*const ReadReque
 /// Write an asset whole.
 ///
 /// - `handle`: The node the operation runs against.
-/// - `request`: The bytes to store, whether to replace, the content type, and any
-///   per-call overrides.
+/// - `request`: The bytes to store, the content type, and any per-call overrides.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
@@ -372,7 +376,7 @@ export fn inferise_storage_create(handle: ?*NodeHandle, request: ?*const WriteRe
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("create", .{ payload, parameters.replace }, Bridge.empty);
+    call.submit("create", .{ payload, parameters.sync }, Bridge.empty);
     return .ok;
 }
 
@@ -391,7 +395,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("write", .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
+    call.submit("write", .{ payload, parameters.offset, parameters.writeLength(), parameters.sync }, Bridge.empty);
     return .ok;
 }
 
@@ -409,7 +413,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("append", .{payload}, Bridge.empty);
+    call.submit("append", .{ payload, parameters.sync }, Bridge.empty);
     return .ok;
 }
 
@@ -417,13 +421,15 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
 ///
 /// - `handle`: The node the operation runs against.
 /// - `length`: The size to shrink to.
+/// - `sync`: Whether the new size must reach the storage medium before the
+///   callback reports success.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, sync: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
-    call.submit("truncate", .{length}, Bridge.empty);
+    call.submit("truncate", .{ length, sync }, Bridge.empty);
     return .ok;
 }
 
@@ -579,10 +585,13 @@ pub const WriteRequest = extern struct {
     /// How many bytes of `bytes` to lay down; `has_limit` false means all of them.
     limit: u64 = 0,
     has_limit: bool = false,
-    replace: bool = true,
     /// `create` only: the content type to record, or null to infer it from the URL.
     content_type: ?[*:0]const u8 = null,
     options: ?*const Options = null,
+    /// Whether the bytes must reach the storage medium before the callback
+    /// reports success. False keeps the pre-1.2.0 behaviour, so a zeroed struct
+    /// behaves as it always did.
+    sync: bool = false,
 
     /// The bytes this request carries.
     /// - Returns: The bytes the request carries, empty when it carries none.
@@ -717,7 +726,7 @@ const CallContext = struct {
     /// - `current`: The process-global runtime.
     /// - `completion`: Invoked exactly once when the operation finishes.
     /// - `user`: The caller's opaque context.
-    /// - `options`: The bytes to store, and whether to replace an existing asset.
+    /// - `options`: Per-call overrides, or null for the process defaults.
     /// - Returns: The context, or null when allocation fails.
     fn create(current: *Runtime, completion: Completion, user: ?*anyopaque, options: ?*const Options) ?*Self {
         const allocator = current.allocator();
@@ -937,7 +946,7 @@ test "ffi error codes cover the whole storage error set" {
         const err = @field(mod.StorageError, field.name);
         try std.testing.expect(ErrorCode.from(err) != .ok);
     }
-    try std.testing.expectEqual(11, fields.len);
+    try std.testing.expectEqual(12, fields.len);
 }
 
 test "ffi read request maps onto a range" {

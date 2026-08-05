@@ -41,6 +41,10 @@ public enum StorageJSONFormat {
     }
 
     /// Encode `value` as the node's whole body. Returns whether the write landed.
+    ///
+    /// The write is always durable: a JSON asset is configuration a caller expects
+    /// to survive a crash, and there is no opt-out because a half-written config
+    /// file is exactly the failure this layer exists to prevent.
     /// - Parameters:
     ///   - value: The value to encode.
     ///   - to: The asset to write.
@@ -49,7 +53,7 @@ public enum StorageJSONFormat {
     public static func save<T: Encodable>(_ value: T, to node: StorageNode) async -> Bool {
         do {
             let data: Data = try Self.encoder.encode(value)
-            try await node.create(data: data)
+            try await node.create(data: data, sync: true)
             return true
         } catch {
             jsonLog.debug("save \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")
@@ -78,7 +82,8 @@ public enum StorageJSONFormat {
     /// Set top-level `key`, preserving every sibling key, and write the object back.
     ///
     /// Lets several stores share one file, each owning one top-level key.
-    /// Last-write-wins: atomicity belongs to the backend, not to this layer.
+    /// Last-write-wins: atomicity and durability both belong to the backend, not to
+    /// this layer. As with `save`, the write is always durable.
     /// - Parameters:
     ///   - value: The value to encode.
     ///   - forKey: The top-level key to set.
@@ -98,7 +103,7 @@ public enum StorageJSONFormat {
         }
 
         do {
-            try await node.create(data: data)
+            try await node.create(data: data, sync: true)
             return true
         } catch {
             jsonLog.debug("updateKey write \(key, privacy: .public) in \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")

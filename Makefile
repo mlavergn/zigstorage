@@ -145,6 +145,7 @@ lint: lint-zig lint-swift
 
 # Lint the Zig sources. Warnings are errors, and zlint only sees tracked files.
 lint-zig:
+	./zlintpre **.zig
 	$(ZLINT) --deny-warnings
 
 # Lint the Swift sources. --strict promotes warnings to errors.
