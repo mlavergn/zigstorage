@@ -125,34 +125,38 @@ pub const MemoryBackend = struct {
         };
     }
 
-    /// Store `options.bytes` at the address, replacing any existing asset unless
-    /// `options.replace` is false. Populates the node's attributes in place.
+    /// Store `bytes` at the address, replacing any existing asset unless `replace`
+    /// is false. Populates the node's attributes in place.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `options`: The bytes to store, and whether to replace an existing asset.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to store.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
 
         if (self.cache.getPtr(node.url)) |existing| {
-            if (!options.replace) return mod.StorageError.AlreadyExists;
+            if (!replace) return mod.StorageError.AlreadyExists;
             existing.data.clearRetainingCapacity();
-            try existing.data.appendSlice(self.allocator, options.bytes);
+            try existing.data.appendSlice(self.allocator, bytes);
             try self.refresh(io, node, existing);
             return;
         }
-        try self.insert(io, node, options.bytes);
+        try self.insert(io, node, bytes);
     }
 
     /// Write the asset whole from a stream.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `source`: The stream to drain, and whether to replace an existing asset.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
+    /// - `reader`: Where the contents come from; drained to end of stream.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         // Drained before the lock is taken: a lock is never held across an `Io`
@@ -160,27 +164,29 @@ pub const MemoryBackend = struct {
 
         var collected: std.Io.Writer.Allocating = .init(self.allocator);
         defer collected.deinit();
-        _ = source.reader.streamRemaining(&collected.writer) catch |err| {
+        _ = reader.streamRemaining(&collected.writer) catch |err| {
             log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
             return mod.StorageError.Permanent;
         };
-        return self.create(io, node, .{ .bytes = collected.written(), .replace = source.replace });
+        return self.create(io, node, collected.written(), replace);
     }
 
-    /// Overwrite bytes at `options.offset`, extending the asset if the write runs
-    /// past the end. The asset must exist, and the offset must be within it.
+    /// Overwrite bytes at `offset`, extending the asset if the write runs past the
+    /// end. The asset must exist, and the offset must be within it.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to overwrite.
-    /// - `options`: The bytes to lay down, where, and how much of them.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to lay down.
+    /// - `offset`: Where the overwrite starts.
+    /// - `length`: How much of `bytes` to use.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
 
         const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
-        const start: usize = @intCast(options.offset);
+        const start: usize = @intCast(offset);
         if (start > entry.data.items.len) {
             log.debug("{s}:{d} :: write offset {d} beyond end {d}", .{
                 @src().file, @src().line, start, entry.data.items.len,
@@ -188,12 +194,16 @@ pub const MemoryBackend = struct {
             return mod.StorageError.Permanent;
         }
 
-        const count: usize = @intCast(options.count());
+        // A cap larger than the buffer writes the buffer, not past its end.
+        const count: usize = switch (length) {
+            .unlimited => bytes.len,
+            .bytes => |wanted| @intCast(@min(wanted, bytes.len)),
+        };
         const end = start + count;
         if (end > entry.data.items.len) {
             try entry.data.resize(self.allocator, end);
         }
-        @memcpy(entry.data.items[start..end], options.bytes[0..count]);
+        @memcpy(entry.data.items[start..end], bytes[0..count]);
         try self.refresh(io, node, entry);
     }
 
@@ -444,7 +454,7 @@ test "memory backend populates node attributes on every write" {
     var node = try mod.Node.init(allocator, "memory:///attrs.json");
     defer node.deinit();
 
-    try backend.create(io, &node, .{ .bytes = "{}" });
+    try backend.create(io, &node, "{}", true);
     try std.testing.expectEqual(@as(?u64, 2), node.size);
     try std.testing.expectEqualStrings("application/json", node.content_type.?);
     const first_etag = try allocator.dupe(u8, node.etag.?);
@@ -465,10 +475,10 @@ test "memory backend keeps creation time across overwrites" {
     var node = try mod.Node.init(allocator, "memory:///stable.bin");
     defer node.deinit();
 
-    try backend.create(io, &node, .{ .bytes = "one" });
+    try backend.create(io, &node, "one", true);
     const created = node.created.?;
 
-    try backend.create(io, &node, .{ .bytes = "two" });
+    try backend.create(io, &node, "two", true);
     try std.testing.expectEqual(created, node.created.?);
 }
 
@@ -484,7 +494,7 @@ test "memory backend never evicts" {
         const url = try std.fmt.bufPrint(&buffer, "memory:///bulk/{d}.bin", .{index});
         var node = try mod.Node.init(allocator, url);
         defer node.deinit();
-        try backend.create(io, &node, .{ .bytes = "x" });
+        try backend.create(io, &node, "x", true);
     }
 
     var root = try mod.Node.init(allocator, "memory:///bulk/");

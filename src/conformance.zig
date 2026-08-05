@@ -80,6 +80,9 @@ pub const Conformance = struct {
             prefix: []const u8,
 
             /// Address `name` beneath the prefix. The caller deinits.
+            ///
+            /// - `name`: The asset's name within the case's prefix.
+            /// - Returns: A node addressing it; the caller must deinit it.
             fn node(self: Case, name: []const u8) !mod.Node {
                 const url = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.prefix, name });
                 defer self.allocator.free(url);
@@ -87,18 +90,27 @@ pub const Conformance = struct {
             }
 
             /// Create `name` holding `bytes`, ready for a case to operate on.
+            ///
+            /// - `name`: The asset's name within the case's prefix.
+            /// - `bytes`: The contents to store.
+            /// - Returns: A node addressing the stored asset; the caller must
+            ///   deinit it.
             fn seed(self: Case, name: []const u8, bytes: []const u8) !mod.Node {
                 var asset = try self.node(name);
                 errdefer asset.deinit();
-                try self.backend.create(self.io, &asset, .{ .bytes = bytes });
+                try self.backend.create(self.io, &asset, bytes, true);
                 return asset;
             }
 
-            /// Read the whole asset, freeing is the caller's job.
+            /// Read the whole asset.
+            ///
+            /// - `asset`: The asset to read.
+            /// - Returns: Its bytes, owned by the caller.
             fn readAll(self: Case, asset: *mod.Node) ![]u8 {
                 return self.backend.read(self.io, asset, .all);
             }
 
+            /// Bytes stored by `create` come back byte-for-byte from `read`.
             fn createAndRead(self: Case) !void {
                 var asset = try self.seed("round-trip.bin", Self.payload);
                 defer asset.deinit();
@@ -108,13 +120,15 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings(Self.payload, bytes);
             }
 
+            /// A non-replacing `create` over an existing asset fails with `AlreadyExists`
+            /// and leaves the original contents intact.
             fn createRejectsExistingWhenNotReplacing(self: Case) !void {
                 var asset = try self.seed("no-replace.bin", "first");
                 defer asset.deinit();
 
                 try std.testing.expectError(
                     mod.StorageError.AlreadyExists,
-                    self.backend.create(self.io, &asset, .{ .bytes = "second", .replace = false }),
+                    self.backend.create(self.io, &asset, "second", false),
                 );
 
                 // The original must survive the rejected write.
@@ -123,28 +137,32 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("first", bytes);
             }
 
+            /// A replacing `create` over an existing asset substitutes the new contents.
             fn createReplacesByDefault(self: Case) !void {
                 var asset = try self.seed("replace.bin", "first");
                 defer asset.deinit();
 
-                try self.backend.create(self.io, &asset, .{ .bytes = "second" });
+                try self.backend.create(self.io, &asset, "second", true);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("second", bytes);
             }
 
+            /// `createFrom` stores everything the reader yields, to end of stream.
             fn createFromDrainsAReader(self: Case) !void {
                 var asset = try self.node("create-from.bin");
                 defer asset.deinit();
 
                 var reader: std.Io.Reader = .fixed(Self.payload);
-                try self.backend.createFrom(self.io, &asset, .{ .reader = &reader });
+                try self.backend.createFrom(self.io, &asset, &reader, true);
 
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings(Self.payload, bytes);
             }
 
+            /// A non-replacing `createFrom` over an existing asset fails with
+            /// `AlreadyExists` and leaves the original contents intact.
             fn createFromRejectsExistingWhenNotReplacing(self: Case) !void {
                 var asset = try self.seed("create-from-existing.bin", "first");
                 defer asset.deinit();
@@ -152,7 +170,7 @@ pub const Conformance = struct {
                 var reader: std.Io.Reader = .fixed("second");
                 try std.testing.expectError(
                     mod.StorageError.AlreadyExists,
-                    self.backend.createFrom(self.io, &asset, .{ .reader = &reader, .replace = false }),
+                    self.backend.createFrom(self.io, &asset, &reader, false),
                 );
 
                 const bytes = try self.readAll(&asset);
@@ -160,6 +178,7 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("first", bytes);
             }
 
+            /// Reading an asset that was never stored fails with `NotFound`.
             fn readMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("absent.bin");
                 defer asset.deinit();
@@ -170,6 +189,8 @@ pub const Conformance = struct {
                 );
             }
 
+            /// A ranged read hands back a zero-based slice, not one carrying the
+            /// source's indices.
             fn readSliceIsRebased(self: Case) !void {
                 var asset = try self.seed("slice.bin", Self.payload);
                 defer asset.deinit();
@@ -184,6 +205,7 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("3456", bytes);
             }
 
+            /// A read starting past the end yields no bytes rather than failing.
             fn readPastEndIsEmpty(self: Case) !void {
                 var asset = try self.seed("past-end.bin", Self.payload);
                 defer asset.deinit();
@@ -193,6 +215,7 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(0, bytes.len);
             }
 
+            /// `streamTo` writes the same bytes a ranged `read` would return.
             fn streamMatchesRead(self: Case) !void {
                 var asset = try self.seed("stream.bin", Self.payload);
                 defer asset.deinit();
@@ -206,36 +229,41 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("234", sink.written());
             }
 
+            /// Writing to an asset that does not exist fails with `NotFound` — a write
+            /// never creates.
             fn writeRequiresExisting(self: Case) !void {
                 var asset = try self.node("write-missing.bin");
                 defer asset.deinit();
 
                 try std.testing.expectError(
                     mod.StorageError.NotFound,
-                    self.backend.write(self.io, &asset, .{ .bytes = "x" }),
+                    self.backend.write(self.io, &asset, "x", 0, .unlimited),
                 );
             }
 
+            /// A write within the asset replaces those bytes and leaves the rest alone.
             fn writeOverwritesInPlace(self: Case) !void {
                 var asset = try self.seed("write-inplace.bin", Self.payload);
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, .{ .bytes = "AB", .offset = 4 });
+                try self.backend.write(self.io, &asset, "AB", 4, .unlimited);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("0123AB6789", bytes);
             }
 
+            /// A write running past the end extends the asset rather than truncating at it.
             fn writeExtendsContiguously(self: Case) !void {
                 var asset = try self.seed("write-extend.bin", "0123");
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, .{ .bytes = "ABCD", .offset = 2 });
+                try self.backend.write(self.io, &asset, "ABCD", 2, .unlimited);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("01ABCD", bytes);
             }
 
+            /// A write starting past the end fails rather than leaving a sparse hole.
             fn writeBeyondEndFails(self: Case) !void {
                 var asset = try self.seed("write-hole.bin", "0123");
                 defer asset.deinit();
@@ -243,24 +271,22 @@ pub const Conformance = struct {
                 // No sparse holes: an offset past the end is an error, not a gap.
                 try std.testing.expectError(
                     mod.StorageError.Permanent,
-                    self.backend.write(self.io, &asset, .{ .bytes = "X", .offset = 99 }),
+                    self.backend.write(self.io, &asset, "X", 99, .unlimited),
                 );
             }
 
+            /// A length cap bounds how much of the buffer a write lays down.
             fn writeHonoursLengthCap(self: Case) !void {
                 var asset = try self.seed("write-cap.bin", Self.payload);
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, .{
-                    .bytes = "ABCDEF",
-                    .offset = 0,
-                    .length = .{ .bytes = 2 },
-                });
+                try self.backend.write(self.io, &asset, "ABCDEF", 0, .{ .bytes = 2 });
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("AB23456789", bytes);
             }
 
+            /// Appending to an asset that does not exist fails with `NotFound`.
             fn appendRequiresExisting(self: Case) !void {
                 var asset = try self.node("append-missing.bin");
                 defer asset.deinit();
@@ -271,6 +297,7 @@ pub const Conformance = struct {
                 );
             }
 
+            /// An append adds to the end and preserves what was already there.
             fn appendExtends(self: Case) !void {
                 var asset = try self.seed("append.bin", "abc");
                 defer asset.deinit();
@@ -281,6 +308,7 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("abcdef", bytes);
             }
 
+            /// Truncating to a smaller length discards the bytes beyond it.
             fn truncateShrinks(self: Case) !void {
                 var asset = try self.seed("truncate.bin", Self.payload);
                 defer asset.deinit();
@@ -291,6 +319,8 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("0123", bytes);
             }
 
+            /// Truncating to a length at or past the size is a no-op, never a
+            /// zero-extension.
             fn truncateNeverExtends(self: Case) !void {
                 var asset = try self.seed("truncate-noop.bin", "abc");
                 defer asset.deinit();
@@ -303,6 +333,7 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("abc", bytes);
             }
 
+            /// Truncating an asset that does not exist fails with `NotFound`.
             fn truncateRequiresExisting(self: Case) !void {
                 var asset = try self.node("truncate-missing.bin");
                 defer asset.deinit();
@@ -313,6 +344,7 @@ pub const Conformance = struct {
                 );
             }
 
+            /// A removed asset is no longer readable.
             fn removeDeletes(self: Case) !void {
                 var asset = try self.seed("remove.bin", "gone");
                 defer asset.deinit();
@@ -324,6 +356,7 @@ pub const Conformance = struct {
                 );
             }
 
+            /// Removing an asset that does not exist fails with `NotFound`.
             fn removeMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("remove-missing.bin");
                 defer asset.deinit();
@@ -334,6 +367,7 @@ pub const Conformance = struct {
                 );
             }
 
+            /// `exists` distinguishes a stored asset from one that was never stored.
             fn existsReportsPresence(self: Case) !void {
                 var absent = try self.node("exists-absent.bin");
                 defer absent.deinit();
@@ -344,6 +378,7 @@ pub const Conformance = struct {
                 try std.testing.expect(try self.backend.exists(self.io, &present));
             }
 
+            /// `fetchAttributes` fills in the size and modification time in place.
             fn fetchAttributesPopulatesSize(self: Case) !void {
                 var asset = try self.seed("attrs.bin", Self.payload);
                 defer asset.deinit();
@@ -356,6 +391,7 @@ pub const Conformance = struct {
                 try std.testing.expect(asset.modified != null);
             }
 
+            /// Fetching attributes for an asset that does not exist fails with `NotFound`.
             fn fetchAttributesMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("attrs-missing.bin");
                 defer asset.deinit();
@@ -366,6 +402,7 @@ pub const Conformance = struct {
                 );
             }
 
+            /// Enumeration is recursive: it yields nested assets, not just direct children.
             fn enumerateFindsAssetsUnderPrefix(self: Case) !void {
                 var first = try self.seed("walk/one.bin", "1");
                 defer first.deinit();
@@ -388,6 +425,8 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(2, seen);
             }
 
+            /// Enumeration matches on the path separator, so a sibling sharing a name
+            /// prefix is not treated as being inside the directory.
             fn enumerateDoesNotMatchSiblingNamePrefix(self: Case) !void {
                 var inside = try self.seed("pre/inside.bin", "in");
                 defer inside.deinit();
@@ -410,6 +449,8 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(1, seen);
             }
 
+            /// An address ending in a separator names a directory and is rejected by the
+            /// asset operations.
             fn directoryAddressIsRejected(self: Case) !void {
                 var directory = try self.node("a-directory/");
                 defer directory.deinit();
@@ -420,7 +461,7 @@ pub const Conformance = struct {
                 );
                 try std.testing.expectError(
                     mod.StorageError.NotADirectory,
-                    self.backend.create(self.io, &directory, .{ .bytes = "x" }),
+                    self.backend.create(self.io, &directory, "x", true),
                 );
             }
         };

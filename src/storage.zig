@@ -100,39 +100,46 @@ pub const Storage = struct {
     /// Write an asset whole.
     ///
     /// - `node`: The asset to write.
-    /// - `options`: The bytes to store, and whether to replace an existing asset.
-    pub fn create(self: *Self, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to store.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn create(self: *Self, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.create(self.io, node, options),
-            .memory => |backend| backend.create(self.io, node, options),
-            .container => |backend| backend.create(self.io, node, options),
-            .bundle => |backend| backend.create(self.io, node, options),
+            .file => |backend| backend.create(self.io, node, bytes, replace),
+            .memory => |backend| backend.create(self.io, node, bytes, replace),
+            .container => |backend| backend.create(self.io, node, bytes, replace),
+            .bundle => |backend| backend.create(self.io, node, bytes, replace),
         };
     }
 
     /// Write an asset whole by draining a reader.
     ///
     /// - `node`: The asset to write.
-    /// - `source`: The stream to drain, and whether to replace an existing asset.
-    pub fn createFrom(self: *Self, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
+    /// - `reader`: Where the contents come from; drained to end of stream.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn createFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.createFrom(self.io, node, source),
-            .memory => |backend| backend.createFrom(self.io, node, source),
-            .container => |backend| backend.createFrom(self.io, node, source),
-            .bundle => |backend| backend.createFrom(self.io, node, source),
+            .file => |backend| backend.createFrom(self.io, node, reader, replace),
+            .memory => |backend| backend.createFrom(self.io, node, reader, replace),
+            .container => |backend| backend.createFrom(self.io, node, reader, replace),
+            .bundle => |backend| backend.createFrom(self.io, node, reader, replace),
         };
     }
 
     /// Overwrite part of an asset that must already exist.
     ///
     /// - `node`: The asset to overwrite.
-    /// - `options`: The bytes to lay down, where, and how much of them.
-    pub fn write(self: *Self, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to lay down.
+    /// - `offset`: Where the overwrite starts. Must be within the asset —
+    ///   writing past the end fails rather than leaving a hole.
+    /// - `length`: How much of `bytes` to use.
+    pub fn write(self: *Self, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
         return switch (try self.backendFor(node)) {
-            .file => |backend| backend.write(self.io, node, options),
-            .memory => |backend| backend.write(self.io, node, options),
-            .container => |backend| backend.write(self.io, node, options),
-            .bundle => |backend| backend.write(self.io, node, options),
+            .file => |backend| backend.write(self.io, node, bytes, offset, length),
+            .memory => |backend| backend.write(self.io, node, bytes, offset, length),
+            .container => |backend| backend.write(self.io, node, bytes, offset, length),
+            .bundle => |backend| backend.write(self.io, node, bytes, offset, length),
         };
     }
 
@@ -246,7 +253,7 @@ test "storage routes memory addresses to the memory backend" {
     var node = try storage.url("memory:///routed.json");
     defer node.deinit();
 
-    try storage.create(&node, .{ .bytes = "{}" });
+    try storage.create(&node, "{}", true);
     const bytes = try storage.read(&node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("{}", bytes);
@@ -274,7 +281,7 @@ test "storage rejects mutations through bundle addresses" {
     defer bundle.deinit();
     try std.testing.expectError(
         mod.StorageError.Unsupported,
-        storage.create(&bundle, .{ .bytes = "x" }),
+        storage.create(&bundle, "x", true),
     );
 }
 
@@ -312,7 +319,7 @@ test "storage routes file addresses to the file backend" {
     var node = try storage.url(url);
     defer node.deinit();
 
-    try storage.create(&node, .{ .bytes = "{}" });
+    try storage.create(&node, "{}", true);
     const bytes = try storage.read(&node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("{}", bytes);
@@ -325,11 +332,11 @@ test "storage enumerates through the iterator union" {
 
     var first = try storage.url("memory:///tree/a.bin");
     defer first.deinit();
-    try storage.create(&first, .{ .bytes = "a" });
+    try storage.create(&first, "a", true);
 
     var second = try storage.url("memory:///tree/deep/b.bin");
     defer second.deinit();
-    try storage.create(&second, .{ .bytes = "b" });
+    try storage.create(&second, "b", true);
 
     var directory = try storage.url("memory:///tree/");
     defer directory.deinit();
@@ -350,7 +357,7 @@ test "storage nodes outlive individual operations" {
     var node = try storage.url("memory:///reused.bin");
     defer node.deinit();
 
-    try storage.create(&node, .{ .bytes = "one" });
+    try storage.create(&node, "one", true);
     try storage.append(&node, "two");
     try storage.truncate(&node, 4);
 

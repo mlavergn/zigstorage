@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
     var node = try storage.url("memory:///demo/greeting.txt");
     defer node.deinit();
 
-    try storage.create(&node, .{ .bytes = "hello" });
+    try storage.create(&node, "hello", true);
     try storage.append(&node, ", storage");
     try storage.fetchAttributes(&node);
 

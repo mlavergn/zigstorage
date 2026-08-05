@@ -28,8 +28,6 @@ pub const Conformance = @import("conformance.zig").Conformance;
 pub const FileBackend = @import("file_backend.zig").FileBackend;
 pub const FileIterator = @import("file_iterator.zig").FileIterator;
 pub const ContainerBackend = @import("container_backend.zig").ContainerBackend;
-pub const CreateOptions = @import("create_options.zig").CreateOptions;
-pub const CreateSource = @import("create_source.zig").CreateSource;
 /// The C-FFI surface. Referenced in a `comptime` block below so its `export fn`
 /// declarations are analysed and emitted into the static library — an imported
 /// file's decls are otherwise lazy, which silently produces a library with no
@@ -45,7 +43,6 @@ pub const MemoryIterator = @import("memory_iterator.zig").MemoryIterator;
 pub const Mime = @import("mime.zig").Mime;
 pub const Range = @import("range.zig").Range;
 pub const RangeLength = @import("range.zig").RangeLength;
-pub const WriteOptions = @import("write_options.zig").WriteOptions;
 pub const Node = @import("node.zig").Node;
 pub const Scheme = @import("scheme.zig").Scheme;
 pub const Storage = @import("storage.zig").Storage;

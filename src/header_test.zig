@@ -101,6 +101,7 @@ const Capture = struct {
     /// Record one completion for the test to assert on.
     ///
     /// - `context`: The caller's opaque context, passed back untouched.
+    /// - `result`: The outcome to record.
     fn receive(context: ?*anyopaque, result: ?*const c.inferise_storage_result) callconv(.c) void {
         const self: *Self = @ptrCast(@alignCast(context.?));
         self.called = true;

@@ -166,6 +166,9 @@ const IteratorHandle = mod.StorageIterator;
 // Lifecycle
 
 /// Initialise the library. Idempotent; returns `ok` if already initialised.
+///
+/// - `options`: Process-wide defaults, or null to take the built-in ones.
+/// - Returns: `ok` on success or when already initialised, `outOfMemory` otherwise.
 export fn inferise_storage_init(options: ?*const Options) ErrorCode {
     lockRuntime();
     defer unlockRuntime();
@@ -215,11 +218,16 @@ export fn inferise_storage_deinit() void {
 }
 
 /// The package version, as a static NUL-terminated string.
+///
+/// - Returns: The version text, owned by the library and valid for its lifetime.
 export fn inferise_storage_version() [*:0]const u8 {
     return mod.Version.c_string.ptr;
 }
 
 /// Release bytes handed out by a `read` completion.
+///
+/// - `bytes`: The buffer a completion handed out, or null to do nothing.
+/// - `length`: How many bytes it holds.
 export fn inferise_storage_free(bytes: ?[*]const u8, length: usize) void {
     const pointer = bytes orelse return;
     const allocator = std.heap.smp_allocator;
@@ -232,11 +240,15 @@ export fn inferise_storage_free(bytes: ?[*]const u8, length: usize) void {
 /// Install a diagnostics callback, or pass null to return to stderr.
 ///
 /// The message and scope are borrowed for the duration of the call only.
+///
+/// - `callback`: The sink diagnostics are delivered to, or null for stderr.
 export fn inferise_storage_set_log_callback(callback: ?mod.LogCallback) void {
     mod.Logger.setCallback(callback);
 }
 
 /// Set the minimum severity that reaches the callback.
+///
+/// - `level`: The lowest severity that is still delivered.
 export fn inferise_storage_set_log_level(level: mod.LogLevel) void {
     mod.Logger.setLevel(level);
 }
@@ -245,6 +257,10 @@ export fn inferise_storage_set_log_level(level: mod.LogLevel) void {
 // Nodes
 
 /// Address `url`, returning a node handle, or null when the URL is malformed.
+///
+/// - `url`: The URL to address, NUL-terminated.
+/// - Returns: A handle the caller must free, or null when the URL is malformed
+///   or the library is uninitialised.
 export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
     const current = runtime orelse return null;
     const text = url orelse return null;
@@ -258,6 +274,9 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
     return node;
 }
 
+/// Release a node handle. Null is accepted and does nothing.
+///
+/// - `handle`: The node to release.
 export fn inferise_storage_node_free(handle: ?*NodeHandle) void {
     const node = handle orelse return;
     const current = runtime orelse return;
@@ -266,6 +285,10 @@ export fn inferise_storage_node_free(handle: ?*NodeHandle) void {
 }
 
 /// The node's URL, borrowed for the node's lifetime.
+///
+/// - `handle`: The node whose URL is wanted.
+/// - `length`: Set to the URL's byte count, or null when the caller does not want it.
+/// - Returns: The URL bytes, or null when the handle is null.
 export fn inferise_storage_node_url(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     if (length) |out| out.* = node.url.len;
@@ -273,6 +296,10 @@ export fn inferise_storage_node_url(handle: ?*NodeHandle, length: ?*usize) ?[*]c
 }
 
 /// Copy the node's currently-known attributes into `out`.
+///
+/// - `handle`: The node whose attributes are wanted.
+/// - `out`: Where the attributes are written.
+/// - Returns: `ok`, or `invalidState` when either argument is null.
 export fn inferise_storage_node_attributes(handle: ?*NodeHandle, out: ?*Attributes) ErrorCode {
     const node = handle orelse return .invalidState;
     const attributes = out orelse return .invalidState;
@@ -309,24 +336,29 @@ export fn inferise_storage_node_attributes(handle: ?*NodeHandle, out: ?*Attribut
 // The node, any byte buffer, and the context must all stay valid until the
 // callback runs.
 
-export fn inferise_storage_read(
-    handle: ?*NodeHandle,
-    request: ?*const ReadRequest,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Read an asset, delivering its bytes to the completion.
+///
+/// - `handle`: The node the operation runs against.
+/// - `request`: The byte range to read, and any per-call overrides.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_read(handle: ?*NodeHandle, request: ?*const ReadRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
     call.submit("read", .{parameters.range()}, Bridge.bytes);
     return .ok;
 }
 
-export fn inferise_storage_create(
-    handle: ?*NodeHandle,
-    request: ?*const WriteRequest,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Write an asset whole.
+///
+/// - `handle`: The node the operation runs against.
+/// - `request`: The bytes to store, whether to replace, the content type, and any
+///   per-call overrides.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_create(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const node = handle orelse return .invalidState;
     // Record the caller's content type before submitting: the backend reads it
@@ -340,32 +372,37 @@ export fn inferise_storage_create(
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("create", .{mod.CreateOptions{ .bytes = payload, .replace = parameters.replace }}, Bridge.empty);
+    call.submit("create", .{ payload, parameters.replace }, Bridge.empty);
     return .ok;
 }
 
-export fn inferise_storage_write(
-    handle: ?*NodeHandle,
-    request: ?*const WriteRequest,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Overwrite part of an asset that must already exist.
+///
+/// - `handle`: The node the operation runs against.
+/// - `request`: The bytes to lay down, where to start, how much of them to use,
+///   and any per-call overrides.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
     const payload = call.context.adopt(parameters.slice()) orelse {
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("write", .{mod.WriteOptions{ .bytes = payload, .offset = parameters.offset, .length = parameters.writeLength() }}, Bridge.empty);
+    call.submit("write", .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
     return .ok;
 }
 
-export fn inferise_storage_append(
-    handle: ?*NodeHandle,
-    request: ?*const WriteRequest,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Append to an asset that must already exist.
+///
+/// - `handle`: The node the operation runs against.
+/// - `request`: The bytes to append, and any per-call overrides.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
     const payload = call.context.adopt(parameters.slice()) orelse {
@@ -376,46 +413,54 @@ export fn inferise_storage_append(
     return .ok;
 }
 
-export fn inferise_storage_truncate(
-    handle: ?*NodeHandle,
-    length: u64,
-    options: ?*const Options,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Shrink an asset. Never extends.
+///
+/// - `handle`: The node the operation runs against.
+/// - `length`: The size to shrink to.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
     call.submit("truncate", .{length}, Bridge.empty);
     return .ok;
 }
 
-export fn inferise_storage_remove(
-    handle: ?*NodeHandle,
-    options: ?*const Options,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Delete an asset, failing if it is not there.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_remove(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
     call.submit("remove", .{}, Bridge.empty);
     return .ok;
 }
 
-export fn inferise_storage_exists(
-    handle: ?*NodeHandle,
-    options: ?*const Options,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Report whether anything exists at the address.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_exists(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
     call.submit("exists", .{}, Bridge.boolean);
     return .ok;
 }
 
-export fn inferise_storage_fetch_attributes(
-    handle: ?*NodeHandle,
-    options: ?*const Options,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+/// Populate the node's attributes in place.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_fetch_attributes(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
     call.submit("fetchAttributes", .{}, Bridge.empty);
     return .ok;
@@ -425,13 +470,14 @@ export fn inferise_storage_fetch_attributes(
 ///
 /// Unlike `read`, the asset is never held whole, and the result cannot be torn by
 /// a concurrent writer.
-export fn inferise_storage_stream(
-    handle: ?*NodeHandle,
-    request: ?*const ReadRequest,
-    chunk: ?Chunk,
-    context: ?*anyopaque,
-    completion: ?Completion,
-) ErrorCode {
+///
+/// - `handle`: The node the operation runs against.
+/// - `request`: The byte range to stream, and any per-call overrides.
+/// - `chunk`: Invoked for each run of bytes as it is produced.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_stream(handle: ?*NodeHandle, request: ?*const ReadRequest, chunk: ?Chunk, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const sink = chunk orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
@@ -448,11 +494,13 @@ export fn inferise_storage_stream(
 // `next` performs I/O on disk-backed walks, so drive it from a task rather than a
 // latency-sensitive thread.
 
-export fn inferise_storage_enumerate_open(
-    handle: ?*NodeHandle,
-    options: ?*const Options,
-    out: ?**IteratorHandle,
-) ErrorCode {
+/// Open a walk over every asset beneath the address.
+///
+/// - `handle`: The directory whose contents are walked.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `out`: Where the open walk is written; the caller must close it.
+/// - Returns: `ok`, or the code for why the walk could not be opened.
+export fn inferise_storage_enumerate_open(handle: ?*NodeHandle, options: ?*const Options, out: ?**IteratorHandle) ErrorCode {
     const node = handle orelse return .invalidState;
     const current = runtime orelse return .invalidState;
     const out_iterator = out orelse return .invalidState;
@@ -470,11 +518,12 @@ export fn inferise_storage_enumerate_open(
 /// Advance the walk. Sets `length` to zero and returns `ok` when exhausted.
 ///
 /// The URL is borrowed until the next call to `next` or `close`.
-export fn inferise_storage_enumerate_next(
-    handle: ?*IteratorHandle,
-    url: ?*?[*]const u8,
-    length: ?*usize,
-) ErrorCode {
+///
+/// - `handle`: The walk to advance.
+/// - `url`: Where the next URL's bytes are written, or null once exhausted.
+/// - `length`: Where that URL's byte count is written.
+/// - Returns: `ok`, or the code for why the walk could not advance.
+export fn inferise_storage_enumerate_next(handle: ?*IteratorHandle, url: ?*?[*]const u8, length: ?*usize) ErrorCode {
     const iterator = handle orelse return .invalidState;
     const url_out = url orelse return .invalidState;
     const length_out = length orelse return .invalidState;
@@ -492,6 +541,8 @@ export fn inferise_storage_enumerate_next(
 
 /// Release the walk. Required even on an abandoned walk — a disk-backed iterator
 /// holds an open directory handle.
+///
+/// - `handle`: The walk to release.
 export fn inferise_storage_enumerate_close(handle: ?*IteratorHandle) void {
     const iterator = handle orelse return;
     const current = runtime orelse return;
@@ -612,12 +663,7 @@ const Call = struct {
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: The validated call, or null when the library is uninitialised or an argument is missing.
-fn begin(
-    handle: ?*NodeHandle,
-    user: ?*anyopaque,
-    completion: ?Completion,
-    options: ?*const Options,
-) ?Call {
+fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, options: ?*const Options) ?Call {
     const current = runtime orelse return null;
     const node = handle orelse return null;
     const callback = completion orelse return null;
@@ -840,11 +886,7 @@ const Bridge = struct {
 /// - `node`: The directory whose contents are walked.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: An open walk; the caller must close it.
-fn openWalk(
-    current: *Runtime,
-    node: *NodeHandle,
-    options: ?*const Options,
-) mod.StorageError!IteratorHandle {
+fn openWalk(current: *Runtime, node: *NodeHandle, options: ?*const Options) mod.StorageError!IteratorHandle {
     const io = current.storage.io;
     const allocator = current.allocator();
 

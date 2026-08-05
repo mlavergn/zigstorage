@@ -150,9 +150,10 @@ pub const BundleBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `options`: The bytes to store, and whether to replace an existing asset.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
-        _ = .{ self, io, node, options };
+    /// - `bytes`: The contents to store.
+    /// - `replace`: Whether an existing asset is overwritten.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, replace };
         return Self.readOnly("create");
     }
 
@@ -160,9 +161,10 @@ pub const BundleBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `source`: The stream to drain, and whether to replace an existing asset.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
-        _ = .{ self, io, node, source };
+    /// - `reader`: Where the contents come from.
+    /// - `replace`: Whether an existing asset is overwritten.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
+        _ = .{ self, io, node, reader, replace };
         return Self.readOnly("createFrom");
     }
 
@@ -170,9 +172,11 @@ pub const BundleBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to overwrite.
-    /// - `options`: The bytes to lay down, where, and how much of them.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
-        _ = .{ self, io, node, options };
+    /// - `bytes`: The contents to lay down.
+    /// - `offset`: Where the overwrite starts.
+    /// - `length`: How much of `bytes` to use.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, offset, length };
         return Self.readOnly("write");
     }
 
@@ -516,8 +520,8 @@ test "bundle backend rejects every mutation" {
     var node = try mod.Node.init(allocator, "bundle:///Reference.json");
     defer node.deinit();
 
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, .{ .bytes = "x" }));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, .{ .bytes = "x" }));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, "x", true));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));

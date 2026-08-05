@@ -136,13 +136,13 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // Docs
 
-    // Autodoc identifies a module's root by the source file whose basename matches
-    // the artifact name; with `src/module.zig` it cannot, and the site roots itself
-    // at an arbitrary import instead. ZIGSTYLE requires the barrel to be
-    // `module.zig`, so docs build from a sibling root with the matching name. It is
+    // Autodoc roots a module at `root.zig`, or failing that at the file whose
+    // basename matches the artifact name; with `src/module.zig` it can do neither,
+    // and the site roots itself at an arbitrary import instead. ZIGSTYLE requires
+    // the barrel to be `module.zig`, so docs build from a sibling `root.zig`. It is
     // the same module — the other sources come along with it.
     const docs_mod = b.createModule(.{
-        .root_source_file = b.path("src/inferise_storage.zig"),
+        .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });

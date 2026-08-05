@@ -80,11 +80,12 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 
 ## Generated docs
 
-`src/inferise_storage.zig` exists **only so `zig build docs` has a root it can
-find**. Autodoc identifies a module's root by the source file whose basename
-matches the artifact name — `std/std.zig` is the pattern — and ZIGSTYLE requires
-our barrel to be `module.zig`, which can never match. Without that sibling the
-generated site roots itself at an arbitrary import and shows one type.
+`src/root.zig` exists **only so `zig build docs` has a root it can find**.
+Autodoc roots a module at `root.zig`, or failing that at the source file whose
+basename matches the artifact name (`std/std.zig` is the pattern) — see
+`lib/docs/wasm/main.zig`. ZIGSTYLE requires our barrel to be `module.zig`, which
+can never match, so without that sibling the generated site roots itself at an
+arbitrary import and shows one type.
 
 Nothing imports it; the library and CLI both go through the barrel. **Do not
 delete it as dead code.** `make docs` builds and serves on `DOCS_PORT` (8080 by

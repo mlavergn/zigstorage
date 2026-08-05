@@ -26,11 +26,7 @@ pub const LogLevel = enum(u8) {
 /// The C callback a host installs to receive diagnostics. `scope` and `message`
 /// are borrowed for the duration of the call only — the callee must copy what it
 /// needs and must never retain either pointer.
-pub const LogCallback = *const fn (
-    level: LogLevel,
-    scope: [*:0]const u8,
-    message: [*:0]const u8,
-) callconv(.c) void;
+pub const LogCallback = *const fn (level: LogLevel, scope: [*:0]const u8, message: [*:0]const u8) callconv(.c) void;
 
 /// Routes the library's scoped diagnostics either to an installed host callback
 /// (the Swift wrapper forwards them into `os.Logger`) or to stderr.

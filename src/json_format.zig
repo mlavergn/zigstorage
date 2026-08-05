@@ -36,6 +36,10 @@ pub const JsonFormat = struct {
     /// `T?` because its values are reference-counted.
     ///
     /// - `T`: The type to decode into.
+    /// - `storage`: The storage the operation goes through.
+    /// - `node`: The asset to decode.
+    /// - Returns: The decoded value and the arena owning it, or null when the
+    ///   asset is absent, unreadable, or not valid `T`.
     pub fn load(comptime T: type, storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(T) {
         const bytes = storage.read(node, .all) catch |err| {
             log.debug("{s}:{d} :: load read [{s}] [{t}]", .{
@@ -70,7 +74,7 @@ pub const JsonFormat = struct {
         };
         defer storage.allocator.free(bytes);
 
-        storage.create(node, .{ .bytes = bytes }) catch |err| {
+        storage.create(node, bytes, true) catch |err| {
             log.debug("{s}:{d} :: save write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -83,6 +87,11 @@ pub const JsonFormat = struct {
     /// key, or the decode is missing.
     ///
     /// - `T`: The type to decode into.
+    /// - `storage`: The storage the operation goes through.
+    /// - `node`: The asset to decode from.
+    /// - `key`: The top-level key whose value is decoded.
+    /// - Returns: The decoded value and the arena owning it, or null when the
+    ///   asset, the key, or the decode is missing.
     pub fn loadKey(comptime T: type, storage: *mod.Storage, node: *mod.Node, key: []const u8) ?std.json.Parsed(T) {
         var object = Self.readObject(storage, node) orelse return null;
         defer object.deinit();
@@ -154,7 +163,7 @@ pub const JsonFormat = struct {
         };
         defer allocator.free(bytes);
 
-        storage.create(node, .{ .bytes = bytes }) catch |err| {
+        storage.create(node, bytes, true) catch |err| {
             log.debug("{s}:{d} :: updateKey write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -167,6 +176,9 @@ pub const JsonFormat = struct {
     /// not an object. Absence is the normal empty-store case, not an error.
     ///
     /// - `storage`: The storage the operation goes through.
+    /// - `node`: The asset to read.
+    /// - Returns: The parsed object and the arena owning it, or null when the
+    ///   asset is absent, unreadable, or not a JSON object.
     fn readObject(storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(std.json.Value) {
         const bytes = storage.read(node, .all) catch return null;
         defer storage.allocator.free(bytes);
@@ -358,7 +370,7 @@ test "json format load returns null for corrupt json" {
 
     var node = try storage.url("memory:///corrupt.json");
     defer node.deinit();
-    try storage.create(&node, .{ .bytes = "{not json" });
+    try storage.create(&node, "{not json", true);
 
     try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &storage, &node));
 }
@@ -440,7 +452,7 @@ test "json format updateKey resets a corrupt asset rather than failing" {
 
     var node = try storage.url("memory:///damaged.json");
     defer node.deinit();
-    try storage.create(&node, .{ .bytes = "}{ broken" });
+    try storage.create(&node, "}{ broken", true);
 
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "fresh"));
 

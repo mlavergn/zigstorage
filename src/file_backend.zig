@@ -112,8 +112,10 @@ pub const FileBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `options`: The bytes to store, and whether to replace an existing asset.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, options: mod.CreateOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to store.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, replace: bool) mod.StorageError!void {
         // `std.Io.Dir` has no `AtomicFile`, so the temp-then-rename sequence is
         // hand-rolled. It has to be: the JSON format layer's read-merge-write
         // depends on a create either fully landing or not landing at all.
@@ -122,7 +124,7 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        if (!options.replace and try self.statPath(io, path) != null) {
+        if (!replace and try self.statPath(io, path) != null) {
             return mod.StorageError.AlreadyExists;
         }
         try self.ensureParent(io, path);
@@ -135,7 +137,7 @@ pub const FileBackend = struct {
                 return Self.mapError(err);
             };
             defer file.close(io);
-            file.writePositionalAll(io, options.bytes, 0) catch |err| {
+            file.writePositionalAll(io, bytes, 0) catch |err| {
                 return Self.mapError(err);
             };
         }
@@ -146,7 +148,7 @@ pub const FileBackend = struct {
         // The rename is the commit point. POSIX replaces atomically; Windows
         // needs the destination gone first, so a replace there is not atomic —
         // a documented platform divergence rather than a silent one.
-        if (mod.is_windows and options.replace) {
+        if (mod.is_windows and replace) {
             // Absence is the normal case here; anything else surfaces on the
             // rename below, which is the real commit point.
             std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
@@ -161,14 +163,16 @@ pub const FileBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
-    /// - `source`: The stream to drain, and whether to replace an existing asset.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, source: mod.CreateSource) mod.StorageError!void {
+    /// - `reader`: Where the contents come from; drained to end of stream.
+    /// - `replace`: Whether an existing asset is overwritten; when false, one
+    ///   already there fails with `AlreadyExists`.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, replace: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        if (!source.replace and try self.statPath(io, path) != null) {
+        if (!replace and try self.statPath(io, path) != null) {
             return mod.StorageError.AlreadyExists;
         }
         try self.ensureParent(io, path);
@@ -184,7 +188,7 @@ pub const FileBackend = struct {
 
             var buffer: [Self.stream_chunk]u8 = undefined;
             var writer = file.writer(io, &buffer);
-            _ = source.reader.streamRemaining(&writer.interface) catch |err| {
+            _ = reader.streamRemaining(&writer.interface) catch |err| {
                 log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
                 return mod.StorageError.Permanent;
             };
@@ -197,7 +201,7 @@ pub const FileBackend = struct {
             log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{ @src().file, @src().line, temp, err });
         };
 
-        if (mod.is_windows and source.replace) {
+        if (mod.is_windows and replace) {
             std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
                 log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
             };
@@ -205,26 +209,32 @@ pub const FileBackend = struct {
         std.Io.Dir.renameAbsolute(temp, path, io) catch |err| return Self.mapError(err);
     }
 
-    /// Overwrite bytes at `options.offset`. The asset must exist and the offset
-    /// must be within it.
+    /// Overwrite bytes at `offset`. The asset must exist and the offset must be
+    /// within it.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to overwrite.
-    /// - `options`: The bytes to lay down, where, and how much of them.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, options: mod.WriteOptions) mod.StorageError!void {
+    /// - `bytes`: The contents to lay down.
+    /// - `offset`: Where the overwrite starts.
+    /// - `length`: How much of `bytes` to use.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
         var file = try self.openMutable(io, node);
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
-        if (options.offset > stat.size) {
+        if (offset > stat.size) {
             log.debug("{s}:{d} :: write offset {d} beyond end {d}", .{
-                @src().file, @src().line, options.offset, stat.size,
+                @src().file, @src().line, offset, stat.size,
             });
             return mod.StorageError.Permanent;
         }
 
-        const count: usize = @intCast(options.count());
-        file.writePositionalAll(io, options.bytes[0..count], options.offset) catch |err| {
+        // A cap larger than the buffer writes the buffer, not past its end.
+        const count: usize = switch (length) {
+            .unlimited => bytes.len,
+            .bytes => |wanted| @intCast(@min(wanted, bytes.len)),
+        };
+        file.writePositionalAll(io, bytes[0..count], offset) catch |err| {
             return Self.mapError(err);
         };
     }
@@ -550,7 +560,7 @@ test "file backend creates missing parent directories" {
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
 
-    try backend.create(io, &node, .{ .bytes = "made it" });
+    try backend.create(io, &node, "made it", true);
     const bytes = try backend.read(io, &node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("made it", bytes);
@@ -571,8 +581,8 @@ test "file backend leaves no temp files behind after create" {
 
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
-    try backend.create(io, &node, .{ .bytes = "one" });
-    try backend.create(io, &node, .{ .bytes = "two" });
+    try backend.create(io, &node, "one", true);
+    try backend.create(io, &node, "two", true);
 
     var directory = try std.Io.Dir.openDirAbsolute(io, temp.path, .{ .iterate = true });
     defer directory.close(io);
@@ -603,7 +613,7 @@ test "file backend does not populate attributes on write" {
     var node = try mod.Node.init(allocator, url);
     defer node.deinit();
 
-    try backend.create(io, &node, .{ .bytes = "{}" });
+    try backend.create(io, &node, "{}", true);
     // Disk deliberately does not fill attributes in place — memory does.
     try std.testing.expectEqual(@as(?u64, null), node.size);
 
@@ -634,7 +644,7 @@ test "file backend reads a slice without loading the whole file" {
     const payload = try allocator.alloc(u8, 200 * 1024);
     defer allocator.free(payload);
     for (payload, 0..) |*byte, index| byte.* = @intCast(index % 251);
-    try backend.create(io, &node, .{ .bytes = payload });
+    try backend.create(io, &node, payload, true);
 
     const slice = try backend.read(io, &node, .{ .offset = 100 * 1024, .length = .{ .bytes = 4 } });
     defer allocator.free(slice);
@@ -660,7 +670,7 @@ test "file backend streams a large asset in chunks" {
     const payload = try allocator.alloc(u8, 150 * 1024);
     defer allocator.free(payload);
     @memset(payload, 'z');
-    try backend.create(io, &node, .{ .bytes = payload });
+    try backend.create(io, &node, payload, true);
 
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();
