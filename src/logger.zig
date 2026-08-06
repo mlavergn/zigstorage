@@ -68,8 +68,9 @@ pub const Logger = struct {
         return Self.threshold.load(.acquire);
     }
 
-    /// `std_options.logFn`. Formats into a stack buffer and hands the result to
-    /// the installed callback; with no callback installed, defers to `std`.
+    /// `std_options.logFn`. Routes a log record to the installed callback, or to
+    /// `std`'s own logger when nothing is installed. Records below the configured
+    /// level are dropped.
     ///
     /// - `message_level`: Severity of the message.
     /// - `scope`: Logging scope the message came from.
@@ -84,8 +85,10 @@ pub const Logger = struct {
             return;
         };
 
+        // Rendered into a stack buffer rather than an allocation: the logger has no
+        // allocator, and a log call must not be able to fail. The final byte is
+        // reserved for the sentinel the C side requires.
         var buffer: [Self.message_max]u8 = undefined;
-        // Reserve the final byte for the sentinel the C side requires.
         const rendered = std.fmt.bufPrint(buffer[0 .. buffer.len - 1], format, args) catch blk: {
             break :blk buffer[0 .. buffer.len - 1];
         };

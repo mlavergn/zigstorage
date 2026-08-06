@@ -81,8 +81,8 @@ test "header struct fields sit at the same offsets" {
         @offsetOf(c.inferise_storage_write_request, "limit"),
     );
     try std.testing.expectEqual(
-        @offsetOf(mod.ffi.WriteRequest, "sync"),
-        @offsetOf(c.inferise_storage_write_request, "sync"),
+        @offsetOf(mod.ffi.WriteRequest, "fsync"),
+        @offsetOf(c.inferise_storage_write_request, "fsync"),
     );
 }
 
@@ -131,7 +131,7 @@ test "c surface round-trips a memory asset" {
         .has_limit = false,
         .content_type = "text/plain",
         .options = null,
-        .sync = true,
+        .fsync = true,
     };
     try std.testing.expectEqual(
         c.INFERISE_STORAGE_OK,

@@ -45,7 +45,7 @@ pub const StorageError = error{
     OutOfMemory,
 
     /// A durability request could not be honoured: the write reached the
-    /// filesystem but the `fsync` behind `sync = true` failed.
+    /// filesystem but the `fsync` behind `fsync = true` failed.
     ///
     /// Whether the asset changed depends on which operation returned this.
     /// `create` and `createFrom` sync a temp file before the rename, so the

@@ -38,7 +38,7 @@ struct StorageServiceTests {
 
         // Through the existential the requirement's full signature applies, so
         // `sync` is explicit here even though the concrete methods default it.
-        try await service.create(node, data: Data("via protocol".utf8), sync: false)
+        try await service.create(node, data: Data("via protocol".utf8), fsync: false)
         let read: Data = try await service.read(node, offset: 0, length: Int64.max)
         #expect(String(bytes: read, encoding: .utf8) ?? "" == "via protocol")
     }

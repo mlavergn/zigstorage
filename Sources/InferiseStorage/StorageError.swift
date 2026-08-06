@@ -33,7 +33,7 @@ public enum StorageError: Error, Sendable, Equatable {
     case outOfMemory
     /// The library was not initialised, or a required argument was missing.
     case invalidState
-    /// A `sync` request could not be honoured. Whether the asset changed depends
+    /// An `fsync` request could not be honoured. Whether the asset changed depends
     /// on the operation: `create` leaves the previous contents in place, while the
     /// in-place mutations have already landed and are visible to readers.
     ///

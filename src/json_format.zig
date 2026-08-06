@@ -41,7 +41,7 @@ pub const JsonFormat = struct {
     /// - Returns: The decoded value and the arena owning it, or null when the
     ///   asset is absent, unreadable, or not valid `T`.
     pub fn load(comptime T: type, storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(T) {
-        const bytes = storage.read(node, .all) catch |err| {
+        const bytes = node.read(storage, .all) catch |err| {
             log.debug("{s}:{d} :: load read [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -61,7 +61,7 @@ pub const JsonFormat = struct {
 
     /// Encode `value` as the asset's whole body. Returns whether it landed.
     ///
-    /// The write is always durable: a JSON asset is configuration a caller expects
+    /// The write is always fsynced: a JSON asset is configuration a caller expects
     /// to survive a crash, and there is no opt-out because a half-written config
     /// file is exactly the failure this layer exists to prevent.
     ///
@@ -78,7 +78,7 @@ pub const JsonFormat = struct {
         };
         defer storage.allocator.free(bytes);
 
-        storage.create(node, bytes, true) catch |err| {
+        node.create(storage, bytes, true) catch |err| {
             log.debug("{s}:{d} :: save write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -117,7 +117,7 @@ pub const JsonFormat = struct {
     /// Lets several stores share one file, each owning one top-level key.
     /// Last-write-wins: atomicity and durability both belong to the backend, and
     /// there is no lock here because JSON is I/O, not a concurrency mechanism.
-    /// As with `save`, the write is always durable.
+    /// As with `save`, the write is always fsynced.
     ///
     /// - `value`: The value to encode.
     /// - `storage`: The storage the operation goes through.
@@ -168,7 +168,7 @@ pub const JsonFormat = struct {
         };
         defer allocator.free(bytes);
 
-        storage.create(node, bytes, true) catch |err| {
+        node.create(storage, bytes, true) catch |err| {
             log.debug("{s}:{d} :: updateKey write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -185,7 +185,7 @@ pub const JsonFormat = struct {
     /// - Returns: The parsed object and the arena owning it, or null when the
     ///   asset is absent, unreadable, or not a JSON object.
     fn readObject(storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(std.json.Value) {
-        const bytes = storage.read(node, .all) catch return null;
+        const bytes = node.read(storage, .all) catch return null;
         defer storage.allocator.free(bytes);
 
         const parsed = std.json.parseFromSlice(std.json.Value, storage.allocator, bytes, .{
@@ -347,7 +347,7 @@ test "json format output is sorted and indented" {
     // Declaration order is theme-then-scale; the output must be sorted anyway.
     try std.testing.expect(mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 2 }, &storage, &node));
 
-    const bytes = try storage.read(&node, .all);
+    const bytes = try node.read(&storage, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings(
         \\{
@@ -375,7 +375,7 @@ test "json format load returns null for corrupt json" {
 
     var node = try storage.url("memory:///corrupt.json");
     defer node.deinit();
-    try storage.create(&node, "{not json", false);
+    try node.create(&storage, "{not json", false);
 
     try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &storage, &node));
 }
@@ -457,7 +457,7 @@ test "json format updateKey resets a corrupt asset rather than failing" {
 
     var node = try storage.url("memory:///damaged.json");
     defer node.deinit();
-    try storage.create(&node, "}{ broken", false);
+    try node.create(&storage, "}{ broken", false);
 
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "fresh"));
 
@@ -476,13 +476,13 @@ test "json format updateKey output stays byte-stable across rewrites" {
 
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "zulu"));
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "alpha"));
-    const first = try storage.read(&node, .all);
+    const first = try node.read(&storage, .all);
     defer allocator.free(first);
 
     // Rewriting the same values must reproduce the same bytes, whatever order the
     // keys were introduced in — otherwise every save churns the diff.
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "zulu"));
-    const second = try storage.read(&node, .all);
+    const second = try node.read(&storage, .all);
     defer allocator.free(second);
 
     try std.testing.expectEqualStrings(first, second);

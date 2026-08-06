@@ -33,11 +33,11 @@ pub fn main(init: std.process.Init) !void {
     var node = try storage.url("memory:///demo/greeting.txt");
     defer node.deinit();
 
-    try storage.create(&node, "hello", false);
-    try storage.append(&node, ", storage", false);
-    try storage.fetchAttributes(&node);
+    try node.create(&storage, "hello", false);
+    try node.append(&storage, ", storage", false);
+    try node.fetchAttributes(&storage);
 
-    const bytes = try storage.read(&node, .all);
+    const bytes = try node.read(&storage, .all);
     defer init.gpa.free(bytes);
 
     try out.print("{s}\n", .{node.url});
@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
 
     var directory = try storage.url("memory:///demo/");
     defer directory.deinit();
-    var walk = try storage.enumerate(&directory);
+    var walk = try directory.enumerate(&storage);
     defer walk.close();
     while (try walk.next()) |url| try out.print("  under demo/: {s}\n", .{url});
 
@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     _ = mod.JsonFormat.updateKey(Palette{ .theme = "dark", .scale = 2 }, &storage, &settings, "editor");
     _ = mod.JsonFormat.updateKey(Palette{ .theme = "light", .scale = 1 }, &storage, &settings, "viewer");
 
-    const document = try storage.read(&settings, .all);
+    const document = try settings.read(&storage, .all);
     defer init.gpa.free(document);
     try out.print("\n{s}\n{s}\n", .{ settings.url, document });
 

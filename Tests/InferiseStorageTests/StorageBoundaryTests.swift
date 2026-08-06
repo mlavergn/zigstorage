@@ -38,17 +38,31 @@ struct StorageBoundaryTests {
     /// Verifies that the durability flag crosses the boundary and changes nothing
     /// a caller can observe. The guarantee itself is only visible across a crash,
     /// so what is asserted is that `sync` reaches the C layer and round-trips.
-    @Test("a durable write crosses the boundary")
+    @Test("a fsync write crosses the boundary")
     func durableWriteRoundTrips() async throws {
-        let node: StorageNode = try address("durable.bin")
+        let node: StorageNode = try address("fsync.bin")
         let payload: Data = Data("durably through the boundary".utf8)
 
-        try await node.create(data: payload, sync: true)
-        try await node.append(data: Data("!".utf8), sync: true)
-        try await node.truncate(length: Int64(payload.count), sync: true)
+        try await node.create(data: payload, fsync: true)
+        try await node.append(data: Data("!".utf8), fsync: true)
+        try await node.truncate(length: Int64(payload.count), fsync: true)
 
         let read: Data = try await node.read()
         #expect(read == payload)
+    }
+
+    /// Verifies that the standalone sync crosses the boundary as a barrier: it
+    /// writes nothing, and leaves batched unsynced writes intact.
+    @Test("a standalone sync crosses the boundary")
+    func standaloneSyncRoundTrips() async throws {
+        let node: StorageNode = try address("standalone-sync.bin")
+
+        try await node.create(data: Data("batched".utf8))
+        try await node.append(data: Data(" writes".utf8))
+        try await node.sync()
+
+        let read: Data = try await node.read()
+        #expect(String(bytes: read, encoding: .utf8) ?? "" == "batched writes")
     }
 
     /// Verifies that an empty asset round-trips without a null buffer.

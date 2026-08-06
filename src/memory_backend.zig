@@ -131,10 +131,10 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `sync`: Ignored. Nothing here outlives the process, so there is no medium
+    /// - `fsync`: Ignored. Nothing here outlives the process, so there is no medium
     ///   to reach; the parameter exists so every backend presents one interface.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
-        _ = sync;
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        _ = fsync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -154,8 +154,8 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `sync`: Ignored, as on `create`.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
+    /// - `fsync`: Ignored, as on `create`.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         // Drained before the lock is taken: a lock is never held across an `Io`
@@ -167,7 +167,7 @@ pub const MemoryBackend = struct {
             log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
             return mod.StorageError.Permanent;
         };
-        return self.create(io, node, collected.written(), sync);
+        return self.create(io, node, collected.written(), fsync);
     }
 
     /// Overwrite bytes at `offset`, extending the asset if the write runs past the
@@ -178,9 +178,9 @@ pub const MemoryBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `sync`: Ignored, as on `create`.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
-        _ = sync;
+    /// - `fsync`: Ignored, as on `create`.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
+        _ = fsync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -213,9 +213,9 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `sync`: Ignored, as on `create`.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
-        _ = sync;
+    /// - `fsync`: Ignored, as on `create`.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        _ = fsync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -232,9 +232,9 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `sync`: Ignored, as on `create`.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
-        _ = sync;
+    /// - `fsync`: Ignored, as on `create`.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
+        _ = fsync;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
         try self.lockExclusive(io);
@@ -244,6 +244,20 @@ pub const MemoryBackend = struct {
         const target: usize = @intCast(@min(length, entry.data.items.len));
         entry.data.shrinkRetainingCapacity(target);
         try self.refresh(io, node, entry);
+    }
+
+    /// Flush an asset's contents to the storage medium.
+    ///
+    /// A no-op that always succeeds. Nothing here outlives the process, so there
+    /// is never an un-flushed write and the request is trivially satisfied — not
+    /// even the asset's existence is checked, because there is nothing the answer
+    /// could change. That keeps a caller iterating mixed schemes from
+    /// special-casing `memory://`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to flush.
+    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io, node };
     }
 
     /// Open a walk over every asset stored beneath the address.

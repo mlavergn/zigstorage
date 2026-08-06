@@ -227,6 +227,204 @@ pub const Node = struct {
         self.owner = null;
     }
 
+    // -------------------------------------------------------------------------
+    // Operations
+    //
+    // Hosted here so a caller reads `node.read(&storage, .all)` — the address is
+    // the subject of the sentence. `Storage` is still what owns the backends and
+    // resolves a scheme to one, so it is passed rather than stored: a back-pointer
+    // would tie every `Node` to one `Storage`'s lifetime, and today a node is a
+    // pure address that can be built without a `Storage`, outlive one, or be
+    // shared across threads.
+
+    /// Read up to `range` bytes. The result is owned by the caller and freed with
+    /// the storage's allocator.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `range`: The byte range to read; defaults to the whole asset.
+    /// - Returns: The bytes read, zero-based and owned by the caller.
+    pub fn read(self: *Self, storage: *mod.Storage, range: mod.Range) mod.StorageError![]u8 {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.read(storage.io, self, range),
+            .memory => |backend| backend.read(storage.io, self, range),
+            .container => |backend| backend.read(storage.io, self, range),
+            .bundle => |backend| backend.read(storage.io, self, range),
+        };
+    }
+
+    /// Stream up to `range` bytes into `writer`, without materialising a copy.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `writer`: Where the bytes are written.
+    /// - `range`: The byte range to stream; defaults to the whole asset.
+    pub fn streamTo(self: *Self, storage: *mod.Storage, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.streamTo(storage.io, self, writer, range),
+            .memory => |backend| backend.streamTo(storage.io, self, writer, range),
+            .container => |backend| backend.streamTo(storage.io, self, writer, range),
+            .bundle => |backend| backend.streamTo(storage.io, self, writer, range),
+        };
+    }
+
+    /// Write this asset whole, replacing whatever was there.
+    ///
+    /// There is no guard against overwriting: a caller that must not clobber an
+    /// existing asset calls `exists` first. Nothing here could have made that
+    /// check race-free anyway.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `bytes`: The contents to store.
+    /// - `fsync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable` and leaves the
+    ///   previous contents in place. Ignored by backends with no medium.
+    pub fn create(self: *Self, storage: *mod.Storage, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.create(storage.io, self, bytes, fsync),
+            .memory => |backend| backend.create(storage.io, self, bytes, fsync),
+            .container => |backend| backend.create(storage.io, self, bytes, fsync),
+            .bundle => |backend| backend.create(storage.io, self, bytes, fsync),
+        };
+    }
+
+    /// Write this asset whole by draining a reader, replacing whatever was there.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `reader`: Where the contents come from; drained to end of stream.
+    /// - `fsync`: Whether the contents must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable` and leaves the
+    ///   previous contents in place. Ignored by backends with no medium.
+    pub fn createFrom(self: *Self, storage: *mod.Storage, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.createFrom(storage.io, self, reader, fsync),
+            .memory => |backend| backend.createFrom(storage.io, self, reader, fsync),
+            .container => |backend| backend.createFrom(storage.io, self, reader, fsync),
+            .bundle => |backend| backend.createFrom(storage.io, self, reader, fsync),
+        };
+    }
+
+    /// Overwrite part of this asset, which must already exist.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `bytes`: The contents to lay down.
+    /// - `offset`: Where the overwrite starts. Must be within the asset —
+    ///   writing past the end fails rather than leaving a hole.
+    /// - `length`: How much of `bytes` to use.
+    /// - `fsync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and unlike `create`
+    ///   the overwrite has already happened. Ignored by backends with no medium.
+    pub fn write(self: *Self, storage: *mod.Storage, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
+            .memory => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
+            .container => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
+            .bundle => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
+        };
+    }
+
+    /// Append to this asset, which must already exist.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `bytes`: The bytes to append.
+    /// - `fsync`: Whether the bytes must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the append has
+    ///   already happened. Ignored by backends with no medium.
+    pub fn append(self: *Self, storage: *mod.Storage, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.append(storage.io, self, bytes, fsync),
+            .memory => |backend| backend.append(storage.io, self, bytes, fsync),
+            .container => |backend| backend.append(storage.io, self, bytes, fsync),
+            .bundle => |backend| backend.append(storage.io, self, bytes, fsync),
+        };
+    }
+
+    /// Shrink this asset. Never extends.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - `length`: The size to shrink to.
+    /// - `fsync`: Whether the new size must reach the storage medium before this
+    ///   reports success. A failed sync returns `NotDurable`, and the asset has
+    ///   already been shrunk. Ignored by backends with no medium.
+    pub fn truncate(self: *Self, storage: *mod.Storage, length: u64, fsync: bool) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.truncate(storage.io, self, length, fsync),
+            .memory => |backend| backend.truncate(storage.io, self, length, fsync),
+            .container => |backend| backend.truncate(storage.io, self, length, fsync),
+            .bundle => |backend| backend.truncate(storage.io, self, length, fsync),
+        };
+    }
+
+    /// Flush this asset's contents to the storage medium.
+    ///
+    /// The standalone form of the `fsync` flag the mutating operations take: it
+    /// writes nothing and only makes writes that already landed durable, so a
+    /// caller that batched several unsynced `write` or `append` calls pays one
+    /// device round trip instead of one per call.
+    ///
+    /// The asset must exist. `memory://` and `bundle://` succeed without doing
+    /// anything — neither can hold a pending write — so a caller iterating mixed
+    /// schemes never has to special-case them.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    pub fn sync(self: *Self, storage: *mod.Storage) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.sync(storage.io, self),
+            .memory => |backend| backend.sync(storage.io, self),
+            .container => |backend| backend.sync(storage.io, self),
+            .bundle => |backend| backend.sync(storage.io, self),
+        };
+    }
+
+    /// Open a walk over every asset beneath this address. The caller must `close`
+    /// the returned iterator.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - Returns: An open walk; the caller must close it.
+    pub fn enumerate(self: *Self, storage: *mod.Storage) mod.StorageError!mod.StorageIterator {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| .{ .file = try backend.enumerate(storage.io, self) },
+            .memory => |backend| .{ .memory = try backend.enumerate(storage.io, self) },
+            .container => |backend| .{ .container = try backend.enumerate(storage.io, self) },
+            .bundle => |backend| .{ .bundle = try backend.enumerate(storage.io, self) },
+        };
+    }
+
+    /// Populate this node's attributes in place.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    pub fn fetchAttributes(self: *Self, storage: *mod.Storage) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.fetchAttributes(storage.io, self),
+            .memory => |backend| backend.fetchAttributes(storage.io, self),
+            .container => |backend| backend.fetchAttributes(storage.io, self),
+            .bundle => |backend| backend.fetchAttributes(storage.io, self),
+        };
+    }
+
+    /// Delete this asset, failing if it is not there.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    pub fn remove(self: *Self, storage: *mod.Storage) mod.StorageError!void {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.remove(storage.io, self),
+            .memory => |backend| backend.remove(storage.io, self),
+            .container => |backend| backend.remove(storage.io, self),
+            .bundle => |backend| backend.remove(storage.io, self),
+        };
+    }
+
+    /// Whether anything exists at this address.
+    ///
+    /// - `storage`: The storage the operation is routed through.
+    /// - Returns: Whether anything exists at the address.
+    pub fn exists(self: *Self, storage: *mod.Storage) mod.StorageError!bool {
+        return switch (try storage.backendFor(self)) {
+            .file => |backend| backend.exists(storage.io, self),
+            .memory => |backend| backend.exists(storage.io, self),
+            .container => |backend| backend.exists(storage.io, self),
+            .bundle => |backend| backend.exists(storage.io, self),
+        };
+    }
+
     /// Replace an owned optional string with a copy of `value`. The previous value
     /// survives if the copy cannot be made.
     ///

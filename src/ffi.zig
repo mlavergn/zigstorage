@@ -26,7 +26,7 @@ pub const ErrorCode = enum(c_int) {
     outOfMemory = 11,
     /// The library was not initialised, or a handle was null.
     invalidState = 12,
-    /// A `sync` request could not be honoured. Whether the asset changed depends
+    /// An `fsync` request could not be honoured. Whether the asset changed depends
     /// on the operation: `create` leaves the previous contents in place, while the
     /// in-place mutations have already landed.
     notDurable = 13,
@@ -376,7 +376,7 @@ export fn inferise_storage_create(handle: ?*NodeHandle, request: ?*const WriteRe
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("create", .{ payload, parameters.sync }, Bridge.empty);
+    call.submit("create", .{ payload, parameters.fsync }, Bridge.empty);
     return .ok;
 }
 
@@ -395,7 +395,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("write", .{ payload, parameters.offset, parameters.writeLength(), parameters.sync }, Bridge.empty);
+    call.submit("write", .{ payload, parameters.offset, parameters.writeLength(), parameters.fsync }, Bridge.empty);
     return .ok;
 }
 
@@ -413,7 +413,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("append", .{ payload, parameters.sync }, Bridge.empty);
+    call.submit("append", .{ payload, parameters.fsync }, Bridge.empty);
     return .ok;
 }
 
@@ -421,15 +421,31 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
 ///
 /// - `handle`: The node the operation runs against.
 /// - `length`: The size to shrink to.
-/// - `sync`: Whether the new size must reach the storage medium before the
+/// - `fsync`: Whether the new size must reach the storage medium before the
 ///   callback reports success.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, sync: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, fsync: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
-    call.submit("truncate", .{ length, sync }, Bridge.empty);
+    call.submit("truncate", .{ length, fsync }, Bridge.empty);
+    return .ok;
+}
+
+/// Flush an asset's contents to the storage medium.
+///
+/// Writes nothing; makes writes that already landed durable. `memory://` and
+/// `bundle://` succeed without doing anything.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_sync(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) orelse return .invalidState;
+    call.submit("sync", .{}, Bridge.empty);
     return .ok;
 }
 
@@ -591,7 +607,7 @@ pub const WriteRequest = extern struct {
     /// Whether the bytes must reach the storage medium before the callback
     /// reports success. False keeps the pre-1.2.0 behaviour, so a zeroed struct
     /// behaves as it always did.
-    sync: bool = false,
+    fsync: bool = false,
 
     /// The bytes this request carries.
     /// - Returns: The bytes the request carries, empty when it carries none.
@@ -657,8 +673,8 @@ const Call = struct {
             }
         }
         return self.current.async_storage.submit(
-            @field(mod.Storage, method),
-            .{ &self.current.storage, self.node } ++ extra,
+            @field(mod.Node, method),
+            .{ self.node, &self.current.storage } ++ extra,
             completion,
         );
     }
@@ -913,7 +929,7 @@ fn openWalk(current: *Runtime, node: *NodeHandle, options: ?*const Options) mod.
             }
         }
     }
-    return current.storage.enumerate(node);
+    return node.enumerate(&current.storage);
 }
 
 /// Copy an optional C string.
@@ -926,12 +942,13 @@ fn dupeOptional(allocator: std.mem.Allocator, text: ?[*:0]const u8) !?[]const u8
     return try allocator.dupe(u8, std.mem.span(value));
 }
 
-/// Expose an attribute string to C. Node attribute setters allocate with a
-/// sentinel precisely so this needs no second copy.
+/// Expose an attribute string to C, borrowed for the node's lifetime.
 ///
 /// - `value`: The value to encode.
 /// - Returns: A NUL-terminated view of the attribute, or null when unset.
 fn terminated(value: ?[:0]const u8) ?[*:0]const u8 {
+    // No copy is needed: the node's attribute setters allocate with a sentinel
+    // precisely so the stored slice is already NUL-terminated.
     const text = value orelse return null;
     return text.ptr;
 }

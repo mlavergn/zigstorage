@@ -91,7 +91,12 @@ pub const BundleBackend = struct {
     const path_max: usize = 4096;
 
     allocator: std.mem.Allocator,
-    /// The file backend reads are forwarded to.
+    /// The file backend reads are forwarded to. Borrowed, never owned.
+    ///
+    /// `Storage` rebinds this on every dispatch rather than at construction, so a
+    /// backend it owns holds `undefined` here until the first operation routes
+    /// through it. Only a caller that invokes this backend directly — the FFI's
+    /// per-call overrides, and the tests — supplies a real pointer up front.
     file: *mod.FileBackend,
     /// Overrides the bundle used for an empty or `localhost` host. Borrowed, and
     /// the test seam matching Swift's `init(bundle:)` — a filesystem path to a
@@ -101,7 +106,8 @@ pub const BundleBackend = struct {
     /// Create a backend that resolves against the process's main bundle.
     ///
     /// - `allocator`: Allocator to draw from.
-    /// - `file`: The file backend every resolved address is forwarded to.
+    /// - `file`: The file backend every resolved address is forwarded to. May be
+    ///   `undefined` when the owner rebinds it before first use, as `Storage` does.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator, file: *mod.FileBackend) Self {
         return .{ .allocator = allocator, .file = file };
@@ -151,9 +157,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `sync`: Whether the contents must reach the storage medium.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, sync };
+    /// - `fsync`: Whether the contents must reach the storage medium.
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, fsync };
         return Self.readOnly("create");
     }
 
@@ -162,9 +168,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from.
-    /// - `sync`: Whether the contents must reach the storage medium.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, reader, sync };
+    /// - `fsync`: Whether the contents must reach the storage medium.
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, reader, fsync };
         return Self.readOnly("createFrom");
     }
 
@@ -175,9 +181,9 @@ pub const BundleBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `sync`: Whether the bytes must reach the storage medium.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, offset, length, sync };
+    /// - `fsync`: Whether the bytes must reach the storage medium.
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, offset, length, fsync };
         return Self.readOnly("write");
     }
 
@@ -186,9 +192,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `sync`: Whether the bytes must reach the storage medium.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, sync };
+    /// - `fsync`: Whether the bytes must reach the storage medium.
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, fsync };
         return Self.readOnly("append");
     }
 
@@ -197,9 +203,9 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `sync`: Whether the new size must reach the storage medium.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, length, sync };
+    /// - `fsync`: Whether the new size must reach the storage medium.
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
+        _ = .{ self, io, node, length, fsync };
         return Self.readOnly("truncate");
     }
 
@@ -210,6 +216,19 @@ pub const BundleBackend = struct {
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         _ = .{ self, io, node };
         return Self.readOnly("remove");
+    }
+
+    /// Flush a bundled resource's contents to the storage medium.
+    ///
+    /// A no-op that always succeeds, on the same terms as `memory://`: a bundle is
+    /// immutable at runtime, so no write can ever be pending and the request is
+    /// trivially satisfied. Nothing is resolved, because nothing about the answer
+    /// depends on it.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The resource to flush.
+    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io, node };
     }
 
     /// Walk a bundle subdirectory, yielding `file://` URLs.

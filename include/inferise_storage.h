@@ -55,7 +55,7 @@ typedef enum {
     /* Not initialised, or a required argument was null. */
     INFERISE_STORAGE_INVALID_STATE = 12,
     /*
-     * A `sync` request could not be honoured. Whether the asset changed depends
+     * An `fsync` request could not be honoured. Whether the asset changed depends
      * on the operation: create leaves the previous contents in place, while the
      * in-place mutations have already landed and are visible.
      */
@@ -146,7 +146,7 @@ typedef struct {
      * reports success. A failed sync yields NOT_DURABLE. False is the default a
      * zeroed struct gets, and matches the behaviour before 1.2.0.
      */
-    bool sync;
+    bool fsync;
 } inferise_storage_write_request;
 
 /*
@@ -254,10 +254,19 @@ inferise_storage_error inferise_storage_append(inferise_storage_node *node,
 
 inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
                                                  uint64_t length,
-                                                 bool sync,
+                                                 bool fsync,
                                                  const inferise_storage_options *options,
                                                  void *context,
                                                  inferise_storage_completion completion);
+
+/*
+ * Flush an asset's contents to the storage medium. Writes nothing; makes writes
+ * that already landed durable. memory:// and bundle:// succeed without acting.
+ */
+inferise_storage_error inferise_storage_sync(inferise_storage_node *node,
+                                             const inferise_storage_options *options,
+                                             void *context,
+                                             inferise_storage_completion completion);
 
 inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
                                                const inferise_storage_options *options,

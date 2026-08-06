@@ -51,6 +51,7 @@ pub const Conformance = struct {
         try context.writeBeyondEndFails();
         try context.writeHonoursLengthCap();
         try context.syncedWritesMatchUnsynced();
+        try context.syncLeavesContentsUnchanged();
         try context.appendRequiresExisting();
         try context.appendExtends();
         try context.truncateShrinks();
@@ -268,8 +269,8 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("AB23456789", bytes);
             }
 
-            /// A durable write produces exactly what the same unsynced write
-            /// produces. `sync` buys a crash guarantee and changes nothing a
+            /// An fsynced write produces exactly what the same unsynced write
+            /// produces. `fsync` buys a crash guarantee and changes nothing a
             /// caller can observe, which is what makes it safe to pass anywhere —
             /// including to backends that have no medium and ignore it.
             fn syncedWritesMatchUnsynced(self: Case) !void {
@@ -298,6 +299,30 @@ pub const Conformance = struct {
                 const mirrored = try self.readAll(&mirror);
                 defer self.allocator.free(mirrored);
                 try std.testing.expectEqualStrings(mirrored, bytes);
+            }
+
+            /// A standalone `sync` succeeds on every backend and leaves the asset
+            /// byte-for-byte unchanged. It is a durability barrier, not a write:
+            /// `file://` and `container://` flush the target, while `memory://`
+            /// and `bundle://` have nothing to flush and succeed without acting.
+            fn syncLeavesContentsUnchanged(self: Case) !void {
+                var asset = try self.seed("sync-barrier.bin", Self.payload);
+                defer asset.deinit();
+
+                try self.backend.sync(self.io, &asset);
+
+                const bytes = try self.readAll(&asset);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+
+                // Still a barrier after unsynced mutations, which is the case it
+                // exists for: batch the writes, pay one device round trip.
+                try self.backend.append(self.io, &asset, "xy", false);
+                try self.backend.sync(self.io, &asset);
+
+                const after = try self.readAll(&asset);
+                defer self.allocator.free(after);
+                try std.testing.expectEqualStrings(Self.payload ++ "xy", after);
             }
 
             /// Appending to an asset that does not exist fails with `NotFound`.

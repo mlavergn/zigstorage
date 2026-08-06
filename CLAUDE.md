@@ -21,10 +21,10 @@ Always drive builds through the Makefile — never raw `zig build` or `swift bui
 
 ## Architecture
 
-- **`Storage` is the root.** It owns the four backends and routes by scheme; `Node` is a pure address with no back-pointer. The FFI holds one process-global `Storage`.
+- **`Storage` is the root.** It owns the four backends and routes by scheme through `backendFor`. The operations live on `Node` and take a `*Storage`: the address reads as the subject (`node.read(&storage, .all)`), while `Node` stays a pure address with no back-pointer and no lifetime tie. The FFI holds one process-global `Storage`.
 - **Dispatch is a closed tagged union**, not a vtable — adding a scheme cannot compile until every dispatch site handles it.
 - **`src/conformance.zig` is the executable specification.** Generic over the backend, instantiated once per backend. Behavioural changes belong there and must hold for all four. Swift tests cover the FFI boundary only and must not duplicate it.
-- **`AsyncStorage` is an adapter, not a second implementation.** Every operation forwards to the identical `Storage` method.
+- **`AsyncStorage` is an adapter, not a second implementation.** Every operation forwards to the identical `Node` method.
 - **The format layer sits on top of the byte layer** and must never become a backend.
 
 ## Concurrency
@@ -45,7 +45,7 @@ The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_t
 
 ## Streaming, and the one remaining asymmetry
 
-`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Atomicity is not durability: a create is torn-proof by construction, but only survives a crash when the caller passes `sync`. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
+`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Atomicity is not durability: a create is torn-proof by construction, but only survives a crash when the caller passes `fsync` or calls `sync` afterwards. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
 
 `createFrom` streams the other way and is **not** on the C surface, deliberately. The file backend writes the reader straight into the temp file, so a Zig caller can store an asset larger than memory. Swift's `create(stream:)` drains into `Data` first — exactly what the Swift package always did — because a pull-callback across C buys nothing for a consumer that already has the bytes in an `AsyncThrowingStream`. Export it only if a Swift caller genuinely needs to write something it cannot hold.
 
@@ -67,7 +67,8 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | `bundle://` via CoreFoundation, Darwin-gated | Real bundle search semantics rather than a directory approximation. Elsewhere the type keeps its shape and reports `Unsupported`, so the dispatch union stays exhaustive and the cross-compiles link. |
 | `Environ` is an explicit capability on `Storage.init` | `std.Io` exposes no environment access at all, and `container://` must resolve a home directory. Passing it in also makes resolution hermetically testable. |
 | Allocation comes from `self.allocator` | ZIGSTYLE forbids re-asking for an allocator in our own methods. Results are freed with the `Storage` allocator. |
-| `Node` has no back-pointer to `Storage` | Operations live on `Storage`; the reverse needs a construction cycle. |
+| `Node` hosts the operations but takes `*Storage` per call | The address is the subject of the sentence, which is how the Swift wrapper already reads. A stored back-pointer was rejected: it ties a `Node` to one `Storage`'s lifetime, and `Node` is deliberately constructible without a `Storage`, able to outlive one, and shareable across threads. `Storage.backendFor` is public so `Node` can route through it. |
+| The container and bundle backends' `file` borrow is bound in `backendFor`, not `init` | `init` returns `Self` by value and Zig does not guarantee the copy is elided, so `&self.file` taken there addresses the init frame and dangles the moment it returns — measurably, not theoretically. Binding on every dispatch costs two stores and keeps `Storage` movable. Do not "optimise" it back into `init`. |
 | `build.zig.zon` is the version source of truth | One declaration, read by `build.zig`, the FFI, and `make tag` — nothing can drift. |
 | No install; in-tree pkg-config; git-URL consumption deferred | Nothing is distributed yet, so nothing is installed. Revisit with a committed `.a` or a `.binaryTarget` when an external consumer exists. |
 | The conformance suite is the only home for behavioural tests | Generic over the backend, so a change must hold on all four. Swift tests cover the boundary and must not duplicate it. |
@@ -75,9 +76,10 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | Swift keeps `StorageServiceProtocol` and the four services | Drop-in fidelity for existing callers. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped instead. |
 | Linux and Windows are compile-only | Catches the compile-time platform mistakes, which is most of them, at near-zero cost. |
 | The C surface carries `content_type` and a write `limit` | Both existed in the byte layer but were missing from the FFI's request structs, so a caller-set content type was silently dropped and `write(length:)` could not be expressed. |
-| Durability is a plain `sync: bool`, last parameter on all five mutators | An options struct was rejected for the same reason `CreateOptions` was, and an enum is a type a caller has to learn for one bit. With `replace` gone it is the only bool on `create`, so the call site reads unambiguously. |
+| Durability is a plain `fsync: bool`, last parameter on all five mutators | An options struct was rejected for the same reason `CreateOptions` was, and an enum is a type a caller has to learn for one bit. It is named `fsync`, not `sync`, because Zig forbids a parameter shadowing a container declaration and `Storage.sync` exists — the two cannot share a name. |
+| A standalone `sync(node)` alongside the flag | A durability barrier that writes nothing, so a caller can batch unsynced writes and pay one device round trip instead of one per call. `memory://` and `bundle://` return success without acting, since neither can hold a pending write — a caller iterating mixed schemes never special-cases them. |
 | `create` always replaces; there is no `replace` flag | Checking for an existing asset inside `create` could never be race-free — another writer can win between the check and the rename — so the guarantee was illusory. Ownership moves to the caller, who calls `exists` when it matters. This removed the flag from the Zig API, the C struct, and the Swift surface alike. |
-| `sync` syncs the file, never the parent directory | The `fsync` before the rename is what stops a half-written asset. A directory sync would only close a *lost-update* window, has no spelling in `std.Io.Dir`, and fails on Windows. `remove` therefore takes no `sync` at all — a durable unlink is exactly the directory sync ruled out. |
+| Syncing covers the file, never the parent directory | The `fsync` before the rename is what stops a half-written asset. A directory sync would only close a *lost-update* window, has no spelling in `std.Io.Dir`, and fails on Windows. `remove` therefore takes no `fsync` at all — a durable unlink is exactly the directory sync ruled out. |
 | A failed `fsync` is its own error, `NotDurable` | Collapsing it into `Permanent` would make "the write failed" and "the write landed but may not survive" indistinguishable. It is deliberately off the `Transient`/`Permanent` retry axis: retrying an `append` that already landed appends twice. Which of the two happened is told by the *method*, not the code — `create` leaves the destination untouched, the in-place three do not. |
 | Both JSON layers always sync | Configuration is precisely what must not be half-written after a crash, so `JsonFormat` and `StorageJSONFormat` pass `true` with no opt-out. |
 

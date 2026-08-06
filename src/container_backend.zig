@@ -34,7 +34,13 @@ pub const ContainerBackend = struct {
     /// arrives as an explicit capability rather than being read from a global —
     /// which is also what lets tests drive resolution hermetically.
     environ: std.process.Environ,
-    /// The file backend every resolved address is forwarded to.
+    /// The file backend every resolved address is forwarded to. Borrowed, never
+    /// owned.
+    ///
+    /// `Storage` rebinds this on every dispatch rather than at construction, so a
+    /// backend it owns holds `undefined` here until the first operation routes
+    /// through it. Only a caller that invokes this backend directly — the FFI's
+    /// per-call overrides, and the tests — supplies a real pointer up front.
     file: *mod.FileBackend,
     /// Overrides the resolved base directory. Borrowed, not owned.
     ///
@@ -47,7 +53,8 @@ pub const ContainerBackend = struct {
     ///
     /// - `allocator`: Allocator to draw from.
     /// - `environ`: Process environment the base directory is resolved from.
-    /// - `file`: The file backend every resolved address is forwarded to.
+    /// - `file`: The file backend every resolved address is forwarded to. May be
+    ///   `undefined` when the owner rebinds it before first use, as `Storage` does.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ, file: *mod.FileBackend) Self {
         return .{ .allocator = allocator, .environ = environ, .file = file };
@@ -102,15 +109,15 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `bytes`: The contents to store.
-    /// - `sync`: Whether the contents must reach the storage medium before this
+    /// - `fsync`: Whether the contents must reach the storage medium before this
     ///   reports success; forwarded to the file backend.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
         // The content type is the caller's, or the one the container URL implies —
         // resolve it before forwarding so the synthesized node agrees.
         try resolved.setContentType(node.effectiveContentType());
-        return self.file.create(io, &resolved, bytes, sync);
+        return self.file.create(io, &resolved, bytes, fsync);
     }
 
     /// Write the resolved asset from a stream, replacing whatever was there.
@@ -118,13 +125,13 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to write.
     /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `sync`: Whether the contents must reach the storage medium before this
+    /// - `fsync`: Whether the contents must reach the storage medium before this
     ///   reports success; forwarded to the file backend.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, sync: bool) mod.StorageError!void {
+    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
         try resolved.setContentType(node.effectiveContentType());
-        return self.file.createFrom(io, &resolved, reader, sync);
+        return self.file.createFrom(io, &resolved, reader, fsync);
     }
 
     /// Overwrite part of the resolved asset, which must already exist.
@@ -134,12 +141,12 @@ pub const ContainerBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `sync`: Whether the bytes must reach the storage medium before this
+    /// - `fsync`: Whether the bytes must reach the storage medium before this
     ///   reports success; forwarded to the file backend.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, sync: bool) mod.StorageError!void {
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.write(io, &resolved, bytes, offset, length, sync);
+        return self.file.write(io, &resolved, bytes, offset, length, fsync);
     }
 
     /// Append to the resolved asset, which must already exist.
@@ -147,12 +154,12 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `sync`: Whether the bytes must reach the storage medium before this
+    /// - `fsync`: Whether the bytes must reach the storage medium before this
     ///   reports success; forwarded to the file backend.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, sync: bool) mod.StorageError!void {
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.append(io, &resolved, bytes, sync);
+        return self.file.append(io, &resolved, bytes, fsync);
     }
 
     /// Shrink the resolved asset. Never extends.
@@ -160,12 +167,22 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `sync`: Whether the new size must reach the storage medium before this
+    /// - `fsync`: Whether the new size must reach the storage medium before this
     ///   reports success; forwarded to the file backend.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, sync: bool) mod.StorageError!void {
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
         var resolved = try self.fileNode(node);
         defer resolved.deinit();
-        return self.file.truncate(io, &resolved, length, sync);
+        return self.file.truncate(io, &resolved, length, fsync);
+    }
+
+    /// Flush the resolved asset's contents to the storage medium.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to flush.
+    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        var resolved = try self.fileNode(node);
+        defer resolved.deinit();
+        return self.file.sync(io, &resolved);
     }
 
     /// Walk the resolved directory. Yields `file://` URLs, not `container://` ones.
