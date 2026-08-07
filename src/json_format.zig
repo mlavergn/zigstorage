@@ -36,20 +36,19 @@ pub const JsonFormat = struct {
     /// `T?` because its values are reference-counted.
     ///
     /// - `T`: The type to decode into.
-    /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to decode.
     /// - Returns: The decoded value and the arena owning it, or null when the
     ///   asset is absent, unreadable, or not valid `T`.
-    pub fn load(comptime T: type, storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(T) {
-        const bytes = node.read(storage, .all) catch |err| {
+    pub fn load(comptime T: type, node: *mod.Node) ?std.json.Parsed(T) {
+        const bytes = node.read(.all) catch |err| {
             log.debug("{s}:{d} :: load read [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
             return null;
         };
-        defer storage.allocator.free(bytes);
+        defer node.allocator.free(bytes);
 
-        return std.json.parseFromSlice(T, storage.allocator, bytes, .{
+        return std.json.parseFromSlice(T, node.allocator, bytes, .{
             .allocate = .alloc_always,
         }) catch |err| {
             log.debug("{s}:{d} :: load decode [{s}] [{t}]", .{
@@ -66,19 +65,18 @@ pub const JsonFormat = struct {
     /// file is exactly the failure this layer exists to prevent.
     ///
     /// - `value`: The value to encode.
-    /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to write.
     /// - Returns: Whether the write landed.
-    pub fn save(value: anytype, storage: *mod.Storage, node: *mod.Node) bool {
-        const bytes = Self.encode(storage.allocator, value) catch |err| {
+    pub fn save(value: anytype, node: *mod.Node) bool {
+        const bytes = Self.encode(node.allocator, value) catch |err| {
             log.debug("{s}:{d} :: save encode [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
             return false;
         };
-        defer storage.allocator.free(bytes);
+        defer node.allocator.free(bytes);
 
-        node.create(storage, bytes, true) catch |err| {
+        Self.replace(node, bytes) catch |err| {
             log.debug("{s}:{d} :: save write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -91,17 +89,16 @@ pub const JsonFormat = struct {
     /// key, or the decode is missing.
     ///
     /// - `T`: The type to decode into.
-    /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to decode from.
     /// - `key`: The top-level key whose value is decoded.
     /// - Returns: The decoded value and the arena owning it, or null when the
     ///   asset, the key, or the decode is missing.
-    pub fn loadKey(comptime T: type, storage: *mod.Storage, node: *mod.Node, key: []const u8) ?std.json.Parsed(T) {
-        var object = Self.readObject(storage, node) orelse return null;
+    pub fn loadKey(comptime T: type, node: *mod.Node, key: []const u8) ?std.json.Parsed(T) {
+        var object = Self.readObject(node) orelse return null;
         defer object.deinit();
 
         const slice = object.value.object.get(key) orelse return null;
-        return std.json.parseFromValue(T, storage.allocator, slice, .{
+        return std.json.parseFromValue(T, node.allocator, slice, .{
             .allocate = .alloc_always,
         }) catch |err| {
             log.debug("{s}:{d} :: loadKey [{s}] in [{s}] [{t}]", .{
@@ -120,12 +117,11 @@ pub const JsonFormat = struct {
     /// As with `save`, the write is always fsynced.
     ///
     /// - `value`: The value to encode.
-    /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to update.
     /// - `key`: The top-level key to set.
     /// - Returns: Whether the write landed.
-    pub fn updateKey(value: anytype, storage: *mod.Storage, node: *mod.Node, key: []const u8) bool {
-        const allocator = storage.allocator;
+    pub fn updateKey(value: anytype, node: *mod.Node, key: []const u8) bool {
+        const allocator = node.allocator;
 
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
@@ -134,7 +130,7 @@ pub const JsonFormat = struct {
         // A corrupt or absent asset resets rather than failing, so a damaged file
         // cannot wedge a store forever.
         var object: std.json.Value = blk: {
-            var parsed = Self.readObject(storage, node) orelse {
+            var parsed = Self.readObject(node) orelse {
                 break :blk .{ .object = .empty };
             };
             defer parsed.deinit();
@@ -168,7 +164,7 @@ pub const JsonFormat = struct {
         };
         defer allocator.free(bytes);
 
-        node.create(storage, bytes, true) catch |err| {
+        Self.replace(node, bytes) catch |err| {
             log.debug("{s}:{d} :: updateKey write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -177,18 +173,32 @@ pub const JsonFormat = struct {
         return true;
     }
 
+    /// Replace the asset's whole body with `bytes`, atomically.
+    ///
+    /// A reader sees the previous document or the new one and never a partial —
+    /// a half-written configuration file is the failure this layer exists to
+    /// prevent. A failure part-way through leaves the asset untouched.
+    ///
+    /// - `node`: The asset to replace.
+    /// - `bytes`: The contents to store.
+    fn replace(node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        try node.open();
+        errdefer node.abort();
+        try node.append(bytes);
+        try node.sync();
+    }
+
     /// Read the asset as a JSON object, or null when it is absent, unreadable, or
     /// not an object. Absence is the normal empty-store case, not an error.
     ///
-    /// - `storage`: The storage the operation goes through.
     /// - `node`: The asset to read.
     /// - Returns: The parsed object and the arena owning it, or null when the
     ///   asset is absent, unreadable, or not a JSON object.
-    fn readObject(storage: *mod.Storage, node: *mod.Node) ?std.json.Parsed(std.json.Value) {
-        const bytes = node.read(storage, .all) catch return null;
-        defer storage.allocator.free(bytes);
+    fn readObject(node: *mod.Node) ?std.json.Parsed(std.json.Value) {
+        const bytes = node.read(.all) catch return null;
+        defer node.allocator.free(bytes);
 
-        const parsed = std.json.parseFromSlice(std.json.Value, storage.allocator, bytes, .{
+        const parsed = std.json.parseFromSlice(std.json.Value, node.allocator, bytes, .{
             .allocate = .alloc_always,
         }) catch |err| {
             log.debug("{s}:{d} :: readObject [{s}] [{t}]", .{
@@ -322,15 +332,13 @@ const Settings = struct {
 
 test "json format round-trips a typed value" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///settings.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///settings.json");
     defer node.deinit();
 
-    try std.testing.expect(mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 2 }, &storage, &node));
+    try std.testing.expect(mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 2 }, &node));
 
-    const loaded = mod.JsonFormat.load(Settings, &storage, &node).?;
+    const loaded = mod.JsonFormat.load(Settings, &node).?;
     defer loaded.deinit();
     try std.testing.expectEqualStrings("dark", loaded.value.theme);
     try std.testing.expectEqual(2, loaded.value.scale);
@@ -338,16 +346,14 @@ test "json format round-trips a typed value" {
 
 test "json format output is sorted and indented" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///stable.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///stable.json");
     defer node.deinit();
 
     // Declaration order is theme-then-scale; the output must be sorted anyway.
-    try std.testing.expect(mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 2 }, &storage, &node));
+    try std.testing.expect(mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 2 }, &node));
 
-    const bytes = try node.read(&storage, .all);
+    const bytes = try node.read(.all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings(
         \\{
@@ -359,130 +365,118 @@ test "json format output is sorted and indented" {
 
 test "json format load returns null for a missing asset" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///absent.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///absent.json");
     defer node.deinit();
 
-    try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &storage, &node));
+    try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &node));
 }
 
 test "json format load returns null for corrupt json" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///corrupt.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///corrupt.json");
     defer node.deinit();
-    try node.create(&storage, "{not json", false);
+    try node.open();
+    try node.append("{not json");
+    try node.sync();
 
-    try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &storage, &node));
+    try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &node));
 }
 
 test "json format save reports failure rather than throwing" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
     // A bundle is read-only, so the write cannot land — and must say so instead
     // of propagating an error into a best-effort API.
-    var node = try storage.url("bundle:///Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Reference.json");
     defer node.deinit();
 
-    try std.testing.expect(!mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 1 }, &storage, &node));
+    try std.testing.expect(!mod.JsonFormat.save(Settings{ .theme = "dark", .scale = 1 }, &node));
 }
 
 test "json format partial keys preserve siblings" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///shared.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///shared.json");
     defer node.deinit();
 
     // Two stores sharing one file, each owning one top-level key.
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "editor"));
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "light", .scale = 1 }, &storage, &node, "viewer"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &node, "editor"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "light", .scale = 1 }, &node, "viewer"));
 
-    const editor = mod.JsonFormat.loadKey(Settings, &storage, &node, "editor").?;
+    const editor = mod.JsonFormat.loadKey(Settings, &node, "editor").?;
     defer editor.deinit();
     try std.testing.expectEqualStrings("dark", editor.value.theme);
 
-    const viewer = mod.JsonFormat.loadKey(Settings, &storage, &node, "viewer").?;
+    const viewer = mod.JsonFormat.loadKey(Settings, &node, "viewer").?;
     defer viewer.deinit();
     try std.testing.expectEqualStrings("light", viewer.value.theme);
 }
 
 test "json format updateKey overwrites only its own key" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///overwrite.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///overwrite.json");
     defer node.deinit();
 
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "a"));
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "light", .scale = 1 }, &storage, &node, "b"));
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "solar", .scale = 3 }, &storage, &node, "a"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &node, "a"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "light", .scale = 1 }, &node, "b"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "solar", .scale = 3 }, &node, "a"));
 
-    const a = mod.JsonFormat.loadKey(Settings, &storage, &node, "a").?;
+    const a = mod.JsonFormat.loadKey(Settings, &node, "a").?;
     defer a.deinit();
     try std.testing.expectEqualStrings("solar", a.value.theme);
 
-    const b = mod.JsonFormat.loadKey(Settings, &storage, &node, "b").?;
+    const b = mod.JsonFormat.loadKey(Settings, &node, "b").?;
     defer b.deinit();
     try std.testing.expectEqualStrings("light", b.value.theme);
 }
 
 test "json format loadKey returns null for an absent key" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///keys.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///keys.json");
     defer node.deinit();
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "present"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &node, "present"));
 
     try std.testing.expectEqual(
         @as(?std.json.Parsed(Settings), null),
-        mod.JsonFormat.loadKey(Settings, &storage, &node, "absent"),
+        mod.JsonFormat.loadKey(Settings, &node, "absent"),
     );
 }
 
 test "json format updateKey resets a corrupt asset rather than failing" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///damaged.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///damaged.json");
     defer node.deinit();
-    try node.create(&storage, "}{ broken", false);
+    try node.open();
+    try node.append("}{ broken");
+    try node.sync();
 
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &storage, &node, "fresh"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &node, "fresh"));
 
-    const fresh = mod.JsonFormat.loadKey(Settings, &storage, &node, "fresh").?;
+    const fresh = mod.JsonFormat.loadKey(Settings, &node, "fresh").?;
     defer fresh.deinit();
     try std.testing.expectEqualStrings("dark", fresh.value.theme);
 }
 
 test "json format updateKey output stays byte-stable across rewrites" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///churn.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///churn.json");
     defer node.deinit();
 
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "zulu"));
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "alpha"));
-    const first = try node.read(&storage, .all);
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &node, "zulu"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &node, "alpha"));
+    const first = try node.read(.all);
     defer allocator.free(first);
 
     // Rewriting the same values must reproduce the same bytes, whatever order the
     // keys were introduced in — otherwise every save churns the diff.
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &storage, &node, "zulu"));
-    const second = try node.read(&storage, .all);
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &node, "zulu"));
+    const second = try node.read(.all);
     defer allocator.free(second);
 
     try std.testing.expectEqualStrings(first, second);
@@ -492,8 +486,6 @@ test "json format updateKey output stays byte-stable across rewrites" {
 test "json format works over the file backend" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var storage = mod.Storage.init(allocator, io, .{ .block = .empty });
-    defer storage.deinit();
 
     var seed: [8]u8 = undefined;
     io.random(&seed);
@@ -508,13 +500,13 @@ test "json format works over the file backend" {
     const url = try std.fmt.allocPrint(allocator, "file://{s}/settings.json", .{directory});
     defer allocator.free(url);
 
-    var node = try storage.url(url);
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
     defer node.deinit();
 
     // The format layer is backend-agnostic: identical calls, different scheme.
-    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 4 }, &storage, &node, "editor"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 4 }, &node, "editor"));
 
-    const loaded = mod.JsonFormat.loadKey(Settings, &storage, &node, "editor").?;
+    const loaded = mod.JsonFormat.loadKey(Settings, &node, "editor").?;
     defer loaded.deinit();
     try std.testing.expectEqual(4, loaded.value.scale);
 }

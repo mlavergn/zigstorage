@@ -31,7 +31,7 @@ func node(_ address: String) throws(StorageError) -> StorageNode {
 /// Exercise the byte layer: create, append, and read back with attributes.
 func showBytes() async throws {
     let greeting: StorageNode = try node("memory:///demo/greeting.txt")
-    try await greeting.create(data: Data("hello".utf8))
+    try await greeting.replace(data: Data("hello".utf8))
     try await greeting.append(data: Data(", storage".utf8))
     try await greeting.fetchAttributes()
 

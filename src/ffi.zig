@@ -27,8 +27,8 @@ pub const ErrorCode = enum(c_int) {
     /// The library was not initialised, or a handle was null.
     invalidState = 12,
     /// An `fsync` request could not be honoured. Whether the asset changed depends
-    /// on the operation: `create` leaves the previous contents in place, while the
-    /// in-place mutations have already landed.
+    /// on what was in flight: committing a session leaves the previous contents in
+    /// place, while in-place mutations have already landed.
     notDurable = 13,
 
     /// The code a C caller sees for `err`.
@@ -110,7 +110,6 @@ const Runtime = struct {
     const Self = @This();
 
     threaded: std.Io.Threaded,
-    storage: mod.Storage,
     async_storage: mod.AsyncStorage,
     /// Owned copies of the process-wide defaults, if any were supplied.
     container_root: ?[]const u8 = null,
@@ -185,7 +184,6 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
 
     created.* = .{
         .threaded = .init(allocator, .{}),
-        .storage = undefined,
         .async_storage = undefined,
     };
     if (options) |config| {
@@ -195,12 +193,7 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
             return .outOfMemory;
     }
 
-    // The environment is unavailable through `Io`, so `container://` resolves from
-    // an explicit root: the process default set here, or a per-call override.
-    created.storage = .init(allocator, created.threaded.io(), .{ .block = .empty });
-    created.async_storage = .init(&created.storage);
-    if (created.container_root) |root| created.storage.container.root = root;
-    if (created.bundle_path) |path| created.storage.bundle.default_bundle_path = path;
+    created.async_storage = .init(created.threaded.io());
 
     runtime = created;
     return .ok;
@@ -215,7 +208,6 @@ export fn inferise_storage_deinit() void {
 
     const allocator = std.heap.smp_allocator;
     current.async_storage.deinit();
-    current.storage.deinit();
     if (current.container_root) |root| allocator.free(root);
     if (current.bundle_path) |path| allocator.free(path);
     current.threaded.deinit();
@@ -272,9 +264,23 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
 
     const allocator = current.allocator();
     const node = allocator.create(NodeHandle) catch return null;
-    node.* = mod.Node.init(allocator, std.mem.span(text)) catch {
+    // The environment is unavailable through `Io`, so `container://` resolves from
+    // an explicit root rather than `$HOME`: the process default applied just below,
+    // or a per-call override.
+    node.* = mod.Node.init(allocator, current.threaded.io(), .{ .block = .empty }, std.mem.span(text)) catch {
         allocator.destroy(node);
         return null;
+    };
+    // The node owns its backend, so a process-wide default is written onto that
+    // backend rather than onto anything shared — two handles cannot interfere.
+    if (node.backend) |*backend| switch (backend.*) {
+        .container => |*container| {
+            if (current.container_root) |root| container.root = root;
+        },
+        .bundle => |*bundle| {
+            if (current.bundle_path) |path| bundle.default_bundle_path = path;
+        },
+        else => {},
     };
     return node;
 }
@@ -354,30 +360,53 @@ export fn inferise_storage_read(handle: ?*NodeHandle, request: ?*const ReadReque
     call.submit("read", .{parameters.range()}, Bridge.bytes);
     return .ok;
 }
-
-/// Write an asset whole.
+/// Begin replacing an asset's contents, staged until `inferise_storage_sync`.
+///
+/// The staged contents start empty. Write into them with `inferise_storage_write`
+/// or `inferise_storage_append`; `inferise_storage_sync` commits atomically, and
+/// `inferise_storage_abort` discards. Freeing the node discards too.
 ///
 /// - `handle`: The node the operation runs against.
-/// - `request`: The bytes to store, the content type, and any per-call overrides.
+/// - `request`: The content type to record, and any per-call overrides. The byte
+///   fields are ignored — nothing is written by this call.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_create(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn inferise_storage_open(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const node = handle orelse return .invalidState;
-    // Record the caller's content type before submitting: the backend reads it
-    // off the node when it stores the asset.
+    // Recorded before submitting: the backend reads it off the node when the
+    // session commits.
     if (parameters.content_type) |text| {
         node.setContentType(std.mem.span(text)) catch return .outOfMemory;
     }
 
     const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
-    const payload = call.context.adopt(parameters.slice()) orelse {
-        call.context.release();
-        return .outOfMemory;
-    };
-    call.submit("create", .{ payload, parameters.fsync }, Bridge.empty);
+    call.submit("open", .{}, Bridge.empty);
     return .ok;
+}
+
+/// Discard a staged replacement, leaving the asset untouched. Synchronous, and
+/// safe to call when no session is open.
+///
+/// - `handle`: The node whose session is discarded.
+/// - Returns: `ok`, or `invalidState` when the library is uninitialised or the
+///   handle is null.
+export fn inferise_storage_abort(handle: ?*NodeHandle) ErrorCode {
+    if (runtime == null) return .invalidState;
+    const node = handle orelse return .invalidState;
+    node.abort();
+    return .ok;
+}
+
+/// Whether a replacement is staged and awaiting a commit.
+///
+/// - `handle`: The node to test.
+/// - Returns: True when a session is open on the node.
+export fn inferise_storage_is_open(handle: ?*NodeHandle) bool {
+    if (runtime == null) return false;
+    const node = handle orelse return false;
+    return node.isOpen();
 }
 
 /// Overwrite part of an asset that must already exist.
@@ -395,7 +424,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("write", .{ payload, parameters.offset, parameters.writeLength(), parameters.fsync }, Bridge.empty);
+    call.submit("write", .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
     return .ok;
 }
 
@@ -413,7 +442,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
         call.context.release();
         return .outOfMemory;
     };
-    call.submit("append", .{ payload, parameters.fsync }, Bridge.empty);
+    call.submit("append", .{payload}, Bridge.empty);
     return .ok;
 }
 
@@ -421,22 +450,22 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
 ///
 /// - `handle`: The node the operation runs against.
 /// - `length`: The size to shrink to.
-/// - `fsync`: Whether the new size must reach the storage medium before the
-///   callback reports success.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, fsync: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) orelse return .invalidState;
-    call.submit("truncate", .{ length, fsync }, Bridge.empty);
+    call.submit("truncate", .{length}, Bridge.empty);
     return .ok;
 }
 
-/// Flush an asset's contents to the storage medium.
+/// Commit a staged replacement, or flush the asset when none is staged.
 ///
-/// Writes nothing; makes writes that already landed durable. `memory://` and
-/// `bundle://` succeed without doing anything.
+/// With a session open this is the commit point: the staged contents are made
+/// durable and swapped in atomically, and the session ends whether it succeeds or
+/// fails. With no session open it makes writes that already landed durable, and
+/// `memory://` and `bundle://` succeed without doing anything.
 ///
 /// - `handle`: The node the operation runs against.
 /// - `options`: Per-call overrides, or null for the process defaults.
@@ -529,7 +558,7 @@ export fn inferise_storage_enumerate_open(handle: ?*NodeHandle, options: ?*const
 
     const allocator = current.allocator();
     const iterator = allocator.create(IteratorHandle) catch return .outOfMemory;
-    iterator.* = openWalk(current, node, options) catch |err| {
+    iterator.* = openWalk(node, options) catch |err| {
         allocator.destroy(iterator);
         return ErrorCode.from(err);
     };
@@ -593,7 +622,7 @@ pub const ReadRequest = extern struct {
     }
 };
 
-/// Parameters for `create`, `write`, and `append`.
+/// Parameters for `open`, `write`, and `append`.
 pub const WriteRequest = extern struct {
     bytes: ?[*]const u8 = null,
     length: usize = 0,
@@ -601,13 +630,9 @@ pub const WriteRequest = extern struct {
     /// How many bytes of `bytes` to lay down; `has_limit` false means all of them.
     limit: u64 = 0,
     has_limit: bool = false,
-    /// `create` only: the content type to record, or null to infer it from the URL.
+    /// `open` only: the content type to record, or null to infer it from the URL.
     content_type: ?[*:0]const u8 = null,
     options: ?*const Options = null,
-    /// Whether the bytes must reach the storage medium before the callback
-    /// reports success. False keeps the pre-1.2.0 behaviour, so a zeroed struct
-    /// behaves as it always did.
-    fsync: bool = false,
 
     /// The bytes this request carries.
     /// - Returns: The bytes the request carries, empty when it carries none.
@@ -637,44 +662,24 @@ const Call = struct {
     node: *NodeHandle,
     context: *CallContext,
 
-    /// Submit `method` to whichever backend this call should use.
+    /// Submit `method` against this call's node.
     ///
-    /// An override routes to the per-call backend instance; otherwise the shared
-    /// `Storage` router handles it. Backend methods take `io` explicitly while
-    /// `Storage` holds it as a field, which is why the argument tuples differ.
+    /// Per-call overrides are written onto the node's own backend by `begin`, not
+    /// routed to a separate instance: a node owns its backend, so there is nothing
+    /// shared for two calls to race over, and an override that persists is what lets
+    /// a session span several calls.
     ///
     /// - `method`: Name of the backend method to invoke.
     /// - `extra`: Arguments beyond the receiver and the node.
     /// - `bridge`: Completion bridge matching this operation's result type.
     fn submit(self: Self, comptime method: []const u8, extra: anytype, comptime bridge: anytype) void {
-        const io = self.current.storage.io;
         // The bridge's result type names the operation's payload, so the typed
         // completion is derived rather than restated per call site.
         const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".params[1].type.?).error_union.payload;
         const completion: mod.Completion(Payload) = .{ .context = self.context, .function = bridge };
-        const scheme = self.node.scheme();
-
-        if (scheme == .container) {
-            if (self.context.container) |*backend| {
-                return self.current.async_storage.submit(
-                    @field(mod.ContainerBackend, method),
-                    .{ backend, io, self.node } ++ extra,
-                    completion,
-                );
-            }
-        }
-        if (scheme == .bundle) {
-            if (self.context.bundle) |*backend| {
-                return self.current.async_storage.submit(
-                    @field(mod.BundleBackend, method),
-                    .{ backend, io, self.node } ++ extra,
-                    completion,
-                );
-            }
-        }
         return self.current.async_storage.submit(
             @field(mod.Node, method),
-            .{ self.node, &self.current.storage } ++ extra,
+            .{self.node} ++ extra,
             completion,
         );
     }
@@ -692,8 +697,32 @@ fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, optio
     const current = runtime orelse return null;
     const node = handle orelse return null;
     const callback = completion orelse return null;
+    applyOverrides(node, options) catch return null;
     const context = CallContext.create(current, callback, user, options) orelse return null;
     return .{ .current = current, .node = node, .context = context };
+}
+
+/// Write this call's overrides onto the node's own backend.
+///
+/// Safe because the backend belongs to this node alone: two calls carrying
+/// different roots touch different backends and cannot interfere. The values are
+/// copied, so they outlive the call — which a session needs, spanning as it does an
+/// `open`, several appends, and a `sync`.
+///
+/// - `node`: The node whose backend is configured.
+/// - `options`: Per-call overrides, or null to leave the backend as it is.
+fn applyOverrides(node: *NodeHandle, options: ?*const Options) mod.StorageError!void {
+    const config = options orelse return;
+    const backend = &(node.backend orelse return);
+    switch (backend.*) {
+        .container => |*container| {
+            if (config.container_root) |root| try container.setRoot(std.mem.span(root));
+        },
+        .bundle => |*bundle| {
+            if (config.bundle_path) |path| try bundle.setDefaultBundlePath(std.mem.span(path));
+        },
+        else => {},
+    }
 }
 
 /// Carries the C callback and the caller's context through a Zig completion.
@@ -707,21 +736,6 @@ const CallContext = struct {
     allocator: std.mem.Allocator,
     completion: Completion,
     user: ?*anyopaque,
-    /// Per-call backends built from this call's overrides.
-    ///
-    /// Configuration travels with the call rather than being written onto the
-    /// shared backends: two operations carrying different roots would otherwise
-    /// race, and with a concurrent `Io` two operations in flight is the normal
-    /// case. Both are cheap value structs borrowing the shared file backend.
-    container: ?mod.ContainerBackend = null,
-    bundle: ?mod.BundleBackend = null,
-    /// Owned copies of the override strings.
-    ///
-    /// The backends hold slices into these, and the operation runs after
-    /// submission returns — so borrowing the caller's C strings would be a
-    /// use-after-free the moment a Swift `withCString` scope closed.
-    container_root: ?[]const u8 = null,
-    bundle_path: ?[]const u8 = null,
     /// Where streamed chunks go, when this call is a stream.
     chunk: ?Chunk = null,
     /// Buffer backing `writer`.
@@ -750,22 +764,9 @@ const CallContext = struct {
         context.* = .{ .allocator = allocator, .completion = completion, .user = user };
         context.writer = .{ .vtable = &ChunkSink.vtable, .buffer = &context.writer_buffer };
 
-        if (options) |config| {
-            if (config.container_root) |root| {
-                context.container_root = allocator.dupe(u8, std.mem.span(root)) catch {
-                    context.release();
-                    return null;
-                };
-                context.container = .initRooted(allocator, &current.storage.file, context.container_root.?);
-            }
-            if (config.bundle_path) |path| {
-                context.bundle_path = allocator.dupe(u8, std.mem.span(path)) catch {
-                    context.release();
-                    return null;
-                };
-                context.bundle = .initWithBundle(allocator, &current.storage.file, context.bundle_path.?);
-            }
-        }
+        // Overrides are not held here: `begin` writes them onto the node's own
+        // backend, which is what lets them outlive a single call.
+        _ = options;
         return context;
     }
 
@@ -782,8 +783,6 @@ const CallContext = struct {
     /// Free the context and everything it owns.
     fn release(self: *Self) void {
         const allocator = self.allocator;
-        if (self.container_root) |root| allocator.free(root);
-        if (self.bundle_path) |path| allocator.free(path);
         if (self.payload) |bytes| allocator.free(bytes);
         allocator.destroy(self);
     }
@@ -905,31 +904,16 @@ const Bridge = struct {
     }
 };
 
-/// Open a walk, honouring any per-call override without touching shared state.
+/// Open a walk, honouring any per-call override.
 ///
-/// - `current`: The process-global runtime.
 /// - `node`: The directory whose contents are walked.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: An open walk; the caller must close it.
-fn openWalk(current: *Runtime, node: *NodeHandle, options: ?*const Options) mod.StorageError!IteratorHandle {
-    const io = current.storage.io;
-    const allocator = current.allocator();
-
-    if (options) |config| {
-        if (node.scheme() == .container) {
-            if (config.container_root) |root| {
-                var backend: mod.ContainerBackend = .initRooted(allocator, &current.storage.file, std.mem.span(root));
-                return .{ .container = try backend.enumerate(io, node) };
-            }
-        }
-        if (node.scheme() == .bundle) {
-            if (config.bundle_path) |path| {
-                var backend: mod.BundleBackend = .initWithBundle(allocator, &current.storage.file, std.mem.span(path));
-                return .{ .bundle = try backend.enumerate(io, node) };
-            }
-        }
-    }
-    return node.enumerate(&current.storage);
+fn openWalk(node: *NodeHandle, options: ?*const Options) mod.StorageError!IteratorHandle {
+    // Written onto the node's own backend, exactly as `begin` does for the
+    // submitted operations — there is no shared state left to avoid touching.
+    try applyOverrides(node, options);
+    return node.enumerate();
 }
 
 /// Copy an optional C string.

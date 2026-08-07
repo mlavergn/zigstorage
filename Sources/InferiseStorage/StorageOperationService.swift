@@ -27,17 +27,31 @@ enum StorageOperationService {
         return outcome.data ?? Data()
     }
 
-    /// Write the asset whole, replacing whatever was there, recording the node's
-    /// content type.
+    /// Begin replacing the asset's contents, recording the node's content type.
+    ///
+    /// The staged contents start empty and are committed by `sync`.
     /// - Parameters:
-    ///   - node: The asset to write.
-    ///   - data: The bytes to store.
-    ///   - fsync: When true, the bytes must reach the storage medium before this returns.
+    ///   - node: The asset to replace.
     ///   - options: Per-call configuration.
-    static func create(_ node: StorageNode, data: Data, fsync: Bool, options: StorageOptionsModel) async throws(StorageError) {
-        _ = try await self.submitWrite(node, data: data, offset: 0, length: Int64.max, fsync: fsync, contentType: node.contentType, options: options) { handle, request, context, completion in
-            inferise_storage_create(handle, request, context, completion)
+    static func open(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await self.submitWrite(node, data: Data(), offset: 0, length: Int64.max, contentType: node.contentType, options: options) { handle, request, context, completion in
+            inferise_storage_open(handle, request, context, completion)
         }
+    }
+
+    /// Discard a staged replacement, leaving the asset untouched.
+    /// - Parameters:
+    ///   - node: The asset whose session is discarded.
+    static func abort(_ node: StorageNode) {
+        _ = inferise_storage_abort(node.handle)
+    }
+
+    /// Whether a replacement is staged and awaiting a commit.
+    /// - Parameters:
+    ///   - node: The asset to test.
+    /// - Returns: Whether a session is open on the node.
+    static func isOpen(_ node: StorageNode) -> Bool {
+        inferise_storage_is_open(node.handle)
     }
 
     /// Overwrite up to `length` bytes at `offset` in an asset that must already exist.
@@ -46,10 +60,9 @@ enum StorageOperationService {
     ///   - data: The bytes to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    ///   - fsync: When true, the bytes must reach the storage medium before this returns.
     ///   - options: Per-call configuration.
-    static func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64, fsync: Bool, options: StorageOptionsModel) async throws(StorageError) {
-        _ = try await self.submitWrite(node, data: data, offset: offset, length: length, fsync: fsync, contentType: nil, options: options) { handle, request, context, completion in
+    static func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await self.submitWrite(node, data: data, offset: offset, length: length, contentType: nil, options: options) { handle, request, context, completion in
             inferise_storage_write(handle, request, context, completion)
         }
     }
@@ -58,10 +71,9 @@ enum StorageOperationService {
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - data: The bytes to append.
-    ///   - fsync: When true, the bytes must reach the storage medium before this returns.
     ///   - options: Per-call configuration.
-    static func append(_ node: StorageNode, data: Data, fsync: Bool, options: StorageOptionsModel) async throws(StorageError) {
-        _ = try await self.submitWrite(node, data: data, offset: 0, length: Int64.max, fsync: fsync, contentType: nil, options: options) { handle, request, context, completion in
+    static func append(_ node: StorageNode, data: Data, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await self.submitWrite(node, data: data, offset: 0, length: Int64.max, contentType: nil, options: options) { handle, request, context, completion in
             inferise_storage_append(handle, request, context, completion)
         }
     }
@@ -70,12 +82,11 @@ enum StorageOperationService {
     /// - Parameters:
     ///   - node: The asset to shrink.
     ///   - length: The size to shrink to.
-    ///   - fsync: When true, the new size must reach the storage medium before this returns.
     ///   - options: Per-call configuration.
-    static func truncate(_ node: StorageNode, length: Int64, fsync: Bool, options: StorageOptionsModel) async throws(StorageError) {
+    static func truncate(_ node: StorageNode, length: Int64, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_truncate(node.handle, UInt64(max(0, length)), fsync, optionsPointer, context, completion)
+                inferise_storage_truncate(node.handle, UInt64(max(0, length)), optionsPointer, context, completion)
             }
         }
     }
@@ -92,9 +103,9 @@ enum StorageOperationService {
         }
     }
 
-    /// Flush an asset's contents to the storage medium.
+    /// Commit a staged replacement, or make the asset durable when none is staged.
     /// - Parameters:
-    ///   - node: The asset to flush.
+    ///   - node: The asset to commit or make durable.
     ///   - options: Per-call configuration.
     static func sync(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
@@ -158,18 +169,17 @@ enum StorageOperationService {
     ///   - data: The bytes the request carries.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of `data` to lay down; `Int64.max` means all of them.
-    ///   - fsync: When true, the bytes must reach the storage medium before this returns.
     ///   - contentType: Content type to record, or nil to infer it from the URL.
     ///   - options: Per-call configuration.
     ///   - call: The C entry point this operation submits through.
     /// - Returns: The operation's outcome.
-    private static func submitWrite(_ node: StorageNode, data: Data, offset: Int64, length: Int64, fsync: Bool, contentType: String?, options: StorageOptionsModel, _ call: @escaping (OpaquePointer?, UnsafePointer<inferise_storage_write_request>?, UnsafeMutableRawPointer?, inferise_storage_completion?) -> inferise_storage_error) async throws(StorageError) -> StorageOutcomeModel {
+    private static func submitWrite(_ node: StorageNode, data: Data, offset: Int64, length: Int64, contentType: String?, options: StorageOptionsModel, _ call: @escaping (OpaquePointer?, UnsafePointer<inferise_storage_write_request>?, UnsafeMutableRawPointer?, inferise_storage_completion?) -> inferise_storage_error) async throws(StorageError) -> StorageOutcomeModel {
         try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 Self.withOptionalCString(contentType) { typePointer in
                     data.withUnsafeBytes { buffer in
                         let isCapped: Bool = length < Int64.max
-                        var request: inferise_storage_write_request = inferise_storage_write_request(bytes: buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), length: buffer.count, offset: UInt64(max(0, offset)), limit: isCapped ? UInt64(max(0, length)) : 0, has_limit: isCapped, content_type: typePointer, options: optionsPointer, fsync: fsync)
+                        var request: inferise_storage_write_request = inferise_storage_write_request(bytes: buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), length: buffer.count, offset: UInt64(max(0, offset)), limit: isCapped ? UInt64(max(0, length)) : 0, has_limit: isCapped, content_type: typePointer, options: optionsPointer)
                         return withUnsafePointer(to: &request) { call(node.handle, $0, context, completion) }
                     }
                 }

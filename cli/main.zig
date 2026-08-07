@@ -1,6 +1,25 @@
 const std = @import("std");
 const mod = @import("zigstorage");
 
+/// The directory the walkthrough writes its scratch assets into.
+///
+/// - `allocator`: Allocator to draw from.
+/// - `environ`: Process environment the location is read from.
+/// - Returns: The directory path, owned by the caller.
+fn temporaryDirectory(allocator: std.mem.Allocator, environ: std.process.Environ) ![]const u8 {
+    for ([_][]const u8{ "TMPDIR", "TEMP", "TMP" }) |key| {
+        const value = environ.getAlloc(allocator, key) catch continue;
+        defer allocator.free(value);
+        // macOS sets TMPDIR with a trailing separator; joining onto it unchecked
+        // yields a doubled one.
+        const trimmed = std.mem.trimEnd(u8, value, "/\\");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
+    // The working directory always exists and is writable often enough for a demo,
+    // which is the only caller.
+    return allocator.dupe(u8, ".");
+}
+
 /// Sample document for the format-layer walkthrough.
 const Palette = struct {
     theme: []const u8,
@@ -18,6 +37,7 @@ pub const std_options: std.Options = .{
 /// - `init`: Runtime-supplied process state.
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    const alloc = init.gpa;
 
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &buffer);
@@ -25,20 +45,42 @@ pub fn main(init: std.process.Init) !void {
 
     try out.print("Zig Storage {s}\n\n", .{mod.Version.string});
 
-    var storage = mod.Storage.init(init.gpa, io, init.minimal.environ);
-    defer storage.deinit();
+    // A node owns the backend its scheme names, so the walkthrough runs over
+    // `file://`, whose state is the filesystem and therefore shared between the
+    // several nodes below. Under `memory://` each node would be its own store and
+    // the enumeration would find nothing.
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    // Read from the environment rather than hardcoded: a scratch directory is a
+    // per-platform, per-user value, and `/tmp` does not exist on Windows.
+    const scratch = try temporaryDirectory(alloc, init.minimal.environ);
+    defer alloc.free(scratch);
+    const directory_path = try std.fmt.allocPrint(alloc, "{s}/zigstorage-demo-{x}", .{
+        scratch, std.mem.readInt(u64, &seed, .little),
+    });
+    defer alloc.free(directory_path);
+    defer std.Io.Dir.cwd().deleteTree(io, directory_path) catch |err| {
+        std.log.warn("{s}:{d} :: leaked demo dir [{t}]", .{ @src().file, @src().line, err });
+    };
+
+    const greeting_url = try std.fmt.allocPrint(alloc, "file://{s}/greeting.txt", .{directory_path});
+    defer alloc.free(greeting_url);
 
     // Every operation goes through the same API regardless of backend; only the
     // scheme differs.
-    var node = try storage.url("memory:///demo/greeting.txt");
+    var node = try mod.Node.init(alloc, io, init.minimal.environ, greeting_url);
     defer node.deinit();
 
-    try node.create(&storage, "hello", false);
-    try node.append(&storage, ", storage", false);
-    try node.fetchAttributes(&storage);
+    try node.open();
 
-    const bytes = try node.read(&storage, .all);
-    defer init.gpa.free(bytes);
+    try node.append("hello");
+
+    try node.sync();
+    try node.append(", storage");
+    try node.fetchAttributes();
+
+    const bytes = try node.read(.all);
+    defer alloc.free(bytes);
 
     try out.print("{s}\n", .{node.url});
     try out.print("  content  {s}\n", .{bytes});
@@ -46,21 +88,25 @@ pub fn main(init: std.process.Init) !void {
     try out.print("  type     {s}\n", .{node.content_type.?});
     try out.print("  etag     {s}\n\n", .{node.etag.?});
 
-    var directory = try storage.url("memory:///demo/");
+    const directory_url = try std.fmt.allocPrint(alloc, "file://{s}/", .{directory_path});
+    defer alloc.free(directory_url);
+    var directory = try mod.Node.init(alloc, io, init.minimal.environ, directory_url);
     defer directory.deinit();
-    var walk = try directory.enumerate(&storage);
+    var walk = try directory.enumerate();
     defer walk.close();
-    while (try walk.next()) |url| try out.print("  under demo/: {s}\n", .{url});
+    while (try walk.next()) |url| try out.print("  under the demo directory: {s}\n", .{url});
 
     // The format layer sits on top of the byte layer, so it works over any
-    // backend — here memory, but the calls would be identical for file://.
-    var settings = try storage.url("memory:///demo/settings.json");
+    // backend — the calls would be identical for container:// or memory://.
+    const settings_url = try std.fmt.allocPrint(alloc, "file://{s}/settings.json", .{directory_path});
+    defer alloc.free(settings_url);
+    var settings = try mod.Node.init(alloc, io, init.minimal.environ, settings_url);
     defer settings.deinit();
-    _ = mod.JsonFormat.updateKey(Palette{ .theme = "dark", .scale = 2 }, &storage, &settings, "editor");
-    _ = mod.JsonFormat.updateKey(Palette{ .theme = "light", .scale = 1 }, &storage, &settings, "viewer");
+    _ = mod.JsonFormat.updateKey(Palette{ .theme = "dark", .scale = 2 }, &settings, "editor");
+    _ = mod.JsonFormat.updateKey(Palette{ .theme = "light", .scale = 1 }, &settings, "viewer");
 
-    const document = try settings.read(&storage, .all);
-    defer init.gpa.free(document);
+    const document = try settings.read(.all);
+    defer alloc.free(document);
     try out.print("\n{s}\n{s}\n", .{ settings.url, document });
 
     try out.print("\nbackends: memory, file, container, bundle\n", .{});

@@ -109,29 +109,73 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         StorageStreamService.stream(self, offset: offset, length: length, options: .none)
     }
 
-    /// Write `data` as the asset's whole body, replacing whatever was there.
+    /// Begin replacing this asset's contents, staged until `sync()`.
     ///
-    /// Overwriting is unconditional. A caller that must not clobber an existing
-    /// asset checks `exists()` first.
-    /// - Parameters:
-    ///   - data: The bytes to store.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable` and leaves the previous
-    ///     contents in place.
-    public func create(data: Data, fsync: Bool = false) async throws(StorageError) {
-        try await StorageOperationService.create(self, data: data, fsync: fsync, options: .none)
+    /// The staged contents start empty: this is a replacement, not an edit of what
+    /// is already there, and the asset need not exist. `write` and `append` build
+    /// the new contents while the session is open, `read` keeps returning the
+    /// previous ones, and `sync()` commits — atomically, so a reader sees the old
+    /// contents or the new ones and never a partial asset.
+    ///
+    /// `abort()` discards the session, as does releasing the node. Overwriting is
+    /// unconditional: a caller that must not clobber an existing asset checks
+    /// `exists()` first.
+    public func open() async throws(StorageError) {
+        try await StorageOperationService.open(self, options: .none)
     }
 
-    /// Drain `stream` and write it as the asset's whole body, replacing whatever
-    /// was there.
+    /// Discard a staged replacement, leaving the asset untouched.
+    ///
+    /// Does nothing when no session is open, so a caller unwinding an error can call
+    /// it unconditionally.
+    public func abort() {
+        StorageOperationService.abort(self)
+    }
+
+    /// Whether a replacement is staged and awaiting `sync()`.
+    public var isOpen: Bool {
+        StorageOperationService.isOpen(self)
+    }
+
+    /// Replace this asset's whole body with `data`, atomically.
+    ///
+    /// A reader sees the previous contents or the new ones and never a partial
+    /// asset. The asset need not already exist, and is left untouched if the
+    /// replacement fails part-way through.
     /// - Parameters:
-    ///   - stream: The streamed body to drain.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable` and leaves the previous
-    ///     contents in place.
-    public func create(stream: AsyncThrowingStream<Data, any Error>, fsync: Bool = false) async throws(StorageError) {
-        let drained: Data = try await Self.drain(stream)
-        try await StorageOperationService.create(self, data: drained, fsync: fsync, options: .none)
+    ///   - data: The bytes to store.
+    public func replace(data: Data) async throws(StorageError) {
+        try await self.open()
+        do {
+            try await self.append(data: data)
+            try await self.sync()
+        } catch {
+            self.abort()
+            throw error
+        }
+    }
+
+    /// Replace this asset's whole body with everything `stream` yields, atomically.
+    ///
+    /// Each chunk is appended as it arrives, so the body is never held whole — an
+    /// asset larger than memory can be stored this way. Nothing is visible to a
+    /// reader until the stream ends and the session commits.
+    /// - Parameters:
+    ///   - stream: The streamed body to store.
+    public func replace(stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
+        try await self.open()
+        do {
+            for try await chunk: Data in stream {
+                try await self.append(data: chunk)
+            }
+            try await self.sync()
+        } catch let error as StorageError {
+            self.abort()
+            throw error
+        } catch {
+            self.abort()
+            throw StorageError.permanent
+        }
     }
 
     /// Overwrite up to `length` bytes at `offset`. The asset must exist and
@@ -140,11 +184,8 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///   - data: The bytes to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and unlike `create` the
-    ///     overwrite has already happened.
-    public func write(data: Data, offset: Int64 = 0, length: Int64 = Int64.max, fsync: Bool = false) async throws(StorageError) {
-        try await StorageOperationService.write(self, data: data, offset: offset, length: length, fsync: fsync, options: .none)
+    public func write(data: Data, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
+        try await StorageOperationService.write(self, data: data, offset: offset, length: length, options: .none)
     }
 
     /// Drain `stream` and overwrite up to `length` bytes at `offset`.
@@ -152,43 +193,31 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///   - stream: The streamed body to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and unlike `create` the
-    ///     overwrite has already happened.
-    public func write(stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max, fsync: Bool = false) async throws(StorageError) {
+    public func write(stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
         let drained: Data = try await Self.drain(stream)
-        try await StorageOperationService.write(self, data: drained, offset: offset, length: length, fsync: fsync, options: .none)
+        try await StorageOperationService.write(self, data: drained, offset: offset, length: length, options: .none)
     }
 
     /// Append to the end of an asset that must already exist.
     /// - Parameters:
     ///   - data: The bytes to append.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the append has already
-    ///     happened — retrying it would append twice.
-    public func append(data: Data, fsync: Bool = false) async throws(StorageError) {
-        try await StorageOperationService.append(self, data: data, fsync: fsync, options: .none)
+    public func append(data: Data) async throws(StorageError) {
+        try await StorageOperationService.append(self, data: data, options: .none)
     }
 
     /// Drain `stream` and append it to an asset that must already exist.
     /// - Parameters:
     ///   - stream: The streamed body to append.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the append has already
-    ///     happened — retrying it would append twice.
-    public func append(stream: AsyncThrowingStream<Data, any Error>, fsync: Bool = false) async throws(StorageError) {
+    public func append(stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
         let drained: Data = try await Self.drain(stream)
-        try await StorageOperationService.append(self, data: drained, fsync: fsync, options: .none)
+        try await StorageOperationService.append(self, data: drained, options: .none)
     }
 
     /// Shrink the asset to at most `length` bytes. Never extends.
     /// - Parameters:
     ///   - length: The size to shrink to.
-    ///   - fsync: When true, the new size must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the asset has already
-    ///     been shrunk.
-    public func truncate(length: Int64, fsync: Bool = false) async throws(StorageError) {
-        try await StorageOperationService.truncate(self, length: length, fsync: fsync, options: .none)
+    public func truncate(length: Int64) async throws(StorageError) {
+        try await StorageOperationService.truncate(self, length: length, options: .none)
     }
 
     /// Stream every asset under this address, recursively.
@@ -207,12 +236,17 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.remove(self, options: .none)
     }
 
-    /// Flush this asset's contents to the storage medium.
+    /// Commit a staged replacement, or make this asset durable when none is staged.
     ///
-    /// Writes nothing; it makes writes that already landed durable, so a caller
-    /// that batched several `fsync: false` writes pays one device round trip
-    /// here instead of one per call. `memory://` and `bundle://` succeed without
-    /// doing anything, since neither can hold a pending write.
+    /// With a session open this is the commit point: the staged contents are made
+    /// durable and swapped in atomically, so a reader sees the previous contents or
+    /// the new ones and never a partial asset. The session ends either way.
+    ///
+    /// With no session open it makes writes that already landed durable — how
+    /// `write`, `append`, and `truncate` are made to survive a crash — and batching
+    /// several under one call pays a single device round trip. `memory://` and
+    /// `bundle://` succeed without doing anything, since neither can hold a pending
+    /// write.
     public func sync() async throws(StorageError) {
         try await StorageOperationService.sync(self, options: .none)
     }

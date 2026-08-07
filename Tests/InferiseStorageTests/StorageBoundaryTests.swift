@@ -30,34 +30,33 @@ struct StorageBoundaryTests {
         let node: StorageNode = try address("round-trip.bin")
         let payload: Data = Data("through the boundary".utf8)
 
-        try await node.create(data: payload)
+        try await node.replace(data: payload)
         let read: Data = try await node.read()
         #expect(read == payload)
     }
 
-    /// Verifies that the durability flag crosses the boundary and changes nothing
-    /// a caller can observe. The guarantee itself is only visible across a crash,
-    /// so what is asserted is that `sync` reaches the C layer and round-trips.
-    @Test("a fsync write crosses the boundary")
-    func durableWriteRoundTrips() async throws {
-        let node: StorageNode = try address("fsync.bin")
+    /// Verifies that in-place mutations compose on top of a committed session,
+    /// which is the division of labour between the two.
+    @Test("in-place mutations follow a commit")
+    func inPlaceMutationsFollowACommit() async throws {
+        let node: StorageNode = try address("composed.bin")
         let payload: Data = Data("durably through the boundary".utf8)
 
-        try await node.create(data: payload, fsync: true)
-        try await node.append(data: Data("!".utf8), fsync: true)
-        try await node.truncate(length: Int64(payload.count), fsync: true)
+        try await node.replace(data: payload)
+        try await node.append(data: Data("!".utf8))
+        try await node.truncate(length: Int64(payload.count))
 
         let read: Data = try await node.read()
         #expect(read == payload)
     }
 
-    /// Verifies that the standalone sync crosses the boundary as a barrier: it
-    /// writes nothing, and leaves batched unsynced writes intact.
+    /// Verifies that sync with no session open is a barrier: it writes nothing and
+    /// leaves batched in-place writes intact.
     @Test("a standalone sync crosses the boundary")
     func standaloneSyncRoundTrips() async throws {
         let node: StorageNode = try address("standalone-sync.bin")
 
-        try await node.create(data: Data("batched".utf8))
+        try await node.replace(data: Data("batched".utf8))
         try await node.append(data: Data(" writes".utf8))
         try await node.sync()
 
@@ -69,7 +68,7 @@ struct StorageBoundaryTests {
     @Test("an empty asset round-trips without a null buffer")
     func emptyRoundTrip() async throws {
         let node: StorageNode = try address("empty.bin")
-        try await node.create(data: Data())
+        try await node.replace(data: Data())
         let read: Data = try await node.read()
         #expect(read.isEmpty)
     }
@@ -89,7 +88,7 @@ struct StorageBoundaryTests {
         let url: URL = try #require(URL(string: "bundle:///Reference.json"))
         let node: StorageNode = try StorageNode(url)
         await #expect(throws: StorageError.unsupported) {
-            try await node.create(data: Data("x".utf8))
+            try await node.replace(data: Data("x".utf8))
         }
     }
 
@@ -116,7 +115,7 @@ struct StorageBoundaryTests {
     @Test("attributes populate in place")
     func attributesPopulate() async throws {
         let node: StorageNode = try address("attrs.json")
-        try await node.create(data: Data("{}".utf8))
+        try await node.replace(data: Data("{}".utf8))
         try await node.fetchAttributes()
 
         #expect(node.size == 2)
@@ -130,7 +129,7 @@ struct StorageBoundaryTests {
     func streamYieldsWholeAsset() async throws {
         let node: StorageNode = try address("stream.bin")
         let payload: Data = Data(repeating: 0x7A, count: 150 * 1024)
-        try await node.create(data: payload)
+        try await node.replace(data: payload)
 
         var received: Data = Data()
         var chunks: Int = 0
@@ -151,7 +150,7 @@ struct StorageBoundaryTests {
         let base: String = "memory:///swift-tests/\(UUID().uuidString)"
         for index in 0..<8 {
             let url: URL = try #require(URL(string: "\(base)/walk/\(index).bin"))
-            try await StorageNode(url).create(data: Data("x".utf8))
+            try await StorageNode(url).replace(data: Data("x".utf8))
         }
 
         let directoryURL: URL = try #require(URL(string: "\(base)/walk/"))
@@ -166,13 +165,22 @@ struct StorageBoundaryTests {
     }
 
     /// Verifies that enumeration finds every asset beneath a prefix.
+    ///
+    /// Runs over `file://` rather than `memory://`: a node owns the backend its
+    /// scheme names, so several `memory://` nodes are several stores and one could
+    /// never see another's assets. A `file://` node's state is the filesystem, which
+    /// every node shares.
     @Test("enumeration finds every asset beneath a prefix")
     func enumerationIsRecursive() async throws {
-        let base: String = "memory:///swift-tests/\(UUID().uuidString)"
+        let root: URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zigstorage-enumerate-\(UUID().uuidString)")
+        defer { StorageServiceTests.discard(root) }
+
+        let base: String = "file://\(root.path)"
         let first: URL = try #require(URL(string: "\(base)/tree/one.bin"))
         let second: URL = try #require(URL(string: "\(base)/tree/deep/two.bin"))
-        try await StorageNode(first).create(data: Data("1".utf8))
-        try await StorageNode(second).create(data: Data("2".utf8))
+        try await StorageNode(first).replace(data: Data("1".utf8))
+        try await StorageNode(second).replace(data: Data("2".utf8))
 
         let directoryURL: URL = try #require(URL(string: "\(base)/tree/"))
         var seen: Int = 0
@@ -192,7 +200,7 @@ struct StorageBoundaryTests {
                 group.addTask {
                     let url: URL = try #require(URL(string: "\(base)/bulk/\(index).bin"))
                     let node: StorageNode = try StorageNode(url)
-                    try await node.create(data: Data(String(index).utf8))
+                    try await node.replace(data: Data(String(index).utf8))
                     let read: Data = try await node.read()
                     return Int(String(bytes: read, encoding: .utf8) ?? "") ?? -1
                 }
@@ -224,7 +232,7 @@ struct StorageAddedApiTests {
     func callerContentTypeSurvives() async throws {
         let node: StorageNode = try address("data.bin")
         node.contentType = "text/csv"
-        try await node.create(data: Data("a,b".utf8))
+        try await node.replace(data: Data("a,b".utf8))
 
         node.contentType = nil
         try await node.fetchAttributes()
@@ -235,7 +243,7 @@ struct StorageAddedApiTests {
     @Test("an unset content type is inferred from the URL")
     func inferredContentTypeStillApplies() async throws {
         let node: StorageNode = try address("data.json")
-        try await node.create(data: Data("{}".utf8))
+        try await node.replace(data: Data("{}".utf8))
         try await node.fetchAttributes()
         #expect(node.contentType == "application/json")
     }
@@ -244,7 +252,7 @@ struct StorageAddedApiTests {
     @Test("write honours the length cap")
     func writeHonoursLengthCap() async throws {
         let node: StorageNode = try address("capped.bin")
-        try await node.create(data: Data("0123456789".utf8))
+        try await node.replace(data: Data("0123456789".utf8))
 
         try await node.write(data: Data("ABCDEF".utf8), offset: 0, length: 2)
         let read: Data = try await node.read()
@@ -255,7 +263,7 @@ struct StorageAddedApiTests {
     @Test("an uncapped write lays down everything")
     func uncappedWriteWritesAll() async throws {
         let node: StorageNode = try address("uncapped.bin")
-        try await node.create(data: Data("0123456789".utf8))
+        try await node.replace(data: Data("0123456789".utf8))
 
         try await node.write(data: Data("ABCD".utf8), offset: 2)
         let read: Data = try await node.read()
@@ -267,7 +275,7 @@ struct StorageAddedApiTests {
     func streamReassembles() async throws {
         let node: StorageNode = try address("stream.bin")
         let payload: Data = Data(repeating: 0x41, count: 200 * 1024)
-        try await node.create(data: payload)
+        try await node.replace(data: payload)
 
         var received: Data = Data()
         for try await chunk in node.stream() {
@@ -280,7 +288,7 @@ struct StorageAddedApiTests {
     @Test("a bounded stream honours its range")
     func boundedStreamHonoursRange() async throws {
         let node: StorageNode = try address("range.bin")
-        try await node.create(data: Data("0123456789".utf8))
+        try await node.replace(data: Data("0123456789".utf8))
 
         var received: Data = Data()
         for try await chunk in node.stream(offset: 2, length: 3) {

@@ -34,50 +34,68 @@ pub const ContainerBackend = struct {
     /// arrives as an explicit capability rather than being read from a global —
     /// which is also what lets tests drive resolution hermetically.
     environ: std.process.Environ,
-    /// The file backend every resolved address is forwarded to. Borrowed, never
-    /// owned.
+    /// The file backend every resolved address is forwarded to.
     ///
-    /// `Storage` rebinds this on every dispatch rather than at construction, so a
-    /// backend it owns holds `undefined` here until the first operation routes
-    /// through it. Only a caller that invokes this backend directly — the FFI's
-    /// per-call overrides, and the tests — supplies a real pointer up front.
-    file: *mod.FileBackend,
-    /// Overrides the resolved base directory. Borrowed, not owned.
+    /// Owned by value rather than borrowed. A file backend holds nothing unique —
+    /// its temp-file counter is process-wide — so a private one costs a word and
+    /// removes the interior pointer that a borrow would need, along with every way
+    /// that pointer could go stale when this value is moved or returned.
+    file: mod.FileBackend,
+    /// Overrides the resolved base directory, owned.
     ///
-    /// This is the test seam matching Swift's `init(applicationSupport:)`, and it
-    /// is how the FFI honours a per-instance override without a process-global
-    /// setter: the backend is cheap enough to construct per call.
+    /// This is the test seam matching Swift's `init(applicationSupport:)`, and how
+    /// the FFI honours a per-instance override: a node owns its backend, so writing
+    /// the override here cannot affect any other node. Owned rather than borrowed
+    /// because it has to outlive the call that set it — a session spans several.
     root: ?[]const u8 = null,
+    /// Whether `root` was allocated here and must be freed.
+    owns_root: bool = false,
 
     /// Create a backend that resolves its base directory from `environ`.
     ///
     /// - `allocator`: Allocator to draw from.
     /// - `environ`: Process environment the base directory is resolved from.
-    /// - `file`: The file backend every resolved address is forwarded to. May be
-    ///   `undefined` when the owner rebinds it before first use, as `Storage` does.
     /// - Returns: The initialised value.
-    pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ, file: *mod.FileBackend) Self {
-        return .{ .allocator = allocator, .environ = environ, .file = file };
+    pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ) Self {
+        return .{ .allocator = allocator, .environ = environ, .file = .init(allocator) };
     }
 
     /// A backend pinned to an explicit base directory, bypassing the environment.
     ///
     /// - `allocator`: Allocator to draw from.
-    /// - `file`: The file backend every resolved address is forwarded to.
     /// - `root`: Base directory to resolve against.
     /// - Returns: The initialised value.
-    pub fn initRooted(allocator: std.mem.Allocator, file: *mod.FileBackend, root: []const u8) Self {
+    pub fn initRooted(allocator: std.mem.Allocator, root: []const u8) Self {
         return .{
             .allocator = allocator,
             .environ = .{ .block = .empty },
-            .file = file,
+            .file = .init(allocator),
             .root = root,
         };
     }
 
-    /// Release the backend. It owns nothing.
+    /// Replace the base directory this backend resolves against.
+    ///
+    /// The override lasts until it is replaced again, so it holds across a session's
+    /// `open`, appends, and `sync`. `path` need not outlive the call.
+    ///
+    /// - `path`: The base directory to resolve against.
+    pub fn setRoot(self: *Self, path: []const u8) mod.StorageError!void {
+        // Copied so the value outlives the caller's buffer, which for the FFI is a
+        // C string that may be freed the moment the submitting call returns.
+        const copy = try self.allocator.dupe(u8, path);
+        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.root = copy;
+        self.owns_root = true;
+    }
+
+    /// Release the backend, the file backend it forwards through, and any owned
+    /// base-directory override.
     pub fn deinit(self: *Self) void {
-        _ = self;
+        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.owns_root = false;
+        self.root = null;
+        self.file.deinit();
     }
 
     /// Read up to `range` bytes of the resolved asset.
@@ -87,7 +105,7 @@ pub const ContainerBackend = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.read(io, &resolved, range);
     }
@@ -99,39 +117,37 @@ pub const ContainerBackend = struct {
     /// - `writer`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
     pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.streamTo(io, &resolved, writer, range);
     }
 
-    /// Write the resolved asset whole, replacing whatever was there.
+    /// Begin a replacement of the resolved asset, staged until `sync` commits it.
+    ///
+    /// The staged contents start empty: this is a replacement, not an edit of what
+    /// is already there. Nothing is visible to a reader until the commit, and the
+    /// previous contents stand until then.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `bytes`: The contents to store.
-    /// - `fsync`: Whether the contents must reach the storage medium before this
-    ///   reports success; forwarded to the file backend.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+    /// - `node`: The asset to replace.
+    pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        // The content type is the caller's, or the one the container URL implies —
-        // resolve it before forwarding so the synthesized node agrees.
+        // Resolved once, here: the file backend keeps the destination path for the
+        // whole session, so the later calls never re-resolve.
         try resolved.setContentType(node.effectiveContentType());
-        return self.file.create(io, &resolved, bytes, fsync);
+        return self.file.open(io, &resolved);
     }
 
-    /// Write the resolved asset from a stream, replacing whatever was there.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `fsync`: Whether the contents must reach the storage medium before this
-    ///   reports success; forwarded to the file backend.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
-        defer resolved.deinit();
-        try resolved.setContentType(node.effectiveContentType());
-        return self.file.createFrom(io, &resolved, reader, fsync);
+    /// Discard a staged replacement, leaving the asset untouched.
+    pub fn abort(self: *Self) void {
+        self.file.abort();
+    }
+
+    /// Whether a replacement is staged and awaiting `sync`.
+    /// - Returns: Whether a session is open.
+    pub fn isOpen(self: *const Self) bool {
+        return self.file.isOpen();
     }
 
     /// Overwrite part of the resolved asset, which must already exist.
@@ -141,12 +157,10 @@ pub const ContainerBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `fsync`: Whether the bytes must reach the storage medium before this
-    ///   reports success; forwarded to the file backend.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.write(io, &resolved, bytes, offset, length, fsync);
+        return self.file.write(io, &resolved, bytes, offset, length);
     }
 
     /// Append to the resolved asset, which must already exist.
@@ -154,12 +168,10 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `fsync`: Whether the bytes must reach the storage medium before this
-    ///   reports success; forwarded to the file backend.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.append(io, &resolved, bytes, fsync);
+        return self.file.append(io, &resolved, bytes);
     }
 
     /// Shrink the resolved asset. Never extends.
@@ -167,20 +179,19 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `fsync`: Whether the new size must reach the storage medium before this
-    ///   reports success; forwarded to the file backend.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.truncate(io, &resolved, length, fsync);
+        return self.file.truncate(io, &resolved, length);
     }
 
-    /// Flush the resolved asset's contents to the storage medium.
+    /// Commit a staged replacement, or make the resolved asset durable when none
+    /// is staged.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to flush.
+    /// - `node`: The asset to commit or make durable.
     pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.sync(io, &resolved);
     }
@@ -191,7 +202,7 @@ pub const ContainerBackend = struct {
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
     pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.enumerate(io, &resolved);
     }
@@ -201,7 +212,7 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
     pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
 
         try self.file.fetchAttributes(io, &resolved);
@@ -219,7 +230,7 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.remove(io, &resolved);
     }
@@ -230,22 +241,25 @@ pub const ContainerBackend = struct {
     /// - `node`: The asset or directory to test for.
     /// - Returns: Whether anything exists at the address.
     pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.exists(io, &resolved);
     }
 
     /// The `file://` node a container address resolves to. The caller deinits.
     ///
+    /// - `io`: I/O implementation the resolved node carries.
     /// - `node`: The `container://` or `bundle://` address to resolve.
     /// - Returns: The resolved `file://` node; the caller must deinit it.
-    fn fileNode(self: *Self, node: *mod.Node) mod.StorageError!mod.Node {
+    fn fileNode(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.Node {
         const resolved = try self.resolve(node);
         defer self.allocator.free(resolved);
 
         const url = try std.fmt.allocPrint(self.allocator, "file://{s}", .{resolved});
         defer self.allocator.free(url);
-        return mod.Node.init(self.allocator, url);
+        // The resolved node is an address carrier for `self.file`, which does the
+        // work; the backend it builds for itself is an empty struct and unused.
+        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
     }
 
     /// Map a container address to a real filesystem path.
@@ -383,9 +397,7 @@ test "container backend passes the conformance suite" {
     var temp = try TempDirectory.init(allocator, io, "container");
     defer temp.deinit();
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
     defer backend.deinit();
 
     try mod.Conformance.runAll(
@@ -404,20 +416,20 @@ test "container backend accepts an empty host and localhost" {
     var temp = try TempDirectory.init(allocator, io, "container-host");
     defer temp.deinit();
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
     defer backend.deinit();
 
-    var empty_host = try mod.Node.init(allocator, "container:///Application Support/a.json");
+    var empty_host = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/a.json");
     defer empty_host.deinit();
-    try backend.create(io, &empty_host, "{}", false);
+    try backend.open(io, &empty_host);
+    try backend.append(io, &empty_host, "{}");
+    try backend.sync(io, &empty_host);
 
-    var local = try mod.Node.init(allocator, "container://localhost/Application Support/a.json");
+    var local = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container://localhost/Application Support/a.json");
     defer local.deinit();
     try std.testing.expect(try backend.exists(io, &local));
 
-    var upper = try mod.Node.init(allocator, "container://LOCALHOST/Application Support/a.json");
+    var upper = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container://LOCALHOST/Application Support/a.json");
     defer upper.deinit();
     try std.testing.expect(try backend.exists(io, &upper));
 }
@@ -426,12 +438,10 @@ test "container backend rejects a remote host" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, "/tmp");
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp");
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "container://example.com/Application Support/a.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container://example.com/Application Support/a.json");
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.exists(io, &node));
@@ -441,12 +451,10 @@ test "container backend rejects an unknown base directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, "/tmp");
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp");
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "container:///Caches/a.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Caches/a.json");
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.exists(io, &node));
@@ -459,17 +467,17 @@ test "container backend resolves the percent-encoded spelling identically" {
     var temp = try TempDirectory.init(allocator, io, "container-encoded");
     defer temp.deinit();
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
     defer backend.deinit();
 
-    var encoded = try mod.Node.init(allocator, "container:///Application%20Support/enc.json");
+    var encoded = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application%20Support/enc.json");
     defer encoded.deinit();
-    try backend.create(io, &encoded, "{}", false);
+    try backend.open(io, &encoded);
+    try backend.append(io, &encoded, "{}");
+    try backend.sync(io, &encoded);
 
     // The token is matched after decoding, so both spellings address one file.
-    var raw = try mod.Node.init(allocator, "container:///Application Support/enc.json");
+    var raw = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/enc.json");
     defer raw.deinit();
     try std.testing.expect(try backend.exists(io, &raw));
 }
@@ -481,14 +489,14 @@ test "container backend copies attributes back onto the container node" {
     var temp = try TempDirectory.init(allocator, io, "container-attrs");
     defer temp.deinit();
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "container:///Application Support/attrs.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/attrs.json");
     defer node.deinit();
-    try backend.create(io, &node, "{\"a\":1}", false);
+    try backend.open(io, &node);
+    try backend.append(io, &node, "{\"a\":1}");
+    try backend.sync(io, &node);
 
     try backend.fetchAttributes(io, &node);
     try std.testing.expectEqual(@as(?u64, 7), node.size);
@@ -503,16 +511,16 @@ test "container backend enumerate yields file urls" {
     var temp = try TempDirectory.init(allocator, io, "container-walk");
     defer temp.deinit();
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-    var backend = mod.ContainerBackend.initRooted(allocator, &file, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
     defer backend.deinit();
 
-    var asset = try mod.Node.init(allocator, "container:///Application Support/walk/one.json");
+    var asset = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/walk/one.json");
     defer asset.deinit();
-    try backend.create(io, &asset, "{}", false);
+    try backend.open(io, &asset);
+    try backend.append(io, &asset, "{}");
+    try backend.sync(io, &asset);
 
-    var directory = try mod.Node.init(allocator, "container:///Application Support/walk/");
+    var directory = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/walk/");
     defer directory.deinit();
     var iterator = try backend.enumerate(io, &directory);
     defer iterator.close();
@@ -526,13 +534,9 @@ test "container backend enumerate yields file urls" {
 test "container backend derives the base directory from the environment" {
     const allocator = std.testing.allocator;
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-
     var backend = mod.ContainerBackend.init(
         allocator,
         fakeEnviron(&.{ "HOME=/home/tester", "XDG_DATA_HOME=/home/tester/.local/share" }),
-        &file,
     );
     defer backend.deinit();
 
@@ -552,10 +556,7 @@ test "container backend derives the base directory from the environment" {
 test "container backend fails cleanly with no home in the environment" {
     const allocator = std.testing.allocator;
 
-    var file = mod.FileBackend.init(allocator);
-    defer file.deinit();
-
-    var backend = mod.ContainerBackend.init(allocator, fakeEnviron(&.{}), &file);
+    var backend = mod.ContainerBackend.init(allocator, fakeEnviron(&.{}));
     defer backend.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.baseDirectory());

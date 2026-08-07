@@ -64,6 +64,11 @@ pub const MemoryBackend = struct {
     cache: std.StringHashMapUnmanaged(MemoryEntry) = .empty,
     /// Source of monotonically increasing entity tags.
     sequence: u64 = 0,
+    /// Contents being staged by an open session, or null when none is open.
+    ///
+    /// Held outside `cache` so nothing a session writes is visible to a reader
+    /// until `sync` commits it.
+    staged: ?std.ArrayList(u8) = null,
 
     /// Create an empty store.
     ///
@@ -73,14 +78,48 @@ pub const MemoryBackend = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Release every stored asset.
+    /// Release every stored asset, discarding any staged replacement.
     pub fn deinit(self: *Self) void {
+        self.abort();
         var entries = self.cache.iterator();
         while (entries.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.deinit(self.allocator);
         }
         self.cache.deinit(self.allocator);
+    }
+
+    /// Begin a replacement of `node`, staged until `sync` commits it.
+    ///
+    /// The staged contents start empty: this is a replacement, not an edit of what
+    /// is already there. Nothing is visible to a reader until `sync` commits it, and
+    /// the previous contents stand until then.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to replace.
+    pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = io;
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (self.staged != null) {
+            log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.url });
+            return mod.StorageError.Permanent;
+        }
+        self.staged = .empty;
+    }
+
+    /// Discard a staged replacement, leaving the asset untouched.
+    ///
+    /// Does nothing when no session is open, so a caller unwinding an error can call
+    /// it unconditionally.
+    pub fn abort(self: *Self) void {
+        if (self.staged) |*staged| staged.deinit(self.allocator);
+        self.staged = null;
+    }
+
+    /// Whether a replacement is staged and awaiting `sync`.
+    /// - Returns: Whether a session is open.
+    pub fn isOpen(self: *const Self) bool {
+        return self.staged != null;
     }
 
     /// Read up to `range` bytes. The result is zero-based regardless of `range`,
@@ -125,51 +164,6 @@ pub const MemoryBackend = struct {
         };
     }
 
-    /// Store `bytes` at the address, replacing any existing asset. Populates the
-    /// node's attributes in place.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `bytes`: The contents to store.
-    /// - `fsync`: Ignored. Nothing here outlives the process, so there is no medium
-    ///   to reach; the parameter exists so every backend presents one interface.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        _ = fsync;
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
-
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
-
-        if (self.cache.getPtr(node.url)) |existing| {
-            existing.data.clearRetainingCapacity();
-            try existing.data.appendSlice(self.allocator, bytes);
-            try self.refresh(io, node, existing);
-            return;
-        }
-        try self.insert(io, node, bytes);
-    }
-
-    /// Write the asset whole from a stream, replacing any existing asset.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `fsync`: Ignored, as on `create`.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
-
-        // Drained before the lock is taken: a lock is never held across an `Io`
-        // operation, and memory holds the whole asset anyway.
-
-        var collected: std.Io.Writer.Allocating = .init(self.allocator);
-        defer collected.deinit();
-        _ = reader.streamRemaining(&collected.writer) catch |err| {
-            log.debug("{s}:{d} :: drain failed [{t}]", .{ @src().file, @src().line, err });
-            return mod.StorageError.Permanent;
-        };
-        return self.create(io, node, collected.written(), fsync);
-    }
-
     /// Overwrite bytes at `offset`, extending the asset if the write runs past the
     /// end. The asset must exist, and the offset must be within it.
     ///
@@ -178,10 +172,26 @@ pub const MemoryBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `fsync`: Ignored, as on `create`.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
-        _ = fsync;
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        if (self.staged) |*staged| {
+            const start: usize = @intCast(offset);
+            if (start > staged.items.len) {
+                log.debug("{s}:{d} :: staged write offset {d} beyond end {d}", .{
+                    @src().file, @src().line, start, staged.items.len,
+                });
+                return mod.StorageError.Permanent;
+            }
+            const count: usize = switch (length) {
+                .unlimited => bytes.len,
+                .bytes => |wanted| @intCast(@min(wanted, bytes.len)),
+            };
+            const end = start + count;
+            if (end > staged.items.len) try staged.resize(self.allocator, end);
+            @memcpy(staged.items[start..end], bytes[0..count]);
+            return;
+        }
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
@@ -213,10 +223,13 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `fsync`: Ignored, as on `create`.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        _ = fsync;
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        if (self.staged) |*staged| {
+            try staged.appendSlice(self.allocator, bytes);
+            return;
+        }
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
@@ -232,10 +245,13 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `fsync`: Ignored, as on `create`.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
-        _ = fsync;
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        if (self.staged) |*staged| {
+            staged.shrinkRetainingCapacity(@intCast(@min(length, staged.items.len)));
+            return;
+        }
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
@@ -246,18 +262,40 @@ pub const MemoryBackend = struct {
         try self.refresh(io, node, entry);
     }
 
-    /// Flush an asset's contents to the storage medium.
+    /// Commit a staged replacement, or do nothing when none is staged.
     ///
-    /// A no-op that always succeeds. Nothing here outlives the process, so there
-    /// is never an un-flushed write and the request is trivially satisfied — not
-    /// even the asset's existence is checked, because there is nothing the answer
-    /// could change. That keeps a caller iterating mixed schemes from
-    /// special-casing `memory://`.
+    /// With a session open this is the commit point: the staged contents replace the
+    /// asset in one step, so a reader sees the previous contents or the new ones and
+    /// never a partial asset.
+    ///
+    /// With no session open it succeeds without acting. Nothing here outlives the
+    /// process, so no write can ever be pending — not even the asset's existence is
+    /// checked, because nothing about the answer depends on it. That keeps a caller
+    /// iterating mixed schemes from special-casing `memory://`.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to flush.
+    /// - `node`: The asset to commit.
     pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        _ = .{ self, io, node };
+        if (self.staged == null) return;
+
+        var staged = self.staged.?;
+        // Cleared up front so every exit below ends the session exactly once.
+        self.staged = null;
+        defer staged.deinit(self.allocator);
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
+        // One swap under the lock, so a reader sees the previous contents or the new
+        // ones and never a partial asset. An existing entry is refilled rather than
+        // re-inserted: `put` would replace the value and strand the old key and
+        // buffer.
+        if (self.cache.getPtr(node.url)) |existing| {
+            existing.data.clearRetainingCapacity();
+            try existing.data.appendSlice(self.allocator, staged.items);
+            return self.refresh(io, node, existing);
+        }
+        try self.insert(io, node, staged.items);
     }
 
     /// Open a walk over every asset stored beneath the address.
@@ -470,16 +508,20 @@ test "memory backend populates node attributes on every write" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "memory:///attrs.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///attrs.json");
     defer node.deinit();
 
-    try backend.create(io, &node, "{}", false);
+    try backend.open(io, &node);
+
+    try backend.append(io, &node, "{}");
+
+    try backend.sync(io, &node);
     try std.testing.expectEqual(@as(?u64, 2), node.size);
     try std.testing.expectEqualStrings("application/json", node.content_type.?);
     const first_etag = try allocator.dupe(u8, node.etag.?);
     defer allocator.free(first_etag);
 
-    try backend.append(io, &node, "  ", false);
+    try backend.append(io, &node, "  ");
     try std.testing.expectEqual(@as(?u64, 4), node.size);
     // The etag must move on every mutation, or change detection is a lie.
     try std.testing.expect(!std.mem.eql(u8, first_etag, node.etag.?));
@@ -491,13 +533,21 @@ test "memory backend keeps creation time across overwrites" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "memory:///stable.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///stable.bin");
     defer node.deinit();
 
-    try backend.create(io, &node, "one", false);
+    try backend.open(io, &node);
+
+    try backend.append(io, &node, "one");
+
+    try backend.sync(io, &node);
     const created = node.created.?;
 
-    try backend.create(io, &node, "two", false);
+    try backend.open(io, &node);
+
+    try backend.append(io, &node, "two");
+
+    try backend.sync(io, &node);
     try std.testing.expectEqual(created, node.created.?);
 }
 
@@ -511,12 +561,14 @@ test "memory backend never evicts" {
     while (index < 64) : (index += 1) {
         var buffer: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&buffer, "memory:///bulk/{d}.bin", .{index});
-        var node = try mod.Node.init(allocator, url);
+        var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
         defer node.deinit();
-        try backend.create(io, &node, "x", false);
+        try backend.open(io, &node);
+        try backend.append(io, &node, "x");
+        try backend.sync(io, &node);
     }
 
-    var root = try mod.Node.init(allocator, "memory:///bulk/");
+    var root = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///bulk/");
     defer root.deinit();
     var iterator = try backend.enumerate(io, &root);
     defer iterator.close();

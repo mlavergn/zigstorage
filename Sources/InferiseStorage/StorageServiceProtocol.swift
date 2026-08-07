@@ -25,27 +25,18 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Returns: A stream of the asset's bytes.
     func stream(_ node: StorageNode, offset: Int64, length: Int64) -> AsyncThrowingStream<Data, any Error>
 
-    /// Write `data` as the asset's whole body, replacing whatever was there.
+    /// Begin replacing the asset's contents, staged until `sync`.
     ///
-    /// Overwriting is unconditional. A caller that must not clobber an existing
-    /// asset calls `exists` first.
+    /// The staged contents start empty; `write` and `append` build them and `sync`
+    /// commits atomically. `abort` discards the session.
     /// - Parameters:
-    ///   - node: The asset to write.
-    ///   - data: The bytes to store.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable` and leaves the previous
-    ///     contents in place.
-    func create(_ node: StorageNode, data: Data, fsync: Bool) async throws(StorageError)
+    ///   - node: The asset to replace.
+    func open(_ node: StorageNode) async throws(StorageError)
 
-    /// Drain a streamed body and write it as the asset's whole body, replacing
-    /// whatever was there.
+    /// Discard a staged replacement, leaving the asset untouched.
     /// - Parameters:
-    ///   - node: The asset to write.
-    ///   - stream: The streamed body to drain.
-    ///   - fsync: When true, the bytes must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable` and leaves the previous
-    ///     contents in place.
-    func create(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, fsync: Bool) async throws(StorageError)
+    ///   - node: The asset whose session is discarded.
+    func abort(_ node: StorageNode)
 
     /// Overwrite bytes at `offset` in an asset that must already exist.
     /// - Parameters:
@@ -53,10 +44,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - data: The bytes to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    ///   - fsync: When true, the change must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the change has already
-    ///     happened.
-    func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64, fsync: Bool) async throws(StorageError)
+    func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64) async throws(StorageError)
 
     /// Drain a streamed body and overwrite bytes at `offset`.
     /// - Parameters:
@@ -64,37 +52,25 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - stream: The streamed body to lay down.
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
-    ///   - fsync: When true, the change must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the change has already
-    ///     happened.
-    func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64, length: Int64, fsync: Bool) async throws(StorageError)
+    func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64, length: Int64) async throws(StorageError)
 
     /// Append to the end of an asset that must already exist.
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - data: The bytes to append.
-    ///   - fsync: When true, the change must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the change has already
-    ///     happened.
-    func append(_ node: StorageNode, data: Data, fsync: Bool) async throws(StorageError)
+    func append(_ node: StorageNode, data: Data) async throws(StorageError)
 
     /// Drain a streamed body and append it.
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - stream: The streamed body to append.
-    ///   - fsync: When true, the change must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the change has already
-    ///     happened.
-    func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, fsync: Bool) async throws(StorageError)
+    func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError)
 
     /// Shrink the asset to at most `length` bytes. Never extends.
     /// - Parameters:
     ///   - node: The asset to shrink.
     ///   - length: The size to shrink to.
-    ///   - fsync: When true, the change must reach the storage medium before this
-    ///     returns; a failed sync throws `.notDurable`, and the change has already
-    ///     happened.
-    func truncate(_ node: StorageNode, length: Int64, fsync: Bool) async throws(StorageError)
+    func truncate(_ node: StorageNode, length: Int64) async throws(StorageError)
 
     /// Stream every asset under `node`, recursively.
     /// - Parameter node: The directory whose contents are walked.
@@ -109,11 +85,13 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Parameter node: The asset to delete.
     func remove(_ node: StorageNode) async throws(StorageError)
 
-    /// Flush an asset's contents to the storage medium.
+    /// Commit a staged replacement, or make the asset durable when none is staged.
     ///
-    /// Writes nothing; makes writes that already landed durable. `memory://` and
+    /// With a session open this is the commit point, and a reader sees the previous
+    /// contents or the new ones and never a partial asset. Otherwise it makes writes
+    /// that already landed durable, writing nothing itself. `memory://` and
     /// `bundle://` succeed without doing anything.
-    /// - Parameter node: The asset to flush.
+    /// - Parameter node: The asset to commit or make durable.
     func sync(_ node: StorageNode) async throws(StorageError)
 
     /// Whether anything exists at the address.

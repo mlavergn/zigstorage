@@ -12,10 +12,15 @@
  * and its callback fires *before* the submitting call returns — callers must
  * tolerate both orderings.
  *
+ * Submissions are concurrent, not ordered: two calls made back to back may run in
+ * either order. Anything order-dependent must be chained, by submitting the next
+ * call from the previous one's completion. This matters most for a staged
+ * replacement, where open, append, and sync only mean what they say in sequence.
+ *
  * Lifetimes
  * ---------
  * A node handle and the callback context must stay valid until that operation's
- * callback has run. Byte buffers passed to create/write/append need only be valid
+ * callback has run. Byte buffers passed to write/append need only be valid
  * for the duration of the submitting call — the library copies them — so a
  * scoped buffer is safe. Bytes delivered by a read callback are owned by the
  * caller and must be released with inferise_storage_free.
@@ -55,9 +60,10 @@ typedef enum {
     /* Not initialised, or a required argument was null. */
     INFERISE_STORAGE_INVALID_STATE = 12,
     /*
-     * An `fsync` request could not be honoured. Whether the asset changed depends
-     * on the operation: create leaves the previous contents in place, while the
-     * in-place mutations have already landed and are visible.
+     * The contents could not be flushed to the storage medium. Committing a
+     * staged replacement leaves the destination untouched, so a retry is safe.
+     * Flushing in-place mutations means they have already landed and are visible;
+     * only their durability is unknown, so retrying them would apply them twice.
      */
     INFERISE_STORAGE_NOT_DURABLE = 13
 } inferise_storage_error;
@@ -128,7 +134,7 @@ typedef struct {
     const inferise_storage_options *options;
 } inferise_storage_read_request;
 
-/* Parameters for create, write, and append. */
+/* Parameters for open, write, and append. */
 typedef struct {
     const uint8_t *bytes;
     size_t length;
@@ -138,15 +144,9 @@ typedef struct {
     uint64_t limit;
     /* false means "all of `bytes`". */
     bool has_limit;
-    /* create only: content type to record, or null to infer it from the URL. */
+    /* open only: content type to record, or null to infer it from the URL. */
     const char *content_type;
     const inferise_storage_options *options;
-    /*
-     * Whether the bytes must reach the storage medium before the callback
-     * reports success. A failed sync yields NOT_DURABLE. False is the default a
-     * zeroed struct gets, and matches the behaviour before 1.2.0.
-     */
-    bool fsync;
 } inferise_storage_write_request;
 
 /*
@@ -237,10 +237,26 @@ inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
                                                void *context,
                                                inferise_storage_completion completion);
 
-inferise_storage_error inferise_storage_create(inferise_storage_node *node,
-                                               const inferise_storage_write_request *request,
-                                               void *context,
-                                               inferise_storage_completion completion);
+/*
+ * Begin replacing a node's contents, staged until inferise_storage_sync.
+ *
+ * The staged contents start empty. Build them with inferise_storage_write and
+ * inferise_storage_append, then commit with inferise_storage_sync — which swaps
+ * them in atomically, so a reader sees the previous contents or the new ones and
+ * never a partial asset. inferise_storage_abort discards the session, as does
+ * freeing the node. Only the request's content_type and options are read; the byte
+ * fields are ignored, because this call writes nothing.
+ */
+inferise_storage_error inferise_storage_open(inferise_storage_node *node,
+                                             const inferise_storage_write_request *request,
+                                             void *context,
+                                             inferise_storage_completion completion);
+
+/* Discard a staged replacement. Synchronous, and safe with no session open. */
+inferise_storage_error inferise_storage_abort(inferise_storage_node *node);
+
+/* Whether a replacement is staged and awaiting a commit. */
+bool inferise_storage_is_open(inferise_storage_node *node);
 
 inferise_storage_error inferise_storage_write(inferise_storage_node *node,
                                               const inferise_storage_write_request *request,
@@ -254,7 +270,6 @@ inferise_storage_error inferise_storage_append(inferise_storage_node *node,
 
 inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
                                                  uint64_t length,
-                                                 bool fsync,
                                                  const inferise_storage_options *options,
                                                  void *context,
                                                  inferise_storage_completion completion);

@@ -29,21 +29,24 @@ pub fn Completion(comptime T: type) type {
     };
 }
 
-/// A completion-callback face over `Storage`.
+/// A completion-callback face over `Node`.
 ///
-/// `Storage` is already asynchronous — Zig 0.16 has no function colouring, so any
+/// `Node` is already asynchronous — Zig 0.16 has no function colouring, so any
 /// call can be dispatched with `io.concurrent` and awaited as a `Future`. This
 /// type exists for callers who cannot await: a C host, or any runtime that is
 /// driven by completions rather than by structured concurrency.
 ///
 /// It is an **adapter, not a second implementation**. Every operation forwards to
-/// the identical `Storage` method, so there is exactly one implementation of each
+/// the identical `Node` method, so there is exactly one implementation of each
 /// behaviour and the conformance suite covers both faces at once.
+///
+/// The `Io` handed to `init` runs the work; where each operation lands is decided
+/// by the node, which owns the backend its scheme names.
 ///
 /// Two contracts the caller must honour:
 ///
 ///  * **Arguments must outlive the call.** The node, and any byte slice handed to
-///    `create`/`write`/`append`, are borrowed until the callback fires.
+///    `write`/`append`, are borrowed until the callback fires.
 ///  * **The callback may run before submission returns.** `io.concurrent` can
 ///    report `ConcurrencyUnavailable` when the `Io` implementation cannot spawn;
 ///    rather than fail the operation, it then runs inline and completes before the
@@ -51,18 +54,20 @@ pub fn Completion(comptime T: type) type {
 pub const AsyncStorage = struct {
     const Self = @This();
 
-    storage: *mod.Storage,
+    /// The `Io` in-flight work runs on. Where each operation lands is the node's
+    /// business, not this field's.
+    io: std.Io,
     /// Owns the in-flight tasks. A group rather than per-call futures, because a
     /// completion-callback API has nobody to hold a `Future` — the group is what
     /// makes the resources releasable at shutdown.
     group: std.Io.Group = .init,
 
-    /// Create a callback face over `storage`.
+    /// Create a callback face over `io`.
     ///
-    /// - `storage`: The storage the operation goes through.
+    /// - `io`: The I/O implementation in-flight work runs on.
     /// - Returns: The initialised value.
-    pub fn init(storage: *mod.Storage) Self {
-        return .{ .storage = storage };
+    pub fn init(io: std.Io) Self {
+        return .{ .io = io };
     }
 
     /// Wait for every in-flight operation, then release the group.
@@ -70,15 +75,15 @@ pub const AsyncStorage = struct {
     /// Callbacks for outstanding work still fire, so the caller's contexts must
     /// remain valid until this returns.
     pub fn deinit(self: *Self) void {
-        self.group.await(self.storage.io) catch {
+        self.group.await(self.io) catch {
             // Cancellation during shutdown is the expected way out, not a fault.
-            self.group.cancel(self.storage.io);
+            self.group.cancel(self.io);
         };
     }
 
     /// Cancel every in-flight operation and wait for them to unwind.
     pub fn cancelAll(self: *Self) void {
-        self.group.cancel(self.storage.io);
+        self.group.cancel(self.io);
     }
 
     /// Read up to `range` bytes, delivering them to `completion`.
@@ -87,7 +92,7 @@ pub const AsyncStorage = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn read(self: *Self, node: *mod.Node, range: mod.Range, completion: Completion([]u8)) void {
-        self.submit(mod.Node.read, .{ node, self.storage, range }, completion);
+        self.submit(mod.Node.read, .{ node, range }, completion);
     }
 
     /// Write up to `range` bytes into `writer`, reporting the outcome to `completion`.
@@ -97,30 +102,15 @@ pub const AsyncStorage = struct {
     /// - `range`: The byte range to stream; defaults to the whole asset.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn streamTo(self: *Self, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range, completion: Completion(void)) void {
-        self.submit(mod.Node.streamTo, .{ node, self.storage, writer, range }, completion);
+        self.submit(mod.Node.streamTo, .{ node, writer, range }, completion);
     }
 
-    /// Write an asset whole, replacing whatever was there, reporting the outcome
-    /// to `completion`.
+    /// Begin replacing an asset's contents, reporting the outcome to `completion`.
     ///
-    /// - `node`: The asset to write.
-    /// - `bytes`: The contents to store.
-    /// - `fsync`: Whether the contents must reach the storage medium before the
-    ///   completion reports success.
+    /// - `node`: The asset to replace.
     /// - `completion`: Invoked exactly once when the operation finishes.
-    pub fn create(self: *Self, node: *mod.Node, bytes: []const u8, fsync: bool, completion: Completion(void)) void {
-        self.submit(mod.Node.create, .{ node, self.storage, bytes, fsync }, completion);
-    }
-
-    /// Write an asset from a stream, reporting the outcome to `completion`.
-    ///
-    /// - `node`: The asset to write.
-    /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `fsync`: Whether the contents must reach the storage medium before the
-    ///   completion reports success.
-    /// - `completion`: Invoked exactly once when the operation finishes.
-    pub fn createFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, fsync: bool, completion: Completion(void)) void {
-        self.submit(mod.Node.createFrom, .{ node, self.storage, reader, fsync }, completion);
+    pub fn open(self: *Self, node: *mod.Node, completion: Completion(void)) void {
+        self.submit(mod.Node.open, .{node}, completion);
     }
 
     /// Overwrite part of an existing asset, reporting the outcome to `completion`.
@@ -129,41 +119,36 @@ pub const AsyncStorage = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `fsync`: Whether the bytes must reach the storage medium before the
-    ///   completion reports success.
     /// - `completion`: Invoked exactly once when the operation finishes.
-    pub fn write(self: *Self, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool, completion: Completion(void)) void {
-        self.submit(mod.Node.write, .{ node, self.storage, bytes, offset, length, fsync }, completion);
+    pub fn write(self: *Self, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, completion: Completion(void)) void {
+        self.submit(mod.Node.write, .{ node, bytes, offset, length }, completion);
     }
 
     /// Append to an existing asset, reporting the outcome to `completion`.
     ///
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `fsync`: Whether the bytes must reach the storage medium before the
-    ///   completion reports success.
     /// - `completion`: Invoked exactly once when the operation finishes.
-    pub fn append(self: *Self, node: *mod.Node, bytes: []const u8, fsync: bool, completion: Completion(void)) void {
-        self.submit(mod.Node.append, .{ node, self.storage, bytes, fsync }, completion);
+    pub fn append(self: *Self, node: *mod.Node, bytes: []const u8, completion: Completion(void)) void {
+        self.submit(mod.Node.append, .{ node, bytes }, completion);
     }
 
     /// Shrink an asset, reporting the outcome to `completion`.
     ///
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `fsync`: Whether the new size must reach the storage medium before the
-    ///   completion reports success.
     /// - `completion`: Invoked exactly once when the operation finishes.
-    pub fn truncate(self: *Self, node: *mod.Node, length: u64, fsync: bool, completion: Completion(void)) void {
-        self.submit(mod.Node.truncate, .{ node, self.storage, length, fsync }, completion);
+    pub fn truncate(self: *Self, node: *mod.Node, length: u64, completion: Completion(void)) void {
+        self.submit(mod.Node.truncate, .{ node, length }, completion);
     }
 
-    /// Flush an asset to the storage medium, reporting the outcome to `completion`.
+    /// Commit a staged replacement, or make the asset durable when none is staged,
+    /// reporting the outcome to `completion`.
     ///
-    /// - `node`: The asset to flush.
+    /// - `node`: The asset to commit or make durable.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn sync(self: *Self, node: *mod.Node, completion: Completion(void)) void {
-        self.submit(mod.Node.sync, .{ node, self.storage }, completion);
+        self.submit(mod.Node.sync, .{node}, completion);
     }
 
     /// Open a walk beneath the address, delivering the iterator to `completion`.
@@ -171,7 +156,7 @@ pub const AsyncStorage = struct {
     /// - `node`: The directory whose contents are walked.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn enumerate(self: *Self, node: *mod.Node, completion: Completion(mod.StorageIterator)) void {
-        self.submit(mod.Node.enumerate, .{ node, self.storage }, completion);
+        self.submit(mod.Node.enumerate, .{node}, completion);
     }
 
     /// Populate the node's attributes, reporting the outcome to `completion`.
@@ -179,7 +164,7 @@ pub const AsyncStorage = struct {
     /// - `node`: The asset whose attributes are filled in.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn fetchAttributes(self: *Self, node: *mod.Node, completion: Completion(void)) void {
-        self.submit(mod.Node.fetchAttributes, .{ node, self.storage }, completion);
+        self.submit(mod.Node.fetchAttributes, .{node}, completion);
     }
 
     /// Delete an asset, reporting the outcome to `completion`.
@@ -187,7 +172,7 @@ pub const AsyncStorage = struct {
     /// - `node`: The asset to delete.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn remove(self: *Self, node: *mod.Node, completion: Completion(void)) void {
-        self.submit(mod.Node.remove, .{ node, self.storage }, completion);
+        self.submit(mod.Node.remove, .{node}, completion);
     }
 
     /// Report whether anything exists at the address, through `completion`.
@@ -195,7 +180,7 @@ pub const AsyncStorage = struct {
     /// - `node`: The asset or directory to test for.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn exists(self: *Self, node: *mod.Node, completion: Completion(bool)) void {
-        self.submit(mod.Node.exists, .{ node, self.storage }, completion);
+        self.submit(mod.Node.exists, .{node}, completion);
     }
 
     /// Dispatch `operation` and complete through `completion`.
@@ -221,7 +206,7 @@ pub const AsyncStorage = struct {
             }
         };
 
-        self.group.concurrent(self.storage.io, Task.run, .{ args, completion }) catch |err| {
+        self.group.concurrent(self.io, Task.run, .{ args, completion }) catch |err| {
             // The Io implementation cannot spawn — a single-threaded instance, or
             // exhausted resources. Running inline keeps the operation correct at
             // the cost of completing before this call returns, which is the
@@ -267,14 +252,14 @@ fn Recorder(comptime T: type) type {
 
 test "async storage completes a read" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///async.txt");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///async.txt");
     defer node.deinit();
-    try node.create(&storage, "payload", false);
+    try node.open();
+    try node.append("payload");
+    try node.sync();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
     var recorder: Recorder([]u8) = .{};
     async_storage.read(&node, .all, recorder.completion());
     async_storage.deinit();
@@ -287,13 +272,11 @@ test "async storage completes a read" {
 
 test "async storage reports failures through the callback" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///missing.txt");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///missing.txt");
     defer node.deinit();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
     var recorder: Recorder([]u8) = .{};
     async_storage.read(&node, .all, recorder.completion());
     async_storage.deinit();
@@ -305,16 +288,16 @@ test "async storage reports failures through the callback" {
 
 test "async storage completes a write and an exists check" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///async-write.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///async-write.bin");
     defer node.deinit();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
 
     var created: Recorder(void) = .{};
-    async_storage.create(&node, "abc", false, created.completion());
+    try node.open();
+    try node.append("abc");
+    async_storage.sync(&node, created.completion());
 
     var present: Recorder(bool) = .{};
     async_storage.exists(&node, present.completion());
@@ -327,10 +310,8 @@ test "async storage completes a write and an exists check" {
 
 test "async storage runs many operations concurrently" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
 
     const count = 32;
     var nodes: [count]mod.Node = undefined;
@@ -339,12 +320,14 @@ test "async storage runs many operations concurrently" {
 
     for (&nodes, &urls, 0..) |*node, *url, index| {
         const text = try std.fmt.bufPrint(url, "memory:///bulk/{d}.bin", .{index});
-        node.* = try mod.Node.init(allocator, text);
+        node.* = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, text);
     }
     defer for (&nodes) |*node| node.deinit();
 
     for (&nodes, &recorders) |*node, *recorder| {
-        async_storage.create(node, "x", false, recorder.completion());
+        try node.open();
+        try node.append("x");
+        async_storage.sync(node, recorder.completion());
     }
     // Draining the group is what guarantees every callback has fired.
     async_storage.deinit();
@@ -357,28 +340,26 @@ test "async storage runs many operations concurrently" {
 
 test "async storage shares state with the synchronous face" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
-    var node = try storage.url("memory:///shared-face.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///shared-face.bin");
     defer node.deinit();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
     var recorder: Recorder(void) = .{};
-    async_storage.create(&node, "written asynchronously", false, recorder.completion());
+    try node.open();
+    try node.append("written asynchronously");
+    async_storage.sync(&node, recorder.completion());
     async_storage.deinit();
     try recorder.result;
 
     // One implementation, two faces: the synchronous read sees the async write.
-    const bytes = try node.read(&storage, .all);
+    const bytes = try node.read(.all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("written asynchronously", bytes);
 }
 
 test "async storage keeps concurrent reads separate" {
     const allocator = std.testing.allocator;
-    var storage = mod.Storage.init(allocator, std.testing.io, .{ .block = .empty });
-    defer storage.deinit();
 
     const count = 24;
     var nodes: [count]mod.Node = undefined;
@@ -387,15 +368,17 @@ test "async storage keeps concurrent reads separate" {
 
     for (&nodes, &urls, &bodies, 0..) |*node, *url, *body, index| {
         const text = try std.fmt.bufPrint(url, "memory:///race/{d}.bin", .{index});
-        node.* = try mod.Node.init(allocator, text);
+        node.* = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, text);
         // `bufPrint` does not terminate, so the returned slice is the payload —
         // the buffer's remaining bytes are undefined.
         const payload = try std.fmt.bufPrint(body, "{d}", .{index});
-        try node.create(&storage, payload, false);
+        try node.open();
+        try node.append(payload);
+        try node.sync();
     }
     defer for (&nodes) |*node| node.deinit();
 
-    var async_storage = mod.AsyncStorage.init(&storage);
+    var async_storage = mod.AsyncStorage.init(std.testing.io);
     var recorders: [count]Recorder([]u8) = @splat(.{});
     for (&nodes, &recorders) |*node, *recorder| {
         async_storage.read(node, .all, recorder.completion());

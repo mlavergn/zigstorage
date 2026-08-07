@@ -80,10 +80,6 @@ test "header struct fields sit at the same offsets" {
         @offsetOf(mod.ffi.WriteRequest, "limit"),
         @offsetOf(c.inferise_storage_write_request, "limit"),
     );
-    try std.testing.expectEqual(
-        @offsetOf(mod.ffi.WriteRequest, "fsync"),
-        @offsetOf(c.inferise_storage_write_request, "fsync"),
-    );
 }
 
 // -----------------------------------------------------------------------------
@@ -113,7 +109,7 @@ const Capture = struct {
     }
 };
 
-test "c surface round-trips a memory asset" {
+test "c surface opens a session over the boundary" {
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
     defer c.inferise_storage_deinit();
 
@@ -131,14 +127,15 @@ test "c surface round-trips a memory asset" {
         .has_limit = false,
         .content_type = "text/plain",
         .options = null,
-        .fsync = true,
     };
+    // Only the submission is checked here. Submissions run concurrently, so
+    // driving a session end to end means chaining `append` and `sync` from this
+    // call's completion — which is what the Swift wrapper's `await` does, and where
+    // that behaviour is covered. This test exists for the ABI.
     try std.testing.expectEqual(
         c.INFERISE_STORAGE_OK,
-        @as(c_int, @intCast(c.inferise_storage_create(node, &write_request, &written, Capture.receive))),
+        @as(c_int, @intCast(c.inferise_storage_open(node, &write_request, &written, Capture.receive))),
     );
-    // Draining happens at deinit, so completion order is not guaranteed here;
-    // read back through the same surface to prove the write landed.
     c.inferise_storage_deinit();
     try std.testing.expect(written.called);
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, written.code);

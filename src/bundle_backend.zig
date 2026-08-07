@@ -93,39 +93,57 @@ pub const BundleBackend = struct {
     allocator: std.mem.Allocator,
     /// The file backend reads are forwarded to. Borrowed, never owned.
     ///
-    /// `Storage` rebinds this on every dispatch rather than at construction, so a
-    /// backend it owns holds `undefined` here until the first operation routes
-    /// through it. Only a caller that invokes this backend directly — the FFI's
-    /// per-call overrides, and the tests — supplies a real pointer up front.
-    file: *mod.FileBackend,
-    /// Overrides the bundle used for an empty or `localhost` host. Borrowed, and
-    /// the test seam matching Swift's `init(bundle:)` — a filesystem path to a
-    /// bundle directory rather than a live `CFBundleRef`, so it stays plain data.
+    /// Owned by value rather than borrowed. A file backend holds nothing unique —
+    /// its temp-file counter is process-wide — so a private one costs a word and
+    /// removes the interior pointer that a borrow would need, along with every way
+    /// that pointer could go stale when this value is moved or returned.
+    file: mod.FileBackend,
+    /// Overrides the bundle used for an empty or `localhost` host — the test seam
+    /// matching Swift's `init(bundle:)`, a filesystem path to a bundle directory
+    /// rather than a live `CFBundleRef`, so it stays plain data.
     default_bundle_path: ?[]const u8 = null,
+    /// Whether `default_bundle_path` was allocated here and must be freed.
+    owns_bundle_path: bool = false,
 
     /// Create a backend that resolves against the process's main bundle.
     ///
     /// - `allocator`: Allocator to draw from.
-    /// - `file`: The file backend every resolved address is forwarded to. May be
-    ///   `undefined` when the owner rebinds it before first use, as `Storage` does.
     /// - Returns: The initialised value.
-    pub fn init(allocator: std.mem.Allocator, file: *mod.FileBackend) Self {
-        return .{ .allocator = allocator, .file = file };
+    pub fn init(allocator: std.mem.Allocator) Self {
+        return .{ .allocator = allocator, .file = .init(allocator) };
     }
 
     /// A backend whose default bundle is the one at `path`.
     ///
     /// - `allocator`: Allocator to draw from.
-    /// - `file`: The file backend every resolved address is forwarded to.
     /// - `path`: The path to inspect.
     /// - Returns: The initialised value.
-    pub fn initWithBundle(allocator: std.mem.Allocator, file: *mod.FileBackend, path: []const u8) Self {
-        return .{ .allocator = allocator, .file = file, .default_bundle_path = path };
+    pub fn initWithBundle(allocator: std.mem.Allocator, path: []const u8) Self {
+        return .{ .allocator = allocator, .file = .init(allocator), .default_bundle_path = path };
     }
 
-    /// Release the backend. It owns nothing.
+    /// Replace the bundle an empty or `localhost` host resolves against.
+    ///
+    /// The override lasts until it is replaced again, and `path` need not outlive
+    /// the call.
+    ///
+    /// - `path`: Filesystem path to the bundle directory.
+    pub fn setDefaultBundlePath(self: *Self, path: []const u8) mod.StorageError!void {
+        // Copied so the value outlives the caller's buffer, which for the FFI is a
+        // C string that may be freed the moment the submitting call returns.
+        const copy = try self.allocator.dupe(u8, path);
+        if (self.owns_bundle_path) if (self.default_bundle_path) |old| self.allocator.free(old);
+        self.default_bundle_path = copy;
+        self.owns_bundle_path = true;
+    }
+
+    /// Release the backend, the file backend it forwards through, and any owned
+    /// bundle override.
     pub fn deinit(self: *Self) void {
-        _ = self;
+        if (self.owns_bundle_path) if (self.default_bundle_path) |old| self.allocator.free(old);
+        self.owns_bundle_path = false;
+        self.default_bundle_path = null;
+        self.file.deinit();
     }
 
     /// Read up to `range` bytes of the bundled resource.
@@ -135,7 +153,7 @@ pub const BundleBackend = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.read(io, &resolved, range);
     }
@@ -147,7 +165,7 @@ pub const BundleBackend = struct {
     /// - `writer`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
     pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.streamTo(io, &resolved, writer, range);
     }
@@ -155,23 +173,22 @@ pub const BundleBackend = struct {
     /// Unsupported: a bundle is immutable at runtime.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `bytes`: The contents to store.
-    /// - `fsync`: Whether the contents must reach the storage medium.
-    pub fn create(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, fsync };
-        return Self.readOnly("create");
+    /// - `node`: The asset a caller tried to replace.
+    pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io, node };
+        return Self.readOnly("open");
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to write.
-    /// - `reader`: Where the contents come from.
-    /// - `fsync`: Whether the contents must reach the storage medium.
-    pub fn createFrom(self: *Self, io: std.Io, node: *mod.Node, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, reader, fsync };
-        return Self.readOnly("createFrom");
+    /// Does nothing: a bundle can never hold a staged replacement.
+    pub fn abort(self: *Self) void {
+        _ = self;
+    }
+
+    /// Always false: a bundle can never hold a staged replacement.
+    /// - Returns: Whether a session is open.
+    pub fn isOpen(self: *const Self) bool {
+        _ = self;
+        return false;
     }
 
     /// Unsupported: a bundle is immutable at runtime.
@@ -181,9 +198,8 @@ pub const BundleBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    /// - `fsync`: Whether the bytes must reach the storage medium.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, offset, length, fsync };
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+        _ = .{ self, io, node, bytes, offset, length };
         return Self.readOnly("write");
     }
 
@@ -192,9 +208,8 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
-    /// - `fsync`: Whether the bytes must reach the storage medium.
-    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, bytes, fsync };
+    pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        _ = .{ self, io, node, bytes };
         return Self.readOnly("append");
     }
 
@@ -203,9 +218,8 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
-    /// - `fsync`: Whether the new size must reach the storage medium.
-    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64, fsync: bool) mod.StorageError!void {
-        _ = .{ self, io, node, length, fsync };
+    pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+        _ = .{ self, io, node, length };
         return Self.readOnly("truncate");
     }
 
@@ -218,15 +232,15 @@ pub const BundleBackend = struct {
         return Self.readOnly("remove");
     }
 
-    /// Flush a bundled resource's contents to the storage medium.
+    /// Succeeds without acting: a bundle can hold nothing to commit.
     ///
-    /// A no-op that always succeeds, on the same terms as `memory://`: a bundle is
-    /// immutable at runtime, so no write can ever be pending and the request is
-    /// trivially satisfied. Nothing is resolved, because nothing about the answer
-    /// depends on it.
+    /// On the same terms as `memory://` — a bundle is immutable at runtime, so no
+    /// write can ever be pending and the request is trivially satisfied. Nothing is
+    /// resolved, because nothing about the answer depends on it. That keeps a caller
+    /// iterating mixed schemes from special-casing `bundle://`.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The resource to flush.
+    /// - `node`: The resource the request names.
     pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         _ = .{ self, io, node };
     }
@@ -237,7 +251,7 @@ pub const BundleBackend = struct {
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
     pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.enumerate(io, &resolved);
     }
@@ -247,7 +261,7 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
     pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var resolved = try self.fileNode(node);
+        var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
 
         try self.file.fetchAttributes(io, &resolved);
@@ -265,7 +279,7 @@ pub const BundleBackend = struct {
     /// - `node`: The asset or directory to test for.
     /// - Returns: Whether anything exists at the address.
     pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
-        var resolved = self.fileNode(node) catch |err| switch (err) {
+        var resolved = self.fileNode(io, node) catch |err| switch (err) {
             mod.StorageError.NotFound => return false,
             else => return err,
         };
@@ -275,9 +289,10 @@ pub const BundleBackend = struct {
 
     /// The `file://` node a bundle address resolves to. The caller deinits.
     ///
-    /// - `node`: The `container://` or `bundle://` address to resolve.
+    /// - `io`: I/O implementation the resolved node carries.
+    /// - `node`: The `bundle://` address to resolve.
     /// - Returns: The resolved `file://` node; the caller must deinit it.
-    fn fileNode(self: *Self, node: *mod.Node) mod.StorageError!mod.Node {
+    fn fileNode(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.Node {
         if (!mod.is_darwin) return Self.unavailable();
 
         var buffer: [Self.path_max]u8 = undefined;
@@ -285,7 +300,9 @@ pub const BundleBackend = struct {
 
         const url = try std.fmt.allocPrint(self.allocator, "file://{s}", .{resolved});
         defer self.allocator.free(url);
-        return mod.Node.init(self.allocator, url);
+        // The resolved node is an address carrier for `self.file`, which does the
+        // work; the backend it builds for itself is an empty struct and unused.
+        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
     }
 
     /// Resolve a bundle address to a filesystem path written into `buffer`.
@@ -434,10 +451,10 @@ test "bundle backend resolves a root resource" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Reference.json");
     defer node.deinit();
 
     const bytes = try backend.read(io, &node, .all);
@@ -455,10 +472,10 @@ test "bundle backend resolves a subdirectory resource" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///Config/defaults.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Config/defaults.json");
     defer node.deinit();
 
     const bytes = try backend.read(io, &node, .all);
@@ -476,12 +493,12 @@ test "bundle backend falls back from a subdirectory to a flat lookup" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
     // `Reference.json` lives at the resource root, not under `Nested/`; the
     // flat-lookup fallback is what still finds it.
-    var node = try mod.Node.init(allocator, "bundle:///Nested/Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Nested/Reference.json");
     defer node.deinit();
 
     const bytes = try backend.read(io, &node, .all);
@@ -499,10 +516,10 @@ test "bundle backend resolves a resource with no extension" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///incode");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///incode");
     defer node.deinit();
 
     const bytes = try backend.read(io, &node, .all);
@@ -520,10 +537,10 @@ test "bundle backend reports a missing resource as not found" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///Absent.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Absent.json");
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.NotFound, backend.read(io, &node, .all));
@@ -536,16 +553,16 @@ test "bundle backend rejects every mutation" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.init(allocator, &file);
+    var backend = mod.BundleBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Reference.json");
     defer node.deinit();
 
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.create(io, &node, "x", false));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited, false));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x", false));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0, false));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.open(io, &node));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));
 }
 
@@ -556,10 +573,10 @@ test "bundle backend rejects an unknown bundle identifier" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.init(allocator, &file);
+    var backend = mod.BundleBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle://com.example.nothing/Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle://com.example.nothing/Reference.json");
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &node, .all));
@@ -575,10 +592,10 @@ test "bundle backend populates attributes from the resolved resource" {
 
     var file = mod.FileBackend.init(allocator);
     defer file.deinit();
-    var backend = mod.BundleBackend.initWithBundle(allocator, &file, fixture);
+    var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, "bundle:///Reference.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Reference.json");
     defer node.deinit();
 
     try backend.fetchAttributes(io, &node);

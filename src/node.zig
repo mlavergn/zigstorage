@@ -42,7 +42,12 @@ const DecodedComponent = struct {
     }
 };
 
-/// An address in the storage layer, and the value every operation is performed on.
+/// The central type of the library: a URL you operate on directly.
+///
+/// Everything drives from here. All twelve operations are methods on a node, which
+/// owns the backend its scheme names and hands the work to it — so a caller states
+/// an address and an operation, and never dispatches by scheme by hand. No other
+/// type in the library carries a verb.
 ///
 /// The URL *is* the identity: `Node` owns a copy of the URL text, and equality and
 /// hashing are defined on it alone. Scheme, host, and path are read off the parsed
@@ -50,15 +55,35 @@ const DecodedComponent = struct {
 /// `etag`, timestamps, `owner`) are filled in place by `fetchAttributes` or
 /// `enumerate`, matching the Swift package's reference semantics.
 ///
-/// Construction validates only that a scheme is present. A scheme no backend owns
-/// parses fine and is rejected on first use — deliberately, so an unknown address
-/// is a usage error rather than a construction error.
+/// The address is frozen at construction and there is no way to readdress a node:
+/// the URL is the identity, so changing it would silently turn one node into a
+/// different one while every reference kept pointing at it. Construction validates
+/// only that a scheme is present — a scheme no backend owns parses fine and is
+/// rejected on first use, so an unknown address is a usage error rather than a
+/// construction error.
+///
+/// The backend is manufactured at `init` from the scheme, by `Storage`, and is
+/// private to the node. For `file://`, `container://`, and `bundle://` that costs
+/// nothing, because their state is the filesystem and every node sees the same one.
+/// **`memory://` is different: its store lives in the instance, so two nodes at one
+/// `memory://` address are two separate stores and neither sees the other's
+/// assets.** That is deliberate — an address alone can never say which store owns
+/// its bytes — but it means an in-memory asset is reachable only through the node
+/// that wrote it.
 pub const Node = struct {
     const Self = @This();
 
     // Identity
     allocator: std.mem.Allocator,
-    /// The URL text exactly as given — this value's whole identity.
+    /// I/O implementation every operation runs under.
+    io: std.Io,
+    /// The backend this node's scheme names, manufactured at `init` and owned.
+    ///
+    /// Null when no backend owns the scheme, which is how an unroutable address
+    /// constructs fine and is rejected on first use.
+    backend: ?mod.Backend,
+    /// The URL text exactly as given — this value's whole identity, and fixed for
+    /// its lifetime.
     url: []const u8,
     /// The parsed view of `url`; its components borrow from `url`.
     uri: std.Uri,
@@ -78,13 +103,18 @@ pub const Node = struct {
     modified: ?i64 = null,
     owner: ?[:0]const u8 = null,
 
-    /// A node for `url_text`. Fails with `InvalidUrl` when the text is not a URL
-    /// or carries no scheme; an unroutable scheme is accepted and rejected on use.
+    /// A node addressing `url_text`, owning the backend its scheme names.
+    ///
+    /// Fails with `InvalidUrl` when the text is not a URL or carries no scheme; an
+    /// unroutable scheme is accepted and rejected on use.
     ///
     /// - `allocator`: Allocator to draw from.
+    /// - `io`: I/O implementation every operation runs under.
+    /// - `environ`: Process environment, which `container://` resolves its base
+    ///   directory from. Ignored by every other scheme.
     /// - `url_text`: The URL to address.
-    /// - Returns: A node owning its own copy of the URL.
-    pub fn init(allocator: std.mem.Allocator, url_text: []const u8) mod.StorageError!Self {
+    /// - Returns: A node owning its own copy of the URL and its own backend.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url_text: []const u8) mod.StorageError!Self {
         const url = try allocator.dupe(u8, url_text);
         errdefer allocator.free(url);
 
@@ -116,8 +146,17 @@ pub const Node = struct {
             path_component.text = path_component.text[1..];
         }
 
+        // The scheme is what selects the backend, so it is read off the address
+        // that was just parsed rather than asked for separately.
+        const routed: ?mod.Backend = if (mod.Scheme.parse(uri.scheme)) |owner|
+            mod.Storage.forScheme(allocator, environ, owner)
+        else
+            null;
+
         return .{
             .allocator = allocator,
+            .io = io,
+            .backend = routed,
             .url = url,
             .uri = uri,
             .host_component = host_component,
@@ -125,8 +164,13 @@ pub const Node = struct {
         };
     }
 
-    /// Release the URL, its decoded components, and any populated attributes.
+    /// Release the backend, the URL, its decoded components, and any populated
+    /// attributes.
     pub fn deinit(self: *Self) void {
+        // Dropping an uncommitted session rather than committing it is the safe
+        // default: a staged replacement was never promised to anyone.
+        self.abort();
+        if (self.backend) |*backend| backend.deinit();
         self.clearAttributes();
         self.path_component.deinit(self.allocator);
         if (self.host_component) |*component| component.deinit(self.allocator);
@@ -162,14 +206,14 @@ pub const Node = struct {
     /// Whether this address denotes a directory rather than an asset.
     /// - Returns: Whether the address denotes a directory.
     pub fn isDirectory(self: *const Self) bool {
-        return std.mem.endsWith(u8, self.path_component.text, "/");
+        return std.mem.endsWith(u8, self.path(), "/");
     }
 
     /// The content type implied by the path extension, defaulting to
     /// `application/octet-stream`.
     /// - Returns: The content type implied by the path extension.
     pub fn inferredContentType(self: *const Self) []const u8 {
-        return mod.Mime.forPath(self.path_component.text);
+        return mod.Mime.forPath(self.path());
     }
 
     /// The caller's content type, falling back to the one implied by the URL. This
@@ -230,199 +274,178 @@ pub const Node = struct {
     // -------------------------------------------------------------------------
     // Operations
     //
-    // Hosted here so a caller reads `node.read(&storage, .all)` — the address is
-    // the subject of the sentence. `Storage` is still what owns the backends and
-    // resolves a scheme to one, so it is passed rather than stored: a back-pointer
-    // would tie every `Node` to one `Storage`'s lifetime, and today a node is a
-    // pure address that can be built without a `Storage`, outlive one, or be
-    // shared across threads.
+    // Hosted here so a caller reads `node.read(.all)` — the address is the subject
+    // of the sentence, and nothing else appears in it. Each dispatches to the
+    // backend the node owns, which its scheme selected at `init`.
 
     /// Read up to `range` bytes. The result is owned by the caller and freed with
-    /// the storage's allocator.
+    /// the allocator this node was built with.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
-    pub fn read(self: *Self, storage: *mod.Storage, range: mod.Range) mod.StorageError![]u8 {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.read(storage.io, self, range),
-            .memory => |backend| backend.read(storage.io, self, range),
-            .container => |backend| backend.read(storage.io, self, range),
-            .bundle => |backend| backend.read(storage.io, self, range),
+    pub fn read(self: *Self, range: mod.Range) mod.StorageError![]u8 {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.read(self.io, self, range),
         };
     }
 
     /// Stream up to `range` bytes into `writer`, without materialising a copy.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - `writer`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, storage: *mod.Storage, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.streamTo(storage.io, self, writer, range),
-            .memory => |backend| backend.streamTo(storage.io, self, writer, range),
-            .container => |backend| backend.streamTo(storage.io, self, writer, range),
-            .bundle => |backend| backend.streamTo(storage.io, self, writer, range),
+    pub fn streamTo(self: *Self, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.streamTo(self.io, self, writer, range),
         };
     }
 
-    /// Write this asset whole, replacing whatever was there.
+    /// Begin replacing this asset's contents, staged until `sync`.
     ///
-    /// There is no guard against overwriting: a caller that must not clobber an
-    /// existing asset calls `exists` first. Nothing here could have made that
-    /// check race-free anyway.
+    /// The staged contents start empty: this is a replacement, not an edit of what
+    /// is already there, and the asset need not exist. `write`, `append`, and
+    /// `truncate` build the new contents while the session is open, `read` keeps
+    /// returning the previous ones, and `sync` commits — atomically, so a reader
+    /// sees the old contents or the new ones and never a partial asset.
     ///
-    /// - `storage`: The storage the operation is routed through.
-    /// - `bytes`: The contents to store.
-    /// - `fsync`: Whether the contents must reach the storage medium before this
-    ///   reports success. A failed sync returns `NotDurable` and leaves the
-    ///   previous contents in place. Ignored by backends with no medium.
-    pub fn create(self: *Self, storage: *mod.Storage, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.create(storage.io, self, bytes, fsync),
-            .memory => |backend| backend.create(storage.io, self, bytes, fsync),
-            .container => |backend| backend.create(storage.io, self, bytes, fsync),
-            .bundle => |backend| backend.create(storage.io, self, bytes, fsync),
+    /// `abort` discards the session, as does `deinit`. Opening a second session on
+    /// one node fails rather than silently discarding the first. `bundle://` reports
+    /// `Unsupported`, being read-only.
+    pub fn open(self: *Self) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.open(self.io, self),
         };
     }
 
-    /// Write this asset whole by draining a reader, replacing whatever was there.
+    /// Discard a staged replacement, leaving the asset untouched.
     ///
-    /// - `storage`: The storage the operation is routed through.
-    /// - `reader`: Where the contents come from; drained to end of stream.
-    /// - `fsync`: Whether the contents must reach the storage medium before this
-    ///   reports success. A failed sync returns `NotDurable` and leaves the
-    ///   previous contents in place. Ignored by backends with no medium.
-    pub fn createFrom(self: *Self, storage: *mod.Storage, reader: *std.Io.Reader, fsync: bool) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.createFrom(storage.io, self, reader, fsync),
-            .memory => |backend| backend.createFrom(storage.io, self, reader, fsync),
-            .container => |backend| backend.createFrom(storage.io, self, reader, fsync),
-            .bundle => |backend| backend.createFrom(storage.io, self, reader, fsync),
+    /// Does nothing when no session is open, so a caller unwinding an error can call
+    /// it unconditionally.
+    pub fn abort(self: *Self) void {
+        const routed = self.router() catch return;
+        switch (routed.*) {
+            inline else => |*backend| backend.abort(),
+        }
+    }
+
+    /// Whether a replacement is staged and awaiting `sync`.
+    /// - Returns: Whether a session is open on this node.
+    pub fn isOpen(self: *Self) bool {
+        const routed = self.router() catch return false;
+        return switch (routed.*) {
+            inline else => |*backend| backend.isOpen(),
         };
     }
 
     /// Overwrite part of this asset, which must already exist.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts. Must be within the asset —
     ///   writing past the end fails rather than leaving a hole.
     /// - `length`: How much of `bytes` to use.
-    /// - `fsync`: Whether the bytes must reach the storage medium before this
-    ///   reports success. A failed sync returns `NotDurable`, and unlike `create`
-    ///   the overwrite has already happened. Ignored by backends with no medium.
-    pub fn write(self: *Self, storage: *mod.Storage, bytes: []const u8, offset: u64, length: mod.RangeLength, fsync: bool) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
-            .memory => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
-            .container => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
-            .bundle => |backend| backend.write(storage.io, self, bytes, offset, length, fsync),
+    pub fn write(self: *Self, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.write(self.io, self, bytes, offset, length),
         };
     }
 
     /// Append to this asset, which must already exist.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - `bytes`: The bytes to append.
-    /// - `fsync`: Whether the bytes must reach the storage medium before this
-    ///   reports success. A failed sync returns `NotDurable`, and the append has
-    ///   already happened. Ignored by backends with no medium.
-    pub fn append(self: *Self, storage: *mod.Storage, bytes: []const u8, fsync: bool) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.append(storage.io, self, bytes, fsync),
-            .memory => |backend| backend.append(storage.io, self, bytes, fsync),
-            .container => |backend| backend.append(storage.io, self, bytes, fsync),
-            .bundle => |backend| backend.append(storage.io, self, bytes, fsync),
+    pub fn append(self: *Self, bytes: []const u8) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.append(self.io, self, bytes),
         };
     }
 
     /// Shrink this asset. Never extends.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - `length`: The size to shrink to.
-    /// - `fsync`: Whether the new size must reach the storage medium before this
-    ///   reports success. A failed sync returns `NotDurable`, and the asset has
-    ///   already been shrunk. Ignored by backends with no medium.
-    pub fn truncate(self: *Self, storage: *mod.Storage, length: u64, fsync: bool) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.truncate(storage.io, self, length, fsync),
-            .memory => |backend| backend.truncate(storage.io, self, length, fsync),
-            .container => |backend| backend.truncate(storage.io, self, length, fsync),
-            .bundle => |backend| backend.truncate(storage.io, self, length, fsync),
+    pub fn truncate(self: *Self, length: u64) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.truncate(self.io, self, length),
         };
     }
 
     /// Flush this asset's contents to the storage medium.
     ///
-    /// The standalone form of the `fsync` flag the mutating operations take: it
-    /// writes nothing and only makes writes that already landed durable, so a
-    /// caller that batched several unsynced `write` or `append` calls pays one
-    /// device round trip instead of one per call.
+    /// Writes nothing itself; it only makes writes that already landed durable.
+    /// This is how `write`, `append`, and `truncate` are made to survive a crash —
+    /// they have no durability option of their own — and batching several of them
+    /// under one call pays a single device round trip rather than one per mutation.
+    /// `create` and `createFrom` need no follow-up, being durable in themselves.
     ///
     /// The asset must exist. `memory://` and `bundle://` succeed without doing
     /// anything — neither can hold a pending write — so a caller iterating mixed
     /// schemes never has to special-case them.
-    ///
-    /// - `storage`: The storage the operation is routed through.
-    pub fn sync(self: *Self, storage: *mod.Storage) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.sync(storage.io, self),
-            .memory => |backend| backend.sync(storage.io, self),
-            .container => |backend| backend.sync(storage.io, self),
-            .bundle => |backend| backend.sync(storage.io, self),
+    pub fn sync(self: *Self) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.sync(self.io, self),
         };
     }
 
     /// Open a walk over every asset beneath this address. The caller must `close`
     /// the returned iterator.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - Returns: An open walk; the caller must close it.
-    pub fn enumerate(self: *Self, storage: *mod.Storage) mod.StorageError!mod.StorageIterator {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| .{ .file = try backend.enumerate(storage.io, self) },
-            .memory => |backend| .{ .memory = try backend.enumerate(storage.io, self) },
-            .container => |backend| .{ .container = try backend.enumerate(storage.io, self) },
-            .bundle => |backend| .{ .bundle = try backend.enumerate(storage.io, self) },
+    pub fn enumerate(self: *Self) mod.StorageError!mod.StorageIterator {
+        var routed = self.backend orelse return mod.StorageError.InvalidUrl;
+        // Each backend yields its own iterator type, so this stays a tagged switch
+        // rather than collapsing into an `inline else` like the others.
+        return switch (routed) {
+            .file => |*backend| .{ .file = try backend.enumerate(self.io, self) },
+            .memory => |*backend| .{ .memory = try backend.enumerate(self.io, self) },
+            .container => |*backend| .{ .container = try backend.enumerate(self.io, self) },
+            .bundle => |*backend| .{ .bundle = try backend.enumerate(self.io, self) },
         };
     }
 
     /// Populate this node's attributes in place.
     ///
-    /// - `storage`: The storage the operation is routed through.
-    pub fn fetchAttributes(self: *Self, storage: *mod.Storage) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.fetchAttributes(storage.io, self),
-            .memory => |backend| backend.fetchAttributes(storage.io, self),
-            .container => |backend| backend.fetchAttributes(storage.io, self),
-            .bundle => |backend| backend.fetchAttributes(storage.io, self),
+    pub fn fetchAttributes(self: *Self) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.fetchAttributes(self.io, self),
         };
     }
 
     /// Delete this asset, failing if it is not there.
     ///
-    /// - `storage`: The storage the operation is routed through.
-    pub fn remove(self: *Self, storage: *mod.Storage) mod.StorageError!void {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.remove(storage.io, self),
-            .memory => |backend| backend.remove(storage.io, self),
-            .container => |backend| backend.remove(storage.io, self),
-            .bundle => |backend| backend.remove(storage.io, self),
+    pub fn remove(self: *Self) mod.StorageError!void {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.remove(self.io, self),
         };
     }
 
     /// Whether anything exists at this address.
     ///
-    /// - `storage`: The storage the operation is routed through.
     /// - Returns: Whether anything exists at the address.
-    pub fn exists(self: *Self, storage: *mod.Storage) mod.StorageError!bool {
-        return switch (try storage.backendFor(self)) {
-            .file => |backend| backend.exists(storage.io, self),
-            .memory => |backend| backend.exists(storage.io, self),
-            .container => |backend| backend.exists(storage.io, self),
-            .bundle => |backend| backend.exists(storage.io, self),
+    pub fn exists(self: *Self) mod.StorageError!bool {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.exists(self.io, self),
         };
+    }
+
+    /// The backend this node's scheme names.
+    ///
+    /// Returns a pointer, never a copy: a backend holds live state — `memory://`
+    /// keeps its whole store inline — so operating on a copy would apply writes to
+    /// a temporary and lose them.
+    ///
+    /// - Returns: The node's backend, or `InvalidUrl` when no backend owns the
+    ///   scheme.
+    fn router(self: *Self) mod.StorageError!*mod.Backend {
+        if (self.backend) |*backend| return backend;
+        log.debug("{s}:{d} :: no backend for [{s}]", .{ @src().file, @src().line, self.url });
+        return mod.StorageError.InvalidUrl;
     }
 
     /// Replace an owned optional string with a copy of `value`. The previous value
@@ -442,7 +465,7 @@ pub const Node = struct {
 
 test "node decomposes an empty-authority url" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///a/b.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a/b.json");
     defer node.deinit();
 
     try std.testing.expectEqual(mod.Scheme.memory, node.scheme().?);
@@ -453,7 +476,7 @@ test "node decomposes an empty-authority url" {
 
 test "node exposes a host when the authority is present" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "container://localhost/Application%20Support/app.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container://localhost/Application%20Support/app.json");
     defer node.deinit();
 
     try std.testing.expectEqualStrings("localhost", node.host().?);
@@ -462,7 +485,7 @@ test "node exposes a host when the authority is present" {
 
 test "node recognises a directory by its trailing slash" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///a/b/");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a/b/");
     defer node.deinit();
 
     try std.testing.expect(node.isDirectory());
@@ -471,13 +494,13 @@ test "node recognises a directory by its trailing slash" {
 
 test "node rejects a url without a scheme" {
     const allocator = std.testing.allocator;
-    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.Node.init(allocator, "/tmp/plain/path"));
-    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.Node.init(allocator, ""));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "/tmp/plain/path"));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, ""));
 }
 
 test "node accepts an unroutable scheme but reports no backend" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "s3://bucket/key");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "s3://bucket/key");
     defer node.deinit();
 
     try std.testing.expectEqual(@as(?mod.Scheme, null), node.scheme());
@@ -488,7 +511,7 @@ test "node accepts an unroutable scheme but reports no backend" {
 
 test "node infers content type from the path" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "file:///tmp/data.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "file:///tmp/data.json");
     defer node.deinit();
 
     try std.testing.expectEqualStrings("application/json", node.inferredContentType());
@@ -500,7 +523,7 @@ test "node infers content type from the path" {
 
 test "node attributes round-trip and clear" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///a.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a.bin");
     defer node.deinit();
 
     node.size = 42;
@@ -520,7 +543,7 @@ test "node attributes round-trip and clear" {
 
 test "node replacing an attribute frees the previous value" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///a.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a.bin");
     defer node.deinit();
 
     try node.setEtag("first");
@@ -533,11 +556,11 @@ test "node replacing an attribute frees the previous value" {
 
 test "node identity is the url" {
     const allocator = std.testing.allocator;
-    var one = try mod.Node.init(allocator, "memory:///a.bin");
+    var one = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a.bin");
     defer one.deinit();
-    var same = try mod.Node.init(allocator, "memory:///a.bin");
+    var same = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a.bin");
     defer same.deinit();
-    var other = try mod.Node.init(allocator, "memory:///b.bin");
+    var other = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///b.bin");
     defer other.deinit();
 
     try std.testing.expect(one.eql(&same));
@@ -550,7 +573,7 @@ test "node owns its url text" {
     var buffer: [32]u8 = undefined;
     const borrowed = try std.fmt.bufPrint(&buffer, "memory:///{s}", .{"scratch.bin"});
 
-    var node = try mod.Node.init(allocator, borrowed);
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, borrowed);
     defer node.deinit();
 
     // Scribble over the caller's buffer; the node must be unaffected.
@@ -566,7 +589,7 @@ test "node owns its url text" {
 
 test "url characterisation: percent-encoded space decodes" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///with%20space.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///with%20space.json");
     defer node.deinit();
 
     try std.testing.expectEqualStrings("with space.json", node.path());
@@ -575,7 +598,7 @@ test "url characterisation: percent-encoded space decodes" {
 
 test "url characterisation: percent-encoded unicode decodes to utf-8" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///caf%C3%A9.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///caf%C3%A9.json");
     defer node.deinit();
 
     try std.testing.expectEqualStrings("café.json", node.path());
@@ -583,7 +606,7 @@ test "url characterisation: percent-encoded unicode decodes to utf-8" {
 
 test "url characterisation: a bare percent survives undecoded" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///100%.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///100%.json");
     defer node.deinit();
 
     // `%.` is not a valid escape, so decoding leaves it alone rather than failing.
@@ -592,7 +615,7 @@ test "url characterisation: a bare percent survives undecoded" {
 
 test "url characterisation: a raw space is accepted verbatim" {
     const allocator = std.testing.allocator;
-    var node = try mod.Node.init(allocator, "memory:///raw space.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///raw space.json");
     defer node.deinit();
 
     // `std.Uri` is more permissive than `Foundation.URL`: a raw space survives
@@ -604,9 +627,9 @@ test "url characterisation: a raw space is accepted verbatim" {
 
 test "url characterisation: encoded and raw spellings are distinct identities" {
     const allocator = std.testing.allocator;
-    var encoded = try mod.Node.init(allocator, "memory:///with%20space.json");
+    var encoded = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///with%20space.json");
     defer encoded.deinit();
-    var raw = try mod.Node.init(allocator, "memory:///with space.json");
+    var raw = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///with space.json");
     defer raw.deinit();
 
     // They address the same decoded key but are different URLs, so they are

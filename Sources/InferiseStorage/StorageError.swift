@@ -33,9 +33,10 @@ public enum StorageError: Error, Sendable, Equatable {
     case outOfMemory
     /// The library was not initialised, or a required argument was missing.
     case invalidState
-    /// An `fsync` request could not be honoured. Whether the asset changed depends
-    /// on the operation: `create` leaves the previous contents in place, while the
-    /// in-place mutations have already landed and are visible to readers.
+    /// The contents could not be flushed to the storage medium. Whether the asset
+    /// changed depends on the operation: `create` leaves the previous contents in
+    /// place and a retry is safe, while `sync` was flushing mutations that have
+    /// already landed and are visible to readers.
     ///
     /// Deliberately off the `transient` / `permanent` retry axis — retrying an
     /// `append` that already landed would append twice.

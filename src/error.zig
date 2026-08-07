@@ -12,7 +12,7 @@ pub const StorageError = error{
     NotFound,
 
     /// A native path-already-exists failure. No operation raises it deliberately:
-    /// `create` always replaces, so this only surfaces when the filesystem itself
+    /// a session always replaces, so this only surfaces when the filesystem itself
     /// reports the collision — a directory in the way of a parent chain, say.
     AlreadyExists,
 
@@ -44,14 +44,13 @@ pub const StorageError = error{
     /// Allocation failed.
     OutOfMemory,
 
-    /// A durability request could not be honoured: the write reached the
-    /// filesystem but the `fsync` behind `fsync = true` failed.
+    /// The contents could not be flushed to the storage medium.
     ///
     /// Whether the asset changed depends on which operation returned this.
-    /// `create` and `createFrom` sync a temp file before the rename, so the
-    /// destination was never touched and a retry is safe. `write`, `append`, and
-    /// `truncate` mutate in place, so the change is already visible to readers and
-    /// only its durability is unknown — retrying an `append` would append twice.
+    /// Committing a session leaves the destination untouched, so a retry is safe.
+    /// Making in-place mutations durable means they have already landed and are
+    /// visible to readers, so only their durability is unknown — retrying the
+    /// `append` behind it would append twice.
     ///
     /// Deliberately off the `Transient` / `Permanent` axis: it is not a retry
     /// hint, and treating it as one is how a caller corrupts an asset that was
