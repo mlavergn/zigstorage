@@ -342,10 +342,15 @@ pub const Node = struct {
     /// decided not to keep is ordinary. Whatever was staged is discarded — nothing
     /// here can overwrite the asset. Does nothing when no session is open, so it is
     /// safe to call unconditionally, including while unwinding an error.
+    ///
+    /// **Blocks until any session operation already running on this node finishes**
+    /// — otherwise it would discard the staged contents from under one. That makes
+    /// it as slow as the operation it is waiting for, which for a large staged
+    /// append is not instant.
     pub fn close(self: *Self) void {
         const routed = self.router() catch return;
         switch (routed.*) {
-            inline else => |*backend| backend.close(),
+            inline else => |*backend| backend.close(self.io),
         }
     }
 

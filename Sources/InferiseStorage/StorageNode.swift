@@ -130,6 +130,11 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// caller decided not to keep is ordinary. Whatever was staged is discarded —
     /// nothing here can overwrite the asset. Does nothing when no session is open,
     /// so it is safe to call unconditionally.
+    ///
+    /// Synchronous, and blocks until any operation still running on this node
+    /// finishes, so that it cannot discard the staged contents from under one. Not
+    /// somewhere to call from a thread you need responsive while a large staged
+    /// append is in flight.
     public func close() {
         StorageOperationService.close(self)
     }

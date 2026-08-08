@@ -11,6 +11,14 @@ final class StorageStreamBox: @unchecked Sendable {
     /// Where chunks and the terminal result go.
     let continuation: AsyncThrowingStream<Data, any Error>.Continuation
 
+    /// Whether the consumer has gone away, so later chunks can be dropped without
+    /// being copied.
+    ///
+    /// Touched only from the chunk callback, which the core invokes sequentially
+    /// from the single transfer — so it needs no lock despite the class being
+    /// `@unchecked Sendable`.
+    var isTerminated: Bool = false
+
     /// Wrap a continuation for the trip through C.
     /// - Parameter continuation: Where results and chunks are delivered.
     init(continuation: AsyncThrowingStream<Data, any Error>.Continuation) {
@@ -22,7 +30,14 @@ final class StorageStreamBox: @unchecked Sendable {
 private let storageStreamChunk: inferise_storage_chunk = { context, bytes, length in
     guard let context, let bytes, length > 0 else { return }
     let box: StorageStreamBox = Unmanaged<StorageStreamBox>.fromOpaque(context).takeUnretainedValue()
-    box.continuation.yield(Data(bytes: bytes, count: length))
+    // Once a yield reports the consumer gone, later chunks are dropped before the
+    // copy rather than after it. The transfer itself still runs to completion —
+    // the C surface exposes no way to stop one in flight — but an abandoned stream
+    // stops allocating, which for a large asset is the cost that matters.
+    guard !box.isTerminated else { return }
+    if case .terminated = box.continuation.yield(Data(bytes: bytes, count: length)) {
+        box.isTerminated = true
+    }
 }
 
 /// Ends the stream when the transfer completes.
@@ -42,6 +57,18 @@ private let storageStreamCompletion: inferise_storage_completion = { context, re
 /// Genuinely streamed: the backend holds its lock or file handle for the whole
 /// transfer and writes through as it goes, so a concurrent writer cannot tear the
 /// result — which successive ranged reads could not guarantee.
+///
+/// **The core never holds the asset whole; this stream's buffer can.** Chunks are
+/// pushed from a C callback, which has no way to apply back-pressure, so the
+/// buffering policy is `.unbounded` — the only correct choice, since a bounded
+/// policy would silently *drop* chunks and hand the consumer a corrupt body rather
+/// than a slow one. A consumer that reads more slowly than the backend produces
+/// therefore accumulates the difference in memory. Bounding it for real needs a
+/// pause on the C surface, which does not exist.
+///
+/// Unlike `StorageEnumerationService`, there is no `onTermination` handler: nothing
+/// here owns a `Task` to cancel, and the transfer cannot be stopped part-way. What
+/// abandonment does buy is that chunks stop being copied — see the chunk callback.
 enum StorageStreamService {
     /// Stream up to `length` bytes from `offset`.
     /// - Parameters:

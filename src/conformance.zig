@@ -54,6 +54,9 @@ pub const Conformance = struct {
         try context.closeDiscardsAStagedWrite();
         try context.aSessionStartsEmpty();
         try context.aSessionCreatesWhatIsAbsent();
+        try context.isOpenTracksTheSession();
+        try context.aSecondSessionIsRejected();
+        try context.anEmptyAssetIsDistinctFromAMissingOne();
         try context.inPlaceMutationsFollowACommit();
         try context.saveLeavesContentsUnchanged();
         try context.appendRequiresExisting();
@@ -115,7 +118,7 @@ pub const Conformance = struct {
             /// - `bytes`: The contents to stage.
             fn streamInto(self: Case, asset: *mod.Node, bytes: []const u8) !void {
                 try self.backend.open(self.io, asset);
-                errdefer self.backend.close();
+                errdefer self.backend.close(self.io);
 
                 // Deliberately several appends: what makes a session able to store
                 // an asset larger than memory is that no call sees the whole body.
@@ -320,7 +323,7 @@ pub const Conformance = struct {
 
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "discarded");
-                self.backend.close();
+                self.backend.close(self.io);
 
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
@@ -352,6 +355,79 @@ pub const Conformance = struct {
                 try self.backend.save(self.io, &asset);
 
                 try std.testing.expect(try self.backend.exists(self.io, &asset));
+            }
+
+            /// `isOpen` reports the session, and both terminators end it.
+            fn isOpenTracksTheSession(self: Case) !void {
+                var asset = try self.node("is-open.bin");
+                defer asset.deinit();
+
+                try std.testing.expect(!self.backend.isOpen());
+
+                try self.backend.open(self.io, &asset);
+                try std.testing.expect(self.backend.isOpen());
+                try self.backend.save(self.io, &asset);
+                // A commit ends the session, so the next mutation edits in place
+                // rather than silently landing in a still-open replacement.
+                try std.testing.expect(!self.backend.isOpen());
+
+                try self.backend.open(self.io, &asset);
+                try std.testing.expect(self.backend.isOpen());
+                self.backend.close(self.io);
+                try std.testing.expect(!self.backend.isOpen());
+            }
+
+            /// Opening a second session fails rather than discarding the first.
+            fn aSecondSessionIsRejected(self: Case) !void {
+                var asset = try self.seed("double-open.bin", "kept");
+                defer asset.deinit();
+
+                try self.backend.open(self.io, &asset);
+                try self.backend.append(self.io, &asset, "staged");
+
+                try std.testing.expectError(
+                    mod.StorageError.Permanent,
+                    self.backend.open(self.io, &asset),
+                );
+                // The rejection leaves the first session intact — it is the second
+                // call that fails, not the session that was already running.
+                try std.testing.expect(self.backend.isOpen());
+                try self.backend.save(self.io, &asset);
+
+                const bytes = try self.readAll(&asset);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings("staged", bytes);
+            }
+
+            /// A committed session that staged nothing leaves a real, zero-length
+            /// asset — present, readable, and empty.
+            ///
+            /// What `Node.isEmpty` rests on: absence and emptiness stay distinct,
+            /// so a caller asking whether there is anything to read gets a different
+            /// answer from one asking whether the asset is there at all.
+            fn anEmptyAssetIsDistinctFromAMissingOne(self: Case) !void {
+                var asset = try self.node("empty.bin");
+                defer asset.deinit();
+
+                // Missing: no size to report at all.
+                try std.testing.expect(!try self.backend.exists(self.io, &asset));
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.fetchAttributes(self.io, &asset),
+                );
+
+                try self.backend.open(self.io, &asset);
+                try self.backend.save(self.io, &asset);
+
+                // Empty: present, and reporting a size of zero rather than nothing.
+                try std.testing.expect(try self.backend.exists(self.io, &asset));
+                asset.clearAttributes();
+                try self.backend.fetchAttributes(self.io, &asset);
+                try std.testing.expectEqual(@as(?u64, 0), asset.size);
+
+                const bytes = try self.readAll(&asset);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqual(0, bytes.len);
             }
 
             /// In-place mutations compose on top of a committed session.

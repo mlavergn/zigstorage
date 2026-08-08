@@ -76,6 +76,17 @@ pub const FileBackend = struct {
     var sequence: std.atomic.Value(u64) = .init(0);
 
     allocator: std.mem.Allocator,
+    /// Guards `staged`, and nothing else — the filesystem arbitrates everything a
+    /// session-less operation touches.
+    ///
+    /// **This is the one lock in the library held across an `Io` operation**, and
+    /// deliberately: a session's `append` *is* a write, so the alternative is two
+    /// concurrent appends racing `staged.length` — landing on the same offset and
+    /// losing an update — or one closing the temp file while the other writes to
+    /// its descriptor, which lands in whatever file inherits that number next.
+    /// Serialising them is the semantics, not a workaround. `std.Io.RwLock` yields
+    /// the fiber rather than parking a thread, so a waiter costs nothing.
+    lock: std.Io.RwLock = .init,
     /// The replacement in progress, or null when no session is open.
     staged: ?StagedWrite = null,
 
@@ -92,6 +103,8 @@ pub const FileBackend = struct {
     /// Dropping a session rather than committing it is the safe default: an
     /// uncommitted replacement was never promised to anyone.
     pub fn deinit(self: *Self) void {
+        // Unlocked, unlike `close`: the backend is being destroyed, so anything
+        // still holding a reference is a caller error no lock could rescue.
         self.discard();
     }
 
@@ -105,6 +118,10 @@ pub const FileBackend = struct {
     /// - `node`: The asset to replace.
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
+
         if (self.staged != null) {
             log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.url });
             return mod.StorageError.Permanent;
@@ -141,11 +158,23 @@ pub const FileBackend = struct {
     ///
     /// Whatever was staged is discarded; nothing here can overwrite the asset. Does
     /// nothing when no session is open, so it is safe to call unconditionally.
-    pub fn close(self: *Self) void {
+    ///
+    /// Waits for any session operation already running, so it cannot close the temp
+    /// file out from under one. A cancelled wait leaves the session open rather than
+    /// discarding it unguarded; `deinit` releases it either way.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    pub fn close(self: *Self, io: std.Io) void {
+        self.lockExclusive(io) catch return;
+        defer self.lock.unlock(io);
         self.discard();
     }
 
     /// Whether a replacement is staged and awaiting `save`.
+    ///
+    /// Advisory: unlocked, and stale the moment it returns even if it were not,
+    /// since another operation may commit or discard the session immediately after.
+    ///
     /// - Returns: Whether a session is open.
     pub fn isOpen(self: *const Self) bool {
         return self.staged != null;
@@ -230,20 +259,27 @@ pub const FileBackend = struct {
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
     pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
-        if (self.staged) |*staged| {
-            const count = mod.Range.cap(length, bytes.len);
-            if (offset > staged.length) {
-                log.debug("{s}:{d} :: staged write offset {d} beyond end {d}", .{
-                    @src().file, @src().line, offset, staged.length,
-                });
-                return mod.StorageError.Permanent;
+        {
+            try self.lockExclusive(io);
+            defer self.lock.unlock(io);
+
+            if (self.staged) |*staged| {
+                const count = mod.Range.cap(length, bytes.len);
+                if (offset > staged.length) {
+                    log.debug("{s}:{d} :: staged write offset {d} beyond end {d}", .{
+                        @src().file, @src().line, offset, staged.length,
+                    });
+                    return mod.StorageError.Permanent;
+                }
+                staged.file.writePositionalAll(io, bytes[0..count], offset) catch |err| {
+                    return Self.mapError(err);
+                };
+                staged.length = @max(staged.length, offset + count);
+                return;
             }
-            staged.file.writePositionalAll(io, bytes[0..count], offset) catch |err| {
-                return Self.mapError(err);
-            };
-            staged.length = @max(staged.length, offset + count);
-            return;
         }
+        // No session: the lock guards `staged` alone, and an in-place write shares
+        // nothing — it opens its own descriptor and the filesystem arbitrates.
 
         var file = try self.openMutable(io, node);
         defer file.close(io);
@@ -271,12 +307,17 @@ pub const FileBackend = struct {
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        if (self.staged) |*staged| {
-            staged.file.writePositionalAll(io, bytes, staged.length) catch |err| {
-                return Self.mapError(err);
-            };
-            staged.length += bytes.len;
-            return;
+        {
+            try self.lockExclusive(io);
+            defer self.lock.unlock(io);
+
+            if (self.staged) |*staged| {
+                staged.file.writePositionalAll(io, bytes, staged.length) catch |err| {
+                    return Self.mapError(err);
+                };
+                staged.length += bytes.len;
+                return;
+            }
         }
 
         var file = try self.openMutable(io, node);
@@ -295,11 +336,16 @@ pub const FileBackend = struct {
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
-        if (self.staged) |*staged| {
-            const new_length = @min(length, staged.length);
-            staged.file.setLength(io, new_length) catch |err| return Self.mapError(err);
-            staged.length = new_length;
-            return;
+        {
+            try self.lockExclusive(io);
+            defer self.lock.unlock(io);
+
+            if (self.staged) |*staged| {
+                const new_length = @min(length, staged.length);
+                staged.file.setLength(io, new_length) catch |err| return Self.mapError(err);
+                staged.length = new_length;
+                return;
+            }
         }
 
         var file = try self.openMutable(io, node);
@@ -329,44 +375,54 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit or flush.
     pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (self.staged == null) {
-            var file = try self.openMutable(io, node);
-            defer file.close(io);
-            return Self.syncFile(io, file);
+        {
+            // Unlocks last, after the cleanup defers below it: nothing may observe
+            // a half-committed session.
+            try self.lockExclusive(io);
+            defer self.lock.unlock(io);
+
+            if (self.staged) |staged| {
+                // Cleared up front so every exit below ends the session exactly
+                // once, including the failures.
+                self.staged = null;
+                defer {
+                    staged.file.close(io);
+                    self.allocator.free(staged.temp_path);
+                    self.allocator.free(staged.dest_path);
+                }
+                errdefer std.Io.Dir.deleteFileAbsolute(io, staged.temp_path) catch |err| {
+                    log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{
+                        @src().file, @src().line, staged.temp_path, err,
+                    });
+                };
+
+                // Before the rename, so the commit point is never reached with the
+                // contents still only in the page cache.
+                try Self.syncFile(io, staged.file);
+
+                // The rename is the commit point. POSIX replaces atomically;
+                // Windows needs the destination gone first, so a replace there is
+                // not atomic — a documented platform divergence rather than a
+                // silent one.
+                if (mod.is_windows) {
+                    // Absence is the normal case here; anything else surfaces on
+                    // the rename below, which is the real commit point.
+                    std.Io.Dir.deleteFileAbsolute(io, staged.dest_path) catch |err| {
+                        log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
+                    };
+                }
+                std.Io.Dir.renameAbsolute(staged.temp_path, staged.dest_path, io) catch |err| {
+                    return Self.mapError(err);
+                };
+                return;
+            }
         }
 
-        const staged = self.staged.?;
-        // Cleared up front so every exit below ends the session exactly once,
-        // including the failures.
-        self.staged = null;
-        defer {
-            staged.file.close(io);
-            self.allocator.free(staged.temp_path);
-            self.allocator.free(staged.dest_path);
-        }
-        errdefer std.Io.Dir.deleteFileAbsolute(io, staged.temp_path) catch |err| {
-            log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{
-                @src().file, @src().line, staged.temp_path, err,
-            });
-        };
-
-        // Before the rename, so the commit point is never reached with the contents
-        // still only in the page cache.
-        try Self.syncFile(io, staged.file);
-
-        // The rename is the commit point. POSIX replaces atomically; Windows needs
-        // the destination gone first, so a replace there is not atomic — a
-        // documented platform divergence rather than a silent one.
-        if (mod.is_windows) {
-            // Absence is the normal case here; anything else surfaces on the rename
-            // below, which is the real commit point.
-            std.Io.Dir.deleteFileAbsolute(io, staged.dest_path) catch |err| {
-                log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
-            };
-        }
-        std.Io.Dir.renameAbsolute(staged.temp_path, staged.dest_path, io) catch |err| {
-            return Self.mapError(err);
-        };
+        // No session, so this is the plain durability barrier — several callers may
+        // flush the same asset at once and the filesystem arbitrates.
+        var file = try self.openMutable(io, node);
+        defer file.close(io);
+        return Self.syncFile(io, file);
     }
 
     /// Open a recursive walk over the regular files beneath the address.
@@ -574,7 +630,15 @@ pub const FileBackend = struct {
         };
     }
 
-    /// End any open session, discarding whatever it staged.
+    /// Take the session lock, mapping cancellation onto the storage error set.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    fn lockExclusive(self: *Self, io: std.Io) mod.StorageError!void {
+        self.lock.lock(io) catch return mod.StorageError.Cancelled;
+    }
+
+    /// End any open session, discarding whatever it staged. Called with the session
+    /// lock held, or from `deinit` where there is nothing left to contend with.
     fn discard(self: *Self) void {
         const staged = self.staged orelse return;
         self.staged = null;

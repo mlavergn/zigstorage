@@ -114,25 +114,43 @@ const Runtime = struct {
     /// Owned copies of the process-wide defaults, if any were supplied.
     container_root: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
-    /// Where streamed chunks go, when this call is a stream.
-    chunk: ?Chunk = null,
-    /// Buffer backing `writer`.
-    writer_buffer: [ChunkSink.buffer_size]u8 = undefined,
-    /// The sink handed to the byte layer for a streamed read.
-    writer: std.Io.Writer = undefined,
-    /// Owned copy of the caller's write payload.
+
+    /// Build the runtime, releasing every part again if a later step fails.
     ///
-    /// The operation runs after submission returns, so borrowing the caller's
-    /// buffer would be a use-after-free the moment a Swift `withUnsafeBytes`
-    /// scope closed. Copying here makes the C contract "valid for the call"
-    /// rather than "valid until the callback", which is the difference between an
-    /// API that is easy to use correctly and one that is not.
-    payload: ?[]const u8 = null,
+    /// Split out so the cleanup can be `errdefer`red: the exported entry point
+    /// returns an `ErrorCode` rather than an error union, and an `errdefer` there
+    /// would never run.
+    ///
+    /// - `options`: Process-wide defaults, or null to take the built-in ones.
+    /// - Returns: The initialised runtime; the caller owns it.
+    fn create(options: ?*const Options) std.mem.Allocator.Error!*Self {
+        // Named for what it is rather than `allocator`, which would shadow the
+        // container-level declaration below — Zig forbids that.
+        const allocation = Self.allocator();
+        const created = try allocation.create(Self);
+        errdefer allocation.destroy(created);
+
+        created.* = .{ .threaded = .init(allocation, .{}), .node_async = undefined };
+        errdefer created.threaded.deinit();
+
+        if (options) |config| {
+            created.container_root = try dupeOptional(allocation, config.container_root);
+            errdefer if (created.container_root) |root| allocation.free(root);
+            created.bundle_path = try dupeOptional(allocation, config.bundle_path);
+        }
+
+        created.node_async = .init(created.threaded.io());
+        return created;
+    }
 
     /// Hand back the allocator every library allocation comes from.
+    ///
+    /// Deliberately takes no receiver: the allocator outlives the runtime, so
+    /// releasing a handle must never be made conditional on the runtime still
+    /// being there — that would strand the handle instead of freeing it.
+    ///
     /// - Returns: The process-wide, thread-safe allocator.
-    fn allocator(self: *Self) std.mem.Allocator {
-        _ = self;
+    fn allocator() std.mem.Allocator {
         // Thread-safe by construction, which the FFI's concurrency contract needs.
         return std.heap.smp_allocator;
     }
@@ -178,24 +196,7 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
     defer unlockRuntime();
     if (runtime != null) return .ok;
 
-    const allocator = std.heap.smp_allocator;
-    const created = allocator.create(Runtime) catch return .outOfMemory;
-    errdefer allocator.destroy(created);
-
-    created.* = .{
-        .threaded = .init(allocator, .{}),
-        .node_async = undefined,
-    };
-    if (options) |config| {
-        created.container_root = dupeOptional(allocator, config.container_root) catch
-            return .outOfMemory;
-        created.bundle_path = dupeOptional(allocator, config.bundle_path) catch
-            return .outOfMemory;
-    }
-
-    created.node_async = .init(created.threaded.io());
-
-    runtime = created;
+    runtime = Runtime.create(options) catch return .outOfMemory;
     return .ok;
 }
 
@@ -206,7 +207,7 @@ export fn inferise_storage_deinit() void {
     const current = runtime orelse return;
     runtime = null;
 
-    const allocator = std.heap.smp_allocator;
+    const allocator = Runtime.allocator();
     current.node_async.deinit();
     if (current.container_root) |root| allocator.free(root);
     if (current.bundle_path) |path| allocator.free(path);
@@ -227,8 +228,7 @@ export fn inferise_storage_version() [*:0]const u8 {
 /// - `length`: How many bytes it holds.
 export fn inferise_storage_free(bytes: ?[*]const u8, length: usize) void {
     const pointer = bytes orelse return;
-    const allocator = std.heap.smp_allocator;
-    allocator.free(@constCast(pointer[0..length]));
+    Runtime.allocator().free(@constCast(pointer[0..length]));
 }
 
 // -----------------------------------------------------------------------------
@@ -262,7 +262,7 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
     const current = runtime orelse return null;
     const text = url orelse return null;
 
-    const allocator = current.allocator();
+    const allocator = Runtime.allocator();
     const node = allocator.create(NodeHandle) catch return null;
     // The environment is unavailable through `Io`, so `container://` resolves from
     // an explicit root rather than `$HOME`: the process default applied just below,
@@ -287,12 +287,15 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
 
 /// Release a node handle. Null is accepted and does nothing.
 ///
+/// Deliberately independent of the library's initialisation state: a handle
+/// outliving `inferise_storage_deinit` must still be releasable, or it is stranded
+/// for the life of the process.
+///
 /// - `handle`: The node to release.
 export fn inferise_storage_node_free(handle: ?*NodeHandle) void {
     const node = handle orelse return;
-    const current = runtime orelse return;
     node.deinit();
-    current.allocator().destroy(node);
+    Runtime.allocator().destroy(node);
 }
 
 /// The node's URL, borrowed for the node's lifetime.
@@ -556,10 +559,10 @@ export fn inferise_storage_stream(handle: ?*NodeHandle, request: ?*const ReadReq
 /// - Returns: `ok`, or the code for why the walk could not be opened.
 export fn inferise_storage_enumerate_open(handle: ?*NodeHandle, options: ?*const Options, out: ?**IteratorHandle) ErrorCode {
     const node = handle orelse return .invalidState;
-    const current = runtime orelse return .invalidState;
+    if (runtime == null) return .invalidState;
     const out_iterator = out orelse return .invalidState;
 
-    const allocator = current.allocator();
+    const allocator = Runtime.allocator();
     const iterator = allocator.create(IteratorHandle) catch return .outOfMemory;
     iterator.* = openWalk(node, options) catch |err| {
         allocator.destroy(iterator);
@@ -596,12 +599,15 @@ export fn inferise_storage_enumerate_next(handle: ?*IteratorHandle, url: ?*?[*]c
 /// Release the walk. Required even on an abandoned walk — a disk-backed iterator
 /// holds an open directory handle.
 ///
+/// Deliberately independent of the library's initialisation state, on the same
+/// terms as `inferise_storage_node_free`: refusing to close after
+/// `inferise_storage_deinit` would leak the directory handle, not protect it.
+///
 /// - `handle`: The walk to release.
 export fn inferise_storage_enumerate_close(handle: ?*IteratorHandle) void {
     const iterator = handle orelse return;
-    const current = runtime orelse return;
     iterator.close();
-    current.allocator().destroy(iterator);
+    Runtime.allocator().destroy(iterator);
 }
 
 // -----------------------------------------------------------------------------
@@ -701,7 +707,7 @@ fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, optio
     const node = handle orelse return BeginError.Uninitialised;
     const callback = completion orelse return BeginError.Uninitialised;
     applyOverrides(node, options) catch return BeginError.NoMemory;
-    const context = CallContext.create(current, callback, user, options) orelse return BeginError.NoMemory;
+    const context = CallContext.create(callback, user, options) orelse return BeginError.NoMemory;
     return .{ .current = current, .node = node, .context = context };
 }
 
@@ -779,13 +785,12 @@ const CallContext = struct {
 
     /// Allocate a context for one operation, or null when allocation fails.
     ///
-    /// - `current`: The process-global runtime.
     /// - `completion`: Invoked exactly once when the operation finishes.
     /// - `user`: The caller's opaque context.
     /// - `options`: Per-call overrides, or null for the process defaults.
     /// - Returns: The context, or null when allocation fails.
-    fn create(current: *Runtime, completion: Completion, user: ?*anyopaque, options: ?*const Options) ?*Self {
-        const allocator = current.allocator();
+    fn create(completion: Completion, user: ?*anyopaque, options: ?*const Options) ?*Self {
+        const allocator = Runtime.allocator();
         const context = allocator.create(Self) catch return null;
         context.* = .{ .allocator = allocator, .completion = completion, .user = user };
         context.writer = .{ .vtable = &ChunkSink.vtable, .buffer = &context.writer_buffer };
@@ -947,7 +952,7 @@ fn openWalk(node: *NodeHandle, options: ?*const Options) mod.StorageError!Iterat
 /// - `allocator`: Allocator to draw from.
 /// - `text`: The C string to copy, or null.
 /// - Returns: An owned copy, or null when `text` was null.
-fn dupeOptional(allocator: std.mem.Allocator, text: ?[*:0]const u8) !?[]const u8 {
+fn dupeOptional(allocator: std.mem.Allocator, text: ?[*:0]const u8) std.mem.Allocator.Error!?[]const u8 {
     const value = text orelse return null;
     return try allocator.dupe(u8, std.mem.span(value));
 }

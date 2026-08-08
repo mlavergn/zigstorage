@@ -44,6 +44,8 @@ Each owns exactly one scheme, and `Scheme` is closed.
 
 `JsonFormat` and Swift's `StorageJSONFormat` offer whole-file `load`/`save` plus partial-key `loadKey`/`updateKey`, where several stores share one file and each owns one top-level key. **Best-effort throughout**: a missing, corrupt, or undecodable asset resolves to null rather than an error, and callers substitute their own default instead of handling errors — a deliberate divergence from the byte layer's typed errors, matching the Swift package. Output is byte-stable and diffable, with sorted keys, so re-saving unchanged values reproduces identical bytes.
 
+**One thing best-effort does not extend to: `updateKey` refuses to write when the asset could not be read.** It rewrites the whole document, so "no document yet" and "the document could not be read" have to stay distinct — an absent or non-object asset resets, while a permission or resource failure returns false and leaves the file alone. Collapsing the two would drop every sibling key on a failure that says nothing about their contents. `readObject` is what draws that line, and `load`/`loadKey` still map everything to null because they write nothing.
+
 ## Platform caveats
 
 - **`created` is null for `file://`.** The platform stat the core uses carries no creation time; `modified` is fully populated. A documented divergence from the Swift package.
@@ -60,13 +62,18 @@ Each owns exactly one scheme, and `Scheme` is closed.
 The Zig core is **async and thread-safe**. Zig 0.16 has no function colouring: any function taking `io: std.Io` is async, because the caller chooses concurrency via `io.async` / `io.concurrent`. Two rules keep that from silently degrading:
 
 - Use **`std.Io.RwLock`, never `std.Thread.RwLock`** — the thread lock parks an OS thread and would stall a fiber scheduler.
-- **Never hold a lock across an `Io` operation.**
+- **Never hold a lock across an `Io` operation** — with exactly one deliberate exception, below. The case that does not look like I/O is the clock: `std.Io.Clock.real.now` dispatches through the `Io` vtable like everything else. `MemoryBackend` therefore reads the timestamp *before* taking the lock and passes it into `refresh`/`insert`, which is why neither takes an `io`.
+
+**A session is serialised, and `FileBackend.lock` is the one exception to the rule above.** A node's session state is mutable and shared by every call against that node, so two operations overlapping on one node would race it — concurrent appends losing the length update, or a `close` shutting the temp file while an append still writes to that descriptor, which then lands in whatever file inherits the number. Both backends therefore take their lock across the whole session branch, and on `file://` that necessarily spans the write itself. It is allowed there because serialising is the semantics rather than a workaround, and because `std.Io.RwLock` yields the fiber instead of parking a thread, so a waiter costs nothing.
+
+The guarantee is **memory safety, not ordering**: overlapping appends no longer corrupt anything, but which one lands first is still undefined, exactly as for two `write(2)`s to one descriptor. Building a body in a known order remains the caller's job, which is what the chaining rule below is for. `isOpen` stays deliberately unlocked — advisory, and stale on return either way — and `deinit` discards without the lock, since a backend being destroyed while still in use is beyond rescuing.
 
 The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_threaded`, which supports neither concurrency nor cancellation.
 
 ## FFI boundary rules
 
 - A node handle and callback context must stay valid until the callback runs. **Byte buffers need only survive the submitting call** — the library copies them, so a scoped Swift buffer is safe.
+- **Releasing a handle never depends on the library being initialised.** `inferise_storage_node_free` and `inferise_storage_enumerate_close` work after `inferise_storage_deinit`, because the allocator is process-wide and outlives the runtime. Gating them on it would strand the handle — and, for a disk walk, its open directory handle — rather than protect anything. That is why `Runtime.allocator` takes no receiver.
 - Per-call configuration travels in `Options` and is written onto **the node's own backend** by `applyOverrides`. That is safe only because a node owns its backend — there is no shared state left for two calls to race over. The values are copied, because a session spans several calls and the caller's C string does not.
 - `include/inferise_storage.h` is hand-written and kept honest by `src/header_test.zig`, which `@cImport`s it, links the real library, and compares enums, sizes, alignments, and offsets. Update both together.
 - `src/module.zig` has a `comptime { _ = ffi; }` block. **Do not remove it** — without it the exports are never analysed and the shipped library has no symbols.
@@ -74,6 +81,8 @@ The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_t
 ## Streaming, and the one remaining asymmetry
 
 `streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Atomicity and durability arrive together, at the commit: a session's flush and rename are one step, so a reader sees the previous contents or the new ones and never a partial asset. The in-place mutations are neither, and `save` with no session open is what makes them durable. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
+
+**The core never holds the asset whole; Swift's `stream()` can.** Chunks arrive on a C callback, which has no way to apply back-pressure, so the `AsyncThrowingStream` buffers `.unbounded` — the only correct policy, since a bounded one would silently *drop* chunks and hand back a corrupt body rather than a slow one. A consumer slower than the backend accumulates the difference in memory, and bounding it for real needs a pause on the C surface that does not exist. Abandoning the stream cannot stop a transfer in flight either; what it does is stop chunks being copied, which the chunk callback detects from the yield result.
 
 Writing streams the other way through a **session**, which is on the C surface in full: `open`, then repeated `append`, then `save`. No call sees the whole body, so an asset larger than memory can be stored — including from Swift, whose `replace(stream:)` appends each chunk as it arrives rather than draining into `Data` as the Swift package did. **Across C the three calls must be chained**, each submitted from the previous one's completion: submissions run concurrently, so back-to-back calls may run in either order. Swift's `await` supplies that ordering.
 
@@ -123,6 +132,7 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | A failed flush is its own error, `NotDurable` | Collapsing it into `Permanent` would make "the write failed" and "the write landed but may not survive" indistinguishable. It is deliberately off the `Transient`/`Permanent` retry axis: retrying an `append` that already landed appends twice. Which of the two happened is told by what was in flight — committing a session leaves the destination untouched, while flushing in-place mutations means they have already landed. |
 | Both JSON layers write through a session | Configuration is precisely what must not be half-written after a crash, so `JsonFormat.replace` and Swift's `replace(data:)` stage and commit rather than mutating in place, discarding the session if any step fails. |
 | Per-call FFI overrides write onto the node's own backend | The per-call backend instances existed to stop two calls with different roots racing over shared state. A node owns its backend, so there is no shared state left — and a per-call instance actively broke sessions, since the session died with the call that opened it. The override values are copied so they outlive the call. |
+| Overlapping session calls block, rather than returning a "busy" error | Both stop the corruption; only one is usable. An error pushes retry onto the caller for a condition the library can just absorb, and it would make an unchained `save` *fail* instead of waiting for the appends ahead of it. Neither option gives ordering — that is the caller's, exactly as for two `write(2)`s to one descriptor — so the error bought a second failure mode and no guarantee. The cost is that `close` is now as slow as whatever it waits for. |
 
 **One finding worth keeping:** `std.Uri` is *more* permissive than `Foundation.URL` — raw spaces and unicode round-trip byte-for-byte — so the Swift package's "URL-hostile keys cannot round-trip" caveat does not carry over. The corollary is that `memory:///a b.json` and `memory:///a%20b.json` decode to the same path but are **different nodes**, because identity is the URL.
 

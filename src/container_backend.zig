@@ -134,14 +134,17 @@ pub const ContainerBackend = struct {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         // Resolved once, here: the file backend keeps the destination path for the
-        // whole session, so the later calls never re-resolve.
-        try resolved.setContentType(node.effectiveContentType());
+        // whole session, so the later calls never re-resolve. Only the address is
+        // carried over — disk records no content type, so copying one onto a node
+        // that is discarded on the next line would allocate for nothing.
         return self.file.open(io, &resolved);
     }
 
     /// End the write session without committing it, leaving the asset untouched.
-    pub fn close(self: *Self) void {
-        self.file.close();
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    pub fn close(self: *Self, io: std.Io) void {
+        self.file.close(io);
     }
 
     /// Whether a replacement is staged and awaiting `save`.

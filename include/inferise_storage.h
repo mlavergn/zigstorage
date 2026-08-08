@@ -17,6 +17,12 @@
  * call from the previous one's completion. This matters most for a staged
  * replacement, where open, append, and save only mean what they say in sequence.
  *
+ * Overlapping calls on one node are safe but unordered — the library serialises
+ * them internally, so nothing is corrupted, but which lands first is undefined,
+ * exactly as for two write(2)s to one descriptor. Getting the bytes in the order
+ * you meant is the caller's job. The cost is that inferise_storage_close, which is
+ * synchronous, waits for any operation still running on that node.
+ *
  * Lifetimes
  * ---------
  * A node handle and the callback context must stay valid until that operation's
@@ -256,6 +262,10 @@ inferise_storage_error inferise_storage_open(inferise_storage_node *node,
  * End a write session without committing it, leaving the node untouched. The
  * counterpart to inferise_storage_save, not an error path. Synchronous, and safe
  * to call with no session open.
+ *
+ * Blocks until any operation still running on this node finishes, so that it
+ * cannot discard the staged contents from under one — which makes it as slow as
+ * whatever it waits for.
  */
 inferise_storage_error inferise_storage_close(inferise_storage_node *node);
 

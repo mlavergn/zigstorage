@@ -88,10 +88,17 @@ pub const Logger = struct {
         // Rendered into a stack buffer rather than an allocation: the logger has no
         // allocator, and a log call must not be able to fail. The final byte is
         // reserved for the sentinel the C side requires.
+        //
+        // Through a fixed writer rather than `bufPrint`, so the truncated length is
+        // observed rather than assumed. `bufPrint` reports the overflow without
+        // saying how much it wrote, so recovering by emitting the buffer's full
+        // width is only safe as long as it happens to fill greedily — which it
+        // does today, and which nothing in its contract promises. `buffered` is
+        // exactly the prefix that was written, whatever the writer did.
         var buffer: [Self.message_max]u8 = undefined;
-        const rendered = std.fmt.bufPrint(buffer[0 .. buffer.len - 1], format, args) catch blk: {
-            break :blk buffer[0 .. buffer.len - 1];
-        };
+        var writer: std.Io.Writer = .fixed(buffer[0 .. buffer.len - 1]);
+        writer.print(format, args) catch {};
+        const rendered = writer.buffered();
         buffer[rendered.len] = 0;
 
         installed(mapped, @tagName(scope), @ptrCast(rendered.ptr));
@@ -100,6 +107,70 @@ pub const Logger = struct {
 
 // -----------------------------------------------------------------------------
 // Unit Tests
+
+/// Records the last message delivered to the callback, so a test can assert on
+/// exactly what a host would receive.
+///
+/// Process-global rather than an instance, because `LogCallback` is a bare C
+/// function pointer with nowhere to hang a context.
+const Capture = struct {
+    const Self = @This();
+
+    var length: usize = 0;
+    var text: [Logger.message_max]u8 = undefined;
+
+    /// Record one delivered message.
+    ///
+    /// - `level`: Severity of the message.
+    /// - `scope`: Logging scope the message came from.
+    /// - `message`: The rendered text, borrowed for the call.
+    fn receive(level: LogLevel, scope: [*:0]const u8, message: [*:0]const u8) callconv(.c) void {
+        _ = .{ level, scope };
+        const span = std.mem.span(message);
+        Self.length = span.len;
+        @memcpy(Self.text[0..span.len], span);
+    }
+
+    /// The text recorded by the last delivery.
+    /// - Returns: The recorded message.
+    fn recorded() []const u8 {
+        return Self.text[0..Self.length];
+    }
+};
+
+test "logger truncates an overlong message to what was actually rendered" {
+    const original = mod.Logger.level();
+    defer mod.Logger.setLevel(original);
+    defer mod.Logger.setCallback(null);
+
+    Capture.length = 0;
+    mod.Logger.setCallback(Capture.receive);
+    mod.Logger.setLevel(.debug);
+
+    // Comfortably wider than the render buffer, so the message has to be cut.
+    const overlong = "x" ** (Logger.message_max * 2);
+    mod.Logger.logFn(.debug, .zigstorage_logger_capture, "{s}", .{overlong});
+
+    // Every delivered byte came from the message, and the result is a prefix of
+    // what was asked for rather than the buffer's full width padded with whatever
+    // the renderer left behind.
+    try std.testing.expect(Capture.length > 0);
+    try std.testing.expect(Capture.length < Logger.message_max);
+    try std.testing.expect(std.mem.startsWith(u8, overlong, Capture.recorded()));
+}
+
+test "logger delivers a short message whole" {
+    const original = mod.Logger.level();
+    defer mod.Logger.setLevel(original);
+    defer mod.Logger.setCallback(null);
+
+    Capture.length = 0;
+    mod.Logger.setCallback(Capture.receive);
+    mod.Logger.setLevel(.debug);
+
+    mod.Logger.logFn(.warn, .zigstorage_logger_capture, "count {d}", .{42});
+    try std.testing.expectEqualStrings("count 42", Capture.recorded());
+}
 
 test "logger level defaults to build mode" {
     const expected: mod.LogLevel = if (mod.is_debug) .debug else .warn;

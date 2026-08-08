@@ -3,9 +3,9 @@ const std = @import("std");
 /// The URL schemes the storage layer routes on — one per backend, and the single
 /// source of truth for scheme strings.
 ///
-/// A `Node` reads its scheme from its URL and builds the backend that owns the
-/// backend that owns it. Adding a backend adds a case here, which is also what
-/// keeps the `Backend` union exhaustive at compile time.
+/// A `Node` reads its scheme from its URL and builds the backend that owns it.
+/// Adding a backend adds a case here, which is also what keeps the `Backend`
+/// union exhaustive at compile time.
 pub const Scheme = enum {
     /// Local filesystem — `file:///path`.
     file,

@@ -180,8 +180,10 @@ pub const BundleBackend = struct {
     }
 
     /// Does nothing: a bundle can never hold a staged replacement.
-    pub fn close(self: *Self) void {
-        _ = self;
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    pub fn close(self: *Self, io: std.Io) void {
+        _ = .{ self, io };
     }
 
     /// Always false: a bundle can never hold a staged replacement.

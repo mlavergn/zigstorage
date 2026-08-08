@@ -94,7 +94,9 @@ pub const JsonFormat = struct {
     /// - Returns: The decoded value and the arena owning it, or null when the
     ///   asset, the key, or the decode is missing.
     pub fn loadKey(comptime T: type, node: *mod.Node, key: []const u8) ?std.json.Parsed(T) {
-        var object = Self.readObject(node) orelse return null;
+        // A read failure is indistinguishable from a miss to this caller: nothing
+        // is written either way, so both resolve to null.
+        var object = (Self.readObject(node) catch return null) orelse return null;
         defer object.deinit();
 
         const slice = object.value.object.get(key) orelse return null;
@@ -116,6 +118,12 @@ pub const JsonFormat = struct {
     /// there is no lock here because JSON is I/O, not a concurrency mechanism.
     /// As with `save`, the write is always fsynced.
     ///
+    /// An asset that is absent, or holds something other than a JSON object, is
+    /// reset: a damaged file cannot wedge a store forever. An asset that could not
+    /// be *read* is a different matter and refuses the write, because this rewrites
+    /// the whole document — treating an unreadable file as an empty one would drop
+    /// every sibling key on a failure that says nothing about their contents.
+    ///
     /// - `value`: The value to encode.
     /// - `node`: The asset to update.
     /// - `key`: The top-level key to set.
@@ -127,28 +135,26 @@ pub const JsonFormat = struct {
         defer arena.deinit();
         const scratch = arena.allocator();
 
-        // A corrupt or absent asset resets rather than failing, so a damaged file
-        // cannot wedge a store forever.
         var object: std.json.Value = blk: {
-            var parsed = Self.readObject(node) orelse {
-                break :blk .{ .object = .empty };
-            };
+            var parsed = (Self.readObject(node) catch |err| {
+                log.debug("{s}:{d} :: updateKey read [{s}] [{t}]", .{
+                    @src().file, @src().line, node.path(), err,
+                });
+                return false;
+            }) orelse break :blk .{ .object = .empty };
             defer parsed.deinit();
-            break :blk Self.cloneValue(scratch, parsed.value) catch {
-                break :blk .{ .object = .empty };
+            // A copy that cannot be made is not an empty document either: resetting
+            // here would discard siblings that were read back perfectly well.
+            break :blk Self.cloneValue(scratch, parsed.value) catch |err| {
+                log.debug("{s}:{d} :: updateKey clone [{s}] [{t}]", .{
+                    @src().file, @src().line, node.path(), err,
+                });
+                return false;
             };
         };
 
-        const encoded = Self.encode(scratch, value) catch |err| {
+        const parsed_value = Self.toValue(scratch, value) catch |err| {
             log.debug("{s}:{d} :: updateKey encode [{s}] [{t}]", .{
-                @src().file, @src().line, key, err,
-            });
-            return false;
-        };
-        const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, scratch, encoded, .{
-            .allocate = .alloc_always,
-        }) catch |err| {
-            log.debug("{s}:{d} :: updateKey reparse [{s}] [{t}]", .{
                 @src().file, @src().line, key, err,
             });
             return false;
@@ -188,14 +194,24 @@ pub const JsonFormat = struct {
         try node.save();
     }
 
-    /// Read the asset as a JSON object, or null when it is absent, unreadable, or
-    /// not an object. Absence is the normal empty-store case, not an error.
+    /// Read the asset as a JSON object.
+    ///
+    /// Null means "no document to build on": the asset is absent, or holds
+    /// something that is not a JSON object. Both are ordinary empty-store cases.
+    ///
+    /// A read that *fails* is reported as an error instead, because a caller that
+    /// rewrites the whole document has to tell the two apart — a permission or
+    /// resource failure says nothing about what the file holds, and treating it as
+    /// an empty document silently discards it.
     ///
     /// - `node`: The asset to read.
     /// - Returns: The parsed object and the arena owning it, or null when the
-    ///   asset is absent, unreadable, or not a JSON object.
-    fn readObject(node: *mod.Node) ?std.json.Parsed(std.json.Value) {
-        const bytes = node.read(.all) catch return null;
+    ///   asset is absent or does not hold a JSON object.
+    fn readObject(node: *mod.Node) mod.StorageError!?std.json.Parsed(std.json.Value) {
+        const bytes = node.read(.all) catch |err| switch (err) {
+            mod.StorageError.NotFound => return null,
+            else => return err,
+        };
         defer node.allocator.free(bytes);
 
         const parsed = std.json.parseFromSlice(std.json.Value, node.allocator, bytes, .{
@@ -219,21 +235,34 @@ pub const JsonFormat = struct {
     /// - `value`: The value to encode.
     /// - Returns: The encoded JSON, owned by the caller.
     fn encode(allocator: std.mem.Allocator, value: anytype) ![]u8 {
-        // Route through the dynamic tree so field order is sorted rather than
-        // declaration order — the same guarantee for typed and dynamic writes.
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        return Self.encodeValue(allocator, try Self.toValue(arena.allocator(), value));
+    }
+
+    /// The dynamic tree a value encodes to.
+    ///
+    /// Sorting happens over the tree rather than over the type, because
+    /// `std.json.Stringify` writes struct fields in declaration order and has no
+    /// sorted-keys option — so a typed value takes this detour to reach the same
+    /// guarantee a dynamic one gets directly. A value that is *already* a tree is
+    /// handed straight back rather than round-tripped through text.
+    ///
+    /// Allocates into `allocator` without freeing, so pass an arena.
+    ///
+    /// - `allocator`: Arena the tree is built in.
+    /// - `value`: The value to convert.
+    /// - Returns: The value as a dynamic tree, owned by `allocator`.
+    fn toValue(allocator: std.mem.Allocator, value: anytype) !std.json.Value {
+        if (@TypeOf(value) == std.json.Value) return value;
+
         var compact: std.Io.Writer.Allocating = .init(allocator);
         defer compact.deinit();
         try std.json.Stringify.value(value, .{}, &compact.writer);
 
-        var arena: std.heap.ArenaAllocator = .init(allocator);
-        defer arena.deinit();
-        const tree = try std.json.parseFromSliceLeaky(
-            std.json.Value,
-            arena.allocator(),
-            compact.written(),
-            .{ .allocate = .alloc_always },
-        );
-        return Self.encodeValue(allocator, tree);
+        return std.json.parseFromSliceLeaky(std.json.Value, allocator, compact.written(), .{
+            .allocate = .alloc_always,
+        });
     }
 
     /// Serialize a dynamic value with sorted keys and two-space indentation.
@@ -460,6 +489,88 @@ test "json format updateKey resets a corrupt asset rather than failing" {
     const fresh = mod.JsonFormat.loadKey(Settings, &node, "fresh").?;
     defer fresh.deinit();
     try std.testing.expectEqualStrings("dark", fresh.value.theme);
+}
+
+test "json format tells an absent asset from an unreadable one" {
+    const allocator = std.testing.allocator;
+
+    // Absent is an empty store — null, so a caller starts a fresh document.
+    var absent = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///nothing.json");
+    defer absent.deinit();
+    try std.testing.expectEqual(
+        @as(?std.json.Parsed(std.json.Value), null),
+        try mod.JsonFormat.readObject(&absent),
+    );
+
+    // A read that fails is not an empty store, and must not be reported as one:
+    // `updateKey` rewrites the whole document off the back of this answer.
+    var directory = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///a-directory/");
+    defer directory.deinit();
+    try std.testing.expectError(
+        mod.StorageError.NotADirectory,
+        mod.JsonFormat.readObject(&directory),
+    );
+}
+
+test "json format updateKey keeps siblings when the asset cannot be read" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    const directory = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-unreadable-{x}", .{
+        std.mem.readInt(u64, &seed, .little),
+    });
+    defer allocator.free(directory);
+    defer std.Io.Dir.cwd().deleteTree(io, directory) catch |err| {
+        log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
+    };
+
+    const url = try std.fmt.allocPrint(allocator, "file://{s}/shared.json", .{directory});
+    defer allocator.free(url);
+
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
+    defer node.deinit();
+
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 1 }, &node, "alpha"));
+    try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "light", .scale = 2 }, &node, "beta"));
+
+    // Unreadable but still replaceable: the session stages a sibling temp file in
+    // a directory that is perfectly writable, so a reset here would land.
+    //
+    // The handle is opened first and held for the whole test, because a mode-0
+    // file cannot be reopened by path — restoring the mode has to go through a
+    // descriptor that predates it.
+    const path = url["file://".len..];
+    var handle = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only });
+    defer handle.close(io);
+    try handle.setPermissions(io, .fromMode(0));
+    defer handle.setPermissions(io, .fromMode(0o644)) catch {};
+
+    // Running as root defeats the mode, and there is nothing to characterise then.
+    if (node.read(.all)) |bytes| {
+        allocator.free(bytes);
+        return error.SkipZigTest;
+    } else |_| {}
+
+    // The write is refused rather than resetting the document to just this key.
+    try std.testing.expect(!mod.JsonFormat.updateKey(Settings{ .theme = "solar", .scale = 3 }, &node, "gamma"));
+
+    try handle.setPermissions(io, .fromMode(0o644));
+
+    const alpha = mod.JsonFormat.loadKey(Settings, &node, "alpha").?;
+    defer alpha.deinit();
+    try std.testing.expectEqualStrings("dark", alpha.value.theme);
+
+    const beta = mod.JsonFormat.loadKey(Settings, &node, "beta").?;
+    defer beta.deinit();
+    try std.testing.expectEqualStrings("light", beta.value.theme);
+
+    try std.testing.expectEqual(
+        @as(?std.json.Parsed(Settings), null),
+        mod.JsonFormat.loadKey(Settings, &node, "gamma"),
+    );
 }
 
 test "json format updateKey output stays byte-stable across rewrites" {
