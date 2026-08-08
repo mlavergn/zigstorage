@@ -129,7 +129,7 @@ test "c surface opens a session over the boundary" {
         .options = null,
     };
     // Only the submission is checked here. Submissions run concurrently, so
-    // driving a session end to end means chaining `append` and `sync` from this
+    // driving a session end to end means chaining `append` and `save` from this
     // call's completion — which is what the Swift wrapper's `await` does, and where
     // that behaviour is covered. This test exists for the ABI.
     try std.testing.expectEqual(

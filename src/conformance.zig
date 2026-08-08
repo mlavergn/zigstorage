@@ -51,11 +51,11 @@ pub const Conformance = struct {
         try context.writeBeyondEndFails();
         try context.writeHonoursLengthCap();
         try context.stagedContentsAreInvisibleUntilCommit();
-        try context.abortDiscardsAStagedWrite();
+        try context.closeDiscardsAStagedWrite();
         try context.aSessionStartsEmpty();
         try context.aSessionCreatesWhatIsAbsent();
         try context.inPlaceMutationsFollowACommit();
-        try context.syncLeavesContentsUnchanged();
+        try context.saveLeavesContentsUnchanged();
         try context.appendRequiresExisting();
         try context.appendExtends();
         try context.truncateShrinks();
@@ -105,7 +105,7 @@ pub const Conformance = struct {
                 errdefer asset.deinit();
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, bytes);
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
                 return asset;
             }
 
@@ -115,7 +115,7 @@ pub const Conformance = struct {
             /// - `bytes`: The contents to stage.
             fn streamInto(self: Case, asset: *mod.Node, bytes: []const u8) !void {
                 try self.backend.open(self.io, asset);
-                errdefer self.backend.abort();
+                errdefer self.backend.close();
 
                 // Deliberately several appends: what makes a session able to store
                 // an asset larger than memory is that no call sees the whole body.
@@ -126,7 +126,7 @@ pub const Conformance = struct {
                     try self.backend.append(self.io, asset, bytes[offset..end]);
                     offset = end;
                 }
-                try self.backend.sync(self.io, asset);
+                try self.backend.save(self.io, asset);
             }
 
             /// Read the whole asset.
@@ -156,7 +156,7 @@ pub const Conformance = struct {
 
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "second");
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("second", bytes);
@@ -205,7 +205,7 @@ pub const Conformance = struct {
 
                 const bytes = try self.backend.read(self.io, &asset, .{
                     .offset = 3,
-                    .length = .{ .bytes = 4 },
+                    .length = 4,
                 });
                 defer self.allocator.free(bytes);
                 // Zero-based, not offset-indexed — a slice is never handed back
@@ -232,7 +232,7 @@ pub const Conformance = struct {
                 defer sink.deinit();
                 try self.backend.streamTo(self.io, &asset, &sink.writer, .{
                     .offset = 2,
-                    .length = .{ .bytes = 3 },
+                    .length = 3,
                 });
                 try std.testing.expectEqualStrings("234", sink.written());
             }
@@ -245,7 +245,7 @@ pub const Conformance = struct {
 
                 try std.testing.expectError(
                     mod.StorageError.NotFound,
-                    self.backend.write(self.io, &asset, "x", 0, .unlimited),
+                    self.backend.write(self.io, &asset, "x", 0, mod.Range.unlimited),
                 );
             }
 
@@ -254,7 +254,7 @@ pub const Conformance = struct {
                 var asset = try self.seed("write-inplace.bin", Self.payload);
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, "AB", 4, .unlimited);
+                try self.backend.write(self.io, &asset, "AB", 4, mod.Range.unlimited);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("0123AB6789", bytes);
@@ -265,7 +265,7 @@ pub const Conformance = struct {
                 var asset = try self.seed("write-extend.bin", "0123");
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, "ABCD", 2, .unlimited);
+                try self.backend.write(self.io, &asset, "ABCD", 2, mod.Range.unlimited);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("01ABCD", bytes);
@@ -279,7 +279,7 @@ pub const Conformance = struct {
                 // No sparse holes: an offset past the end is an error, not a gap.
                 try std.testing.expectError(
                     mod.StorageError.Permanent,
-                    self.backend.write(self.io, &asset, "X", 99, .unlimited),
+                    self.backend.write(self.io, &asset, "X", 99, mod.Range.unlimited),
                 );
             }
 
@@ -288,7 +288,7 @@ pub const Conformance = struct {
                 var asset = try self.seed("write-cap.bin", Self.payload);
                 defer asset.deinit();
 
-                try self.backend.write(self.io, &asset, "ABCDEF", 0, .{ .bytes = 2 });
+                try self.backend.write(self.io, &asset, "ABCDEF", 0, 2);
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
                 try std.testing.expectEqualStrings("AB23456789", bytes);
@@ -307,20 +307,20 @@ pub const Conformance = struct {
                 defer self.allocator.free(during);
                 try std.testing.expectEqualStrings("before", during);
 
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
                 const after = try self.readAll(&asset);
                 defer self.allocator.free(after);
                 try std.testing.expectEqualStrings("after", after);
             }
 
-            /// Aborting a session leaves the asset exactly as it was.
-            fn abortDiscardsAStagedWrite(self: Case) !void {
+            /// Closing a session leaves the asset exactly as it was.
+            fn closeDiscardsAStagedWrite(self: Case) !void {
                 var asset = try self.seed("aborted.bin", "kept");
                 defer asset.deinit();
 
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "discarded");
-                self.backend.abort();
+                self.backend.close();
 
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
@@ -334,7 +334,7 @@ pub const Conformance = struct {
 
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "new");
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
 
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
@@ -349,7 +349,7 @@ pub const Conformance = struct {
                 try std.testing.expect(!try self.backend.exists(self.io, &asset));
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "fresh");
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
 
                 try std.testing.expect(try self.backend.exists(self.io, &asset));
             }
@@ -365,9 +365,9 @@ pub const Conformance = struct {
 
                 try self.backend.open(self.io, &asset);
                 try self.backend.append(self.io, &asset, "0123456789");
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
 
-                try self.backend.write(self.io, &asset, "AB", 0, .unlimited);
+                try self.backend.write(self.io, &asset, "AB", 0, mod.Range.unlimited);
                 try self.backend.append(self.io, &asset, "xy");
                 try self.backend.truncate(self.io, &asset, 6);
 
@@ -376,15 +376,15 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("AB2345", bytes);
             }
 
-            /// A standalone `sync` succeeds on every backend and leaves the asset
+            /// A standalone `save` succeeds on every backend and leaves the asset
             /// byte-for-byte unchanged. It is a durability barrier, not a write:
             /// `file://` and `container://` flush the target, while `memory://`
             /// and `bundle://` have nothing to flush and succeed without acting.
-            fn syncLeavesContentsUnchanged(self: Case) !void {
+            fn saveLeavesContentsUnchanged(self: Case) !void {
                 var asset = try self.seed("sync-barrier.bin", Self.payload);
                 defer asset.deinit();
 
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
 
                 const bytes = try self.readAll(&asset);
                 defer self.allocator.free(bytes);
@@ -393,7 +393,7 @@ pub const Conformance = struct {
                 // Still a barrier after unsynced mutations, which is the case it
                 // exists for: batch the writes, pay one device round trip.
                 try self.backend.append(self.io, &asset, "xy");
-                try self.backend.sync(self.io, &asset);
+                try self.backend.save(self.io, &asset);
 
                 const after = try self.readAll(&asset);
                 defer self.allocator.free(after);

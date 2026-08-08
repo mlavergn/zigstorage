@@ -77,7 +77,7 @@ pub const ContainerBackend = struct {
     /// Replace the base directory this backend resolves against.
     ///
     /// The override lasts until it is replaced again, so it holds across a session's
-    /// `open`, appends, and `sync`. `path` need not outlive the call.
+    /// `open`, appends, and `save`. `path` need not outlive the call.
     ///
     /// - `path`: The base directory to resolve against.
     pub fn setRoot(self: *Self, path: []const u8) mod.StorageError!void {
@@ -122,7 +122,7 @@ pub const ContainerBackend = struct {
         return self.file.streamTo(io, &resolved, writer, range);
     }
 
-    /// Begin a replacement of the resolved asset, staged until `sync` commits it.
+    /// Begin a replacement of the resolved asset, staged until `save` commits it.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there. Nothing is visible to a reader until the commit, and the
@@ -139,12 +139,12 @@ pub const ContainerBackend = struct {
         return self.file.open(io, &resolved);
     }
 
-    /// Discard a staged replacement, leaving the asset untouched.
-    pub fn abort(self: *Self) void {
-        self.file.abort();
+    /// End the write session without committing it, leaving the asset untouched.
+    pub fn close(self: *Self) void {
+        self.file.close();
     }
 
-    /// Whether a replacement is staged and awaiting `sync`.
+    /// Whether a replacement is staged and awaiting `save`.
     /// - Returns: Whether a session is open.
     pub fn isOpen(self: *const Self) bool {
         return self.file.isOpen();
@@ -157,7 +157,12 @@ pub const ContainerBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
+        // A staged session already holds the resolved destination, and the file
+        // backend ignores the node it is handed while one is open — so resolving
+        // again would allocate and re-read the environment for nothing.
+        if (self.file.isOpen()) return self.file.write(io, node, bytes, offset, length);
+
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.write(io, &resolved, bytes, offset, length);
@@ -169,6 +174,11 @@ pub const ContainerBackend = struct {
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
+        // A staged session already holds the resolved destination, and the file
+        // backend ignores the node it is handed while one is open — so resolving
+        // again would allocate and re-read the environment for nothing.
+        if (self.file.isOpen()) return self.file.append(io, node, bytes);
+
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.append(io, &resolved, bytes);
@@ -180,6 +190,11 @@ pub const ContainerBackend = struct {
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
+        // A staged session already holds the resolved destination, and the file
+        // backend ignores the node it is handed while one is open — so resolving
+        // again would allocate and re-read the environment for nothing.
+        if (self.file.isOpen()) return self.file.truncate(io, node, length);
+
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.truncate(io, &resolved, length);
@@ -190,10 +205,15 @@ pub const ContainerBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit or make durable.
-    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+    pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        // A staged session already holds the resolved destination, and the file
+        // backend ignores the node it is handed while one is open — so resolving
+        // again would allocate and re-read the environment for nothing.
+        if (self.file.isOpen()) return self.file.save(io, node);
+
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.sync(io, &resolved);
+        return self.file.save(io, &resolved);
     }
 
     /// Walk the resolved directory. Yields `file://` URLs, not `container://` ones.
@@ -201,7 +221,7 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
-    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
+    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.enumerate(io, &resolved);
@@ -423,7 +443,7 @@ test "container backend accepts an empty host and localhost" {
     defer empty_host.deinit();
     try backend.open(io, &empty_host);
     try backend.append(io, &empty_host, "{}");
-    try backend.sync(io, &empty_host);
+    try backend.save(io, &empty_host);
 
     var local = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container://localhost/Application Support/a.json");
     defer local.deinit();
@@ -474,7 +494,7 @@ test "container backend resolves the percent-encoded spelling identically" {
     defer encoded.deinit();
     try backend.open(io, &encoded);
     try backend.append(io, &encoded, "{}");
-    try backend.sync(io, &encoded);
+    try backend.save(io, &encoded);
 
     // The token is matched after decoding, so both spellings address one file.
     var raw = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/enc.json");
@@ -496,7 +516,7 @@ test "container backend copies attributes back onto the container node" {
     defer node.deinit();
     try backend.open(io, &node);
     try backend.append(io, &node, "{\"a\":1}");
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
 
     try backend.fetchAttributes(io, &node);
     try std.testing.expectEqual(@as(?u64, 7), node.size);
@@ -518,7 +538,7 @@ test "container backend enumerate yields file urls" {
     defer asset.deinit();
     try backend.open(io, &asset);
     try backend.append(io, &asset, "{}");
-    try backend.sync(io, &asset);
+    try backend.save(io, &asset);
 
     var directory = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///Application Support/walk/");
     defer directory.deinit();

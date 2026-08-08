@@ -57,7 +57,7 @@ defer node.deinit();
 
 try node.open();          // stage a replacement
 try node.append("{}");    // build it
-try node.sync();          // commit, atomically
+try node.save();          // commit, atomically
 
 const bytes = try node.read(.all);
 defer allocator.free(bytes);
@@ -89,7 +89,7 @@ Three stacked layers, each consuming the one below it:
 | `include/` | A hand-written C-FFI header and module map — opaque handles, `int` error codes. |
 | `Sources/InferiseStorage/` | A Swift wrapper over the FFI restoring `async` / `AsyncThrowingStream`. macOS only. |
 
-`Node` is the central type. It owns the backend its scheme selects, and every operation is one of its methods — `read`, `streamTo`, `open`, `abort`, `write`, `append`, `truncate`, `sync`, `enumerate`, `fetchAttributes`, `remove`, `exists`. Replacing an asset is a session: `open` stages an empty replacement, `write` and `append` build it, and `sync` commits it atomically. The same mutators outside a session edit what is already there, in place. `JsonFormat` sits on top of the byte layer and works unchanged over every backend.
+`Node` is the central type. It owns the backend its scheme selects, and every operation is one of its methods — `read`, `streamTo`, `open`, `close`, `isOpen`, `write`, `append`, `truncate`, `save`, `enumerate`, `fetchAttributes`, `remove`, `exists`, `isEmpty`. Replacing an asset is a session: `open` stages an empty replacement, `write` and `append` build it, and `save` commits it atomically. The same mutators outside a session edit what is already there, in place. `JsonFormat` sits on top of the byte layer and works unchanged over every backend.
 
 `src/conformance.zig` is the executable specification — generic over the backend and run against all four, so a behavioural change has to hold everywhere or the build fails.
 

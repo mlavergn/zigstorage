@@ -12,8 +12,8 @@ pub const Format = enum {
     /// JSON — implemented by `JsonFormat`.
     json,
 
-    /// The conventional file extension for this format.
-    /// - Returns: The conventional file extension.
+    /// Name the file extension this format conventionally uses.
+    /// - Returns: The extension, without a leading dot.
     pub fn extension(self: Format) []const u8 {
         return @tagName(self);
     }

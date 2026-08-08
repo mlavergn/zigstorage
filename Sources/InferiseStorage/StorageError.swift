@@ -10,7 +10,7 @@ public enum StorageError: Error, Sendable, Equatable {
     /// Read, attributes, or delete of an asset that does not exist.
     case notFound
     /// A native path-already-exists failure. No operation raises it deliberately:
-    /// `create` always replaces, so this only surfaces when the filesystem itself
+    /// a session always replaces, so this only surfaces when the filesystem itself
     /// reports the collision.
     case alreadyExists
     /// A malformed address, or a scheme no backend owns.
@@ -34,9 +34,9 @@ public enum StorageError: Error, Sendable, Equatable {
     /// The library was not initialised, or a required argument was missing.
     case invalidState
     /// The contents could not be flushed to the storage medium. Whether the asset
-    /// changed depends on the operation: `create` leaves the previous contents in
-    /// place and a retry is safe, while `sync` was flushing mutations that have
-    /// already landed and are visible to readers.
+    /// changed depends on what was in flight: committing a session leaves the
+    /// previous contents in place and a retry is safe, while making in-place
+    /// mutations durable means they have already landed and are visible to readers.
     ///
     /// Deliberately off the `transient` / `permanent` retry axis — retrying an
     /// `append` that already landed would append twice.

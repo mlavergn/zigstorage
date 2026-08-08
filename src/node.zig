@@ -62,8 +62,8 @@ const DecodedComponent = struct {
 /// rejected on first use, so an unknown address is a usage error rather than a
 /// construction error.
 ///
-/// The backend is manufactured at `init` from the scheme, by `Storage`, and is
-/// private to the node. For `file://`, `container://`, and `bundle://` that costs
+/// The backend is manufactured at `init` from the scheme and is private to the
+/// node. For `file://`, `container://`, and `bundle://` that costs
 /// nothing, because their state is the filesystem and every node sees the same one.
 /// **`memory://` is different: its store lives in the instance, so two nodes at one
 /// `memory://` address are two separate stores and neither sees the other's
@@ -149,7 +149,7 @@ pub const Node = struct {
         // The scheme is what selects the backend, so it is read off the address
         // that was just parsed rather than asked for separately.
         const routed: ?mod.Backend = if (mod.Scheme.parse(uri.scheme)) |owner|
-            mod.Storage.forScheme(allocator, environ, owner)
+            Self.backendFor(allocator, environ, owner)
         else
             null;
 
@@ -169,7 +169,7 @@ pub const Node = struct {
     pub fn deinit(self: *Self) void {
         // Dropping an uncommitted session rather than committing it is the safe
         // default: a staged replacement was never promised to anyone.
-        self.abort();
+        self.close();
         if (self.backend) |*backend| backend.deinit();
         self.clearAttributes();
         self.path_component.deinit(self.allocator);
@@ -177,13 +177,7 @@ pub const Node = struct {
         self.allocator.free(self.url);
     }
 
-    /// The scheme text, lowercase-insensitive as written in the URL.
-    /// - Returns: The scheme exactly as written in the URL.
-    pub fn schemeText(self: *const Self) []const u8 {
-        return self.uri.scheme;
-    }
-
-    /// The routable scheme, or null when no backend owns it.
+    /// Resolve which backend kind this address routes to.
     /// - Returns: The routable scheme, or null when no backend owns it.
     pub fn scheme(self: *const Self) ?mod.Scheme {
         return mod.Scheme.parse(self.uri.scheme);
@@ -209,15 +203,15 @@ pub const Node = struct {
         return std.mem.endsWith(u8, self.path(), "/");
     }
 
-    /// The content type implied by the path extension, defaulting to
-    /// `application/octet-stream`.
-    /// - Returns: The content type implied by the path extension.
+    /// Infer a content type from the address alone.
+    /// - Returns: The type the path extension implies, or
+    ///   `application/octet-stream` when it implies none.
     pub fn inferredContentType(self: *const Self) []const u8 {
         return mod.Mime.forPath(self.path());
     }
 
     /// The caller's content type, falling back to the one implied by the URL. This
-    /// is what a backend stores on `create`.
+    /// is what a backend records when a session commits.
     /// - Returns: The caller's content type, or the one implied by the URL.
     pub fn effectiveContentType(self: *const Self) []const u8 {
         return self.content_type orelse self.inferredContentType();
@@ -237,28 +231,50 @@ pub const Node = struct {
         return std.hash.Wyhash.hash(0, self.url);
     }
 
-    /// Replace the content type, taking a copy.
+    /// Override the content type a commit records for this asset.
     ///
-    /// - `value`: The new content type, or null to clear.
+    /// Without one, the type is inferred from the path extension. Setting it is how
+    /// a caller stores a body whose type the URL does not state — JSON under a
+    /// `.dat` name, say. `value` need not outlive the call.
+    ///
+    /// - `value`: The new content type, or null to fall back to the URL's.
     pub fn setContentType(self: *Self, value: ?[]const u8) mod.StorageError!void {
         try self.replaceOwned(&self.content_type, value);
     }
 
-    /// Replace the entity tag, taking a copy.
+    /// Record the entity tag a backend read for this asset.
     ///
-    /// - `value`: The new entity tag, or null to clear.
+    /// Part of the attribute snapshot rather than a caller-facing knob: backends
+    /// call this while populating attributes, and nothing a caller sets here
+    /// reaches the store. `value` need not outlive the call.
+    ///
+    /// - `value`: The observed entity tag, or null to clear.
     pub fn setEtag(self: *Self, value: ?[]const u8) mod.StorageError!void {
         try self.replaceOwned(&self.etag, value);
     }
 
-    /// Replace the owning account, taking a copy.
+    /// Record the owning account a backend read for this asset.
     ///
-    /// - `value`: The new owner, or null to clear.
+    /// Part of the attribute snapshot rather than a caller-facing knob: backends
+    /// call this while populating attributes, and nothing a caller sets here
+    /// reaches the store. `value` need not outlive the call.
+    ///
+    /// - `value`: The observed owner, or null to clear.
     pub fn setOwner(self: *Self, value: ?[]const u8) mod.StorageError!void {
         try self.replaceOwned(&self.owner, value);
     }
 
-    /// Drop every populated attribute, freeing the owned strings.
+    /// Forget everything known about the stored asset, leaving every attribute
+    /// unset.
+    ///
+    /// Attributes are a snapshot taken by the last `fetchAttributes` or
+    /// `enumerate`, never a live view: a write through another node — or another
+    /// process, for `file://` — leaves them stale with nothing to signal it.
+    /// Clearing is how a caller says it no longer trusts them, so a reader sees
+    /// "unknown" rather than a value that was true earlier.
+    ///
+    /// Invalidates any `content_type`, `etag`, or `owner` slice previously read
+    /// from this node.
     pub fn clearAttributes(self: *Self) void {
         self.size = null;
         self.created = null;
@@ -301,15 +317,16 @@ pub const Node = struct {
         };
     }
 
-    /// Begin replacing this asset's contents, staged until `sync`.
+    /// Begin replacing this asset's contents, staged until `save`.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there, and the asset need not exist. `write`, `append`, and
     /// `truncate` build the new contents while the session is open, `read` keeps
-    /// returning the previous ones, and `sync` commits — atomically, so a reader
+    /// returning the previous ones, and `save` commits — atomically, so a reader
     /// sees the old contents or the new ones and never a partial asset.
     ///
-    /// `abort` discards the session, as does `deinit`. Opening a second session on
+    /// `close` ends the session without committing, as does `deinit`. Opening a
+    /// second session on
     /// one node fails rather than silently discarding the first. `bundle://` reports
     /// `Unsupported`, being read-only.
     pub fn open(self: *Self) mod.StorageError!void {
@@ -319,21 +336,23 @@ pub const Node = struct {
         };
     }
 
-    /// Discard a staged replacement, leaving the asset untouched.
+    /// End the write session without committing it, leaving the asset untouched.
     ///
-    /// Does nothing when no session is open, so a caller unwinding an error can call
-    /// it unconditionally.
-    pub fn abort(self: *Self) void {
+    /// The counterpart to `save`, and not an error path: closing a session a caller
+    /// decided not to keep is ordinary. Whatever was staged is discarded — nothing
+    /// here can overwrite the asset. Does nothing when no session is open, so it is
+    /// safe to call unconditionally, including while unwinding an error.
+    pub fn close(self: *Self) void {
         const routed = self.router() catch return;
         switch (routed.*) {
-            inline else => |*backend| backend.abort(),
+            inline else => |*backend| backend.close(),
         }
     }
 
-    /// Whether a replacement is staged and awaiting `sync`.
+    /// Whether a replacement is staged and awaiting `save`.
     /// - Returns: Whether a session is open on this node.
-    pub fn isOpen(self: *Self) bool {
-        const routed = self.router() catch return false;
+    pub fn isOpen(self: *const Self) bool {
+        const routed = &(self.backend orelse return false);
         return switch (routed.*) {
             inline else => |*backend| backend.isOpen(),
         };
@@ -345,7 +364,7 @@ pub const Node = struct {
     /// - `offset`: Where the overwrite starts. Must be within the asset —
     ///   writing past the end fails rather than leaving a hole.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    pub fn write(self: *Self, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
         const routed = try self.router();
         return switch (routed.*) {
             inline else => |*backend| backend.write(self.io, self, bytes, offset, length),
@@ -372,21 +391,27 @@ pub const Node = struct {
         };
     }
 
-    /// Flush this asset's contents to the storage medium.
+    /// Commit a staged replacement, or make this asset durable when none is staged.
     ///
-    /// Writes nothing itself; it only makes writes that already landed durable.
-    /// This is how `write`, `append`, and `truncate` are made to survive a crash —
-    /// they have no durability option of their own — and batching several of them
-    /// under one call pays a single device round trip rather than one per mutation.
-    /// `create` and `createFrom` need no follow-up, being durable in themselves.
+    /// **With a session open this is the commit point.** The staged contents become
+    /// visible and durable together: a reader sees either the previous contents or
+    /// the new ones, never a partial asset and never neither. The session ends
+    /// either way, and a failure leaves the asset untouched, so a retry is safe.
+    /// `close` is the other way to end one, and commits nothing.
     ///
-    /// The asset must exist. `memory://` and `bundle://` succeed without doing
-    /// anything — neither can hold a pending write — so a caller iterating mixed
-    /// schemes never has to special-case them.
-    pub fn sync(self: *Self) mod.StorageError!void {
+    /// **With no session open** it writes nothing and only makes writes that already
+    /// landed durable — the one way `write`, `append`, and `truncate` survive a
+    /// crash, since they carry no durability option of their own. Batching several
+    /// under one call pays a single device round trip rather than one per mutation,
+    /// and the asset must already exist.
+    ///
+    /// `memory://` and `bundle://` succeed without acting when nothing is staged,
+    /// since neither can hold a pending write, so a caller iterating mixed schemes
+    /// never has to special-case them.
+    pub fn save(self: *Self) mod.StorageError!void {
         const routed = try self.router();
         return switch (routed.*) {
-            inline else => |*backend| backend.sync(self.io, self),
+            inline else => |*backend| backend.save(self.io, self),
         };
     }
 
@@ -394,15 +419,10 @@ pub const Node = struct {
     /// the returned iterator.
     ///
     /// - Returns: An open walk; the caller must close it.
-    pub fn enumerate(self: *Self) mod.StorageError!mod.StorageIterator {
-        var routed = self.backend orelse return mod.StorageError.InvalidUrl;
-        // Each backend yields its own iterator type, so this stays a tagged switch
-        // rather than collapsing into an `inline else` like the others.
-        return switch (routed) {
-            .file => |*backend| .{ .file = try backend.enumerate(self.io, self) },
-            .memory => |*backend| .{ .memory = try backend.enumerate(self.io, self) },
-            .container => |*backend| .{ .container = try backend.enumerate(self.io, self) },
-            .bundle => |*backend| .{ .bundle = try backend.enumerate(self.io, self) },
+    pub fn enumerate(self: *Self) mod.StorageError!mod.NodeIterator {
+        const routed = try self.router();
+        return switch (routed.*) {
+            inline else => |*backend| backend.enumerate(self.io, self),
         };
     }
 
@@ -431,6 +451,43 @@ pub const Node = struct {
         const routed = try self.router();
         return switch (routed.*) {
             inline else => |*backend| backend.exists(self.io, self),
+        };
+    }
+
+    /// Whether the asset is present but holds no bytes.
+    ///
+    /// The question `exists` cannot answer: a zero-length asset exists, so a caller
+    /// deciding whether there is anything to read needs this rather than that.
+    /// Fails with `NotFound` when nothing is there, which keeps "absent" and "empty"
+    /// distinct instead of collapsing both to true.
+    ///
+    /// Populates this node's attributes on the way, since the size is what answers
+    /// the question.
+    ///
+    /// - Returns: Whether the asset is present and zero-length.
+    pub fn isEmpty(self: *Self) mod.StorageError!bool {
+        try self.fetchAttributes();
+        return (self.size orelse 0) == 0;
+    }
+
+    /// Build the backend that owns a scheme.
+    ///
+    /// The whole of the scheme-to-backend mapping: a scheme cannot be added without
+    /// being handled here as well as at every dispatch site.
+    ///
+    /// - `allocator`: Allocator the backend draws from.
+    /// - `environ`: Process environment, which `container://` resolves its base
+    ///   directory from. Ignored by every other scheme.
+    /// - `owner`: The scheme whose backend is wanted.
+    /// - Returns: The backend owning the scheme; the caller must deinit it.
+    fn backendFor(allocator: std.mem.Allocator, environ: std.process.Environ, owner: mod.Scheme) mod.Backend {
+        // Named `owner` rather than `scheme`: Zig forbids a parameter shadowing a
+        // container-level declaration, and this type has a `scheme` method.
+        return switch (owner) {
+            .file => .{ .file = .init(allocator) },
+            .memory => .{ .memory = .init(allocator) },
+            .container => .{ .container = .init(allocator, environ) },
+            .bundle => .{ .bundle = .init(allocator) },
         };
     }
 
@@ -504,7 +561,6 @@ test "node accepts an unroutable scheme but reports no backend" {
     defer node.deinit();
 
     try std.testing.expectEqual(@as(?mod.Scheme, null), node.scheme());
-    try std.testing.expectEqualStrings("s3", node.schemeText());
     try std.testing.expectEqualStrings("bucket", node.host().?);
     try std.testing.expectEqualStrings("key", node.path());
 }
@@ -552,6 +608,61 @@ test "node replacing an attribute frees the previous value" {
 
     try node.setEtag(null);
     try std.testing.expectEqual(@as(?[]const u8, null), node.etag);
+}
+
+test "a node builds the backend its scheme names" {
+    const allocator = std.testing.allocator;
+
+    var memory = mod.Node.backendFor(allocator, .{ .block = .empty }, .memory);
+    defer memory.deinit();
+    try std.testing.expect(memory == .memory);
+
+    var file = mod.Node.backendFor(allocator, .{ .block = .empty }, .file);
+    defer file.deinit();
+    try std.testing.expect(file == .file);
+
+    var container = mod.Node.backendFor(allocator, .{ .block = .empty }, .container);
+    defer container.deinit();
+    try std.testing.expect(container == .container);
+
+    var bundle = mod.Node.backendFor(allocator, .{ .block = .empty }, .bundle);
+    defer bundle.deinit();
+    try std.testing.expect(bundle == .bundle);
+}
+
+test "each node's memory backend is its own store" {
+    const allocator = std.testing.allocator;
+
+    // A node owns its backend, so two nodes at one `memory://` address are two
+    // separate stores. Deliberate: the bytes live in the instance, and nothing
+    // about an address says which instance owns them.
+    var writer = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///isolated.bin");
+    defer writer.deinit();
+    try writer.open();
+    try writer.append("{}");
+    try writer.save();
+
+    var reader = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///isolated.bin");
+    defer reader.deinit();
+    try std.testing.expect(!try reader.exists());
+}
+
+test "isEmpty separates an empty asset from a missing one" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///empty.bin");
+    defer node.deinit();
+
+    // Absent is not empty: the two must stay distinguishable.
+    try std.testing.expectError(mod.StorageError.NotFound, node.isEmpty());
+
+    try node.open();
+    try node.save();
+    try std.testing.expect(try node.isEmpty());
+    try std.testing.expect(try node.exists());
+
+    try node.append("x");
+    try std.testing.expect(!try node.isEmpty());
 }
 
 test "node identity is the url" {

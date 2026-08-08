@@ -20,33 +20,35 @@ pub const build_options = @import("build_options");
 // -----------------------------------------------------------------------------
 // Library types
 
-pub const AsyncStorage = @import("async_storage.zig").AsyncStorage;
 pub const Backend = @import("backend.zig").Backend;
-pub const Completion = @import("async_storage.zig").Completion;
 pub const BundleBackend = @import("bundle_backend.zig").BundleBackend;
+pub const Completion = @import("node_async.zig").Completion;
+/// The behavioural specification, exercised from each backend's own tests.
+///
+/// Exported because ZIGSTYLE routes every import through this barrel, so the tests
+/// cannot reach it any other way — not because a consumer should call it. `runAll`
+/// is generic over the backend, so nothing is instantiated outside a test build and
+/// none of it reaches the shipped library.
 pub const Conformance = @import("conformance.zig").Conformance;
-pub const FileBackend = @import("file_backend.zig").FileBackend;
-pub const FileIterator = @import("file_iterator.zig").FileIterator;
 pub const ContainerBackend = @import("container_backend.zig").ContainerBackend;
 /// The C-FFI surface. Referenced in a `comptime` block below so its `export fn`
 /// declarations are analysed and emitted into the static library — an imported
 /// file's decls are otherwise lazy, which silently produces a library with no
 /// exported symbols.
 pub const ffi = @import("ffi.zig");
+pub const FileBackend = @import("file_backend.zig").FileBackend;
 pub const Format = @import("format.zig").Format;
 pub const JsonFormat = @import("json_format.zig").JsonFormat;
-pub const LogLevel = @import("logger.zig").LogLevel;
 pub const LogCallback = @import("logger.zig").LogCallback;
 pub const Logger = @import("logger.zig").Logger;
+pub const LogLevel = @import("logger.zig").LogLevel;
 pub const MemoryBackend = @import("memory_backend.zig").MemoryBackend;
-pub const MemoryIterator = @import("memory_iterator.zig").MemoryIterator;
 pub const Mime = @import("mime.zig").Mime;
-pub const Range = @import("range.zig").Range;
-pub const RangeLength = @import("range.zig").RangeLength;
 pub const Node = @import("node.zig").Node;
+pub const NodeAsync = @import("node_async.zig").NodeAsync;
+pub const NodeIterator = @import("node_iterator.zig").NodeIterator;
+pub const Range = @import("range.zig").Range;
 pub const Scheme = @import("scheme.zig").Scheme;
-pub const Storage = @import("storage.zig").Storage;
-pub const StorageIterator = @import("storage_iterator.zig").StorageIterator;
 pub const StorageError = @import("error.zig").StorageError;
 pub const Version = @import("version.zig").Version;
 

@@ -109,30 +109,32 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         StorageStreamService.stream(self, offset: offset, length: length, options: .none)
     }
 
-    /// Begin replacing this asset's contents, staged until `sync()`.
+    /// Begin replacing this asset's contents, staged until `save()`.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there, and the asset need not exist. `write` and `append` build
     /// the new contents while the session is open, `read` keeps returning the
-    /// previous ones, and `sync()` commits — atomically, so a reader sees the old
+    /// previous ones, and `save()` commits — atomically, so a reader sees the old
     /// contents or the new ones and never a partial asset.
     ///
-    /// `abort()` discards the session, as does releasing the node. Overwriting is
+    /// `close()` discards the session, as does releasing the node. Overwriting is
     /// unconditional: a caller that must not clobber an existing asset checks
     /// `exists()` first.
     public func open() async throws(StorageError) {
         try await StorageOperationService.open(self, options: .none)
     }
 
-    /// Discard a staged replacement, leaving the asset untouched.
+    /// End the write session without committing it, leaving the asset untouched.
     ///
-    /// Does nothing when no session is open, so a caller unwinding an error can call
-    /// it unconditionally.
-    public func abort() {
-        StorageOperationService.abort(self)
+    /// The counterpart to `save()`, and not an error path: closing a session a
+    /// caller decided not to keep is ordinary. Whatever was staged is discarded —
+    /// nothing here can overwrite the asset. Does nothing when no session is open,
+    /// so it is safe to call unconditionally.
+    public func close() {
+        StorageOperationService.close(self)
     }
 
-    /// Whether a replacement is staged and awaiting `sync()`.
+    /// Whether a replacement is staged and awaiting `save()`.
     public var isOpen: Bool {
         StorageOperationService.isOpen(self)
     }
@@ -148,9 +150,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await self.open()
         do {
             try await self.append(data: data)
-            try await self.sync()
+            try await self.save()
         } catch {
-            self.abort()
+            self.close()
             throw error
         }
     }
@@ -168,12 +170,12 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
             for try await chunk: Data in stream {
                 try await self.append(data: chunk)
             }
-            try await self.sync()
+            try await self.save()
         } catch let error as StorageError {
-            self.abort()
+            self.close()
             throw error
         } catch {
-            self.abort()
+            self.close()
             throw StorageError.permanent
         }
     }
@@ -247,14 +249,29 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// several under one call pays a single device round trip. `memory://` and
     /// `bundle://` succeed without doing anything, since neither can hold a pending
     /// write.
-    public func sync() async throws(StorageError) {
-        try await StorageOperationService.sync(self, options: .none)
+    public func save() async throws(StorageError) {
+        try await StorageOperationService.save(self, options: .none)
     }
 
     /// Whether anything exists at this address.
     /// - Returns: Whether anything exists at the address.
     public func exists() async throws(StorageError) -> Bool {
         try await StorageOperationService.exists(self, options: .none)
+    }
+
+    /// Whether the asset is present but holds no bytes.
+    ///
+    /// The question `exists()` cannot answer: a zero-length asset exists, so a
+    /// caller deciding whether there is anything to read needs this rather than
+    /// that. Throws `.notFound` when nothing is there, which keeps "absent" and
+    /// "empty" distinct instead of collapsing both to true.
+    ///
+    /// Populates this instance's attributes on the way, since the size is what
+    /// answers the question.
+    /// - Returns: Whether the asset is present and zero-length.
+    public func isEmpty() async throws(StorageError) -> Bool {
+        try await self.fetchAttributes()
+        return (self.size ?? 0) == 0
     }
 
     /// Copy the core's current attribute view onto this instance.

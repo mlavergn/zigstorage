@@ -3,7 +3,7 @@ const std = @import("std");
 /// The URL schemes the storage layer routes on — one per backend, and the single
 /// source of truth for scheme strings.
 ///
-/// A `Node` reads its scheme from its URL and the `Storage` root resolves the
+/// A `Node` reads its scheme from its URL and builds the backend that owns the
 /// backend that owns it. Adding a backend adds a case here, which is also what
 /// keeps the `Backend` union exhaustive at compile time.
 pub const Scheme = enum {
@@ -31,7 +31,7 @@ pub const Scheme = enum {
         return null;
     }
 
-    /// The canonical lowercase scheme string.
+    /// Render this scheme as it appears in a URL.
     /// - Returns: The canonical lowercase scheme string.
     pub fn toString(self: Scheme) []const u8 {
         return @tagName(self);

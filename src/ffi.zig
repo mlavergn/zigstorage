@@ -104,13 +104,13 @@ pub const Attributes = extern struct {
 /// **not** `Io.Threaded.global_single_threaded`, which ZIGMIGRATE suggests for FFI
 /// boundaries: that instance supports neither concurrency nor cancellation, and
 /// this library's contract is thread-safe. A real threaded instance is what lets
-/// `AsyncStorage` dispatch concurrently instead of silently running everything
+/// `NodeAsync` dispatch concurrently instead of silently running everything
 /// inline.
 const Runtime = struct {
     const Self = @This();
 
     threaded: std.Io.Threaded,
-    async_storage: mod.AsyncStorage,
+    node_async: mod.NodeAsync,
     /// Owned copies of the process-wide defaults, if any were supplied.
     container_root: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
@@ -129,8 +129,8 @@ const Runtime = struct {
     /// API that is easy to use correctly and one that is not.
     payload: ?[]const u8 = null,
 
-    /// The allocator every library allocation comes from.
-    /// - Returns: The allocator every library allocation comes from.
+    /// Hand back the allocator every library allocation comes from.
+    /// - Returns: The process-wide, thread-safe allocator.
     fn allocator(self: *Self) std.mem.Allocator {
         _ = self;
         // Thread-safe by construction, which the FFI's concurrency contract needs.
@@ -140,7 +140,7 @@ const Runtime = struct {
 
 /// The process-global runtime.
 ///
-/// Guarded only for init and deinit; once initialised, `Storage` is internally
+/// Guarded only for init and deinit; once initialised, each node is internally
 /// thread-safe and callers go straight to it. `std.Thread.Mutex` no longer exists
 /// in 0.16 and `Io.Mutex` needs an `Io` that does not exist yet at init time, so
 /// this is a plain atomic flag — held across a handful of instructions, never
@@ -164,7 +164,7 @@ fn unlockRuntime() void {
 const NodeHandle = mod.Node;
 
 /// An open walk as C sees it.
-const IteratorHandle = mod.StorageIterator;
+const IteratorHandle = mod.NodeIterator;
 
 // -----------------------------------------------------------------------------
 // Lifecycle
@@ -184,7 +184,7 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
 
     created.* = .{
         .threaded = .init(allocator, .{}),
-        .async_storage = undefined,
+        .node_async = undefined,
     };
     if (options) |config| {
         created.container_root = dupeOptional(allocator, config.container_root) catch
@@ -193,7 +193,7 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
             return .outOfMemory;
     }
 
-    created.async_storage = .init(created.threaded.io());
+    created.node_async = .init(created.threaded.io());
 
     runtime = created;
     return .ok;
@@ -207,7 +207,7 @@ export fn inferise_storage_deinit() void {
     runtime = null;
 
     const allocator = std.heap.smp_allocator;
-    current.async_storage.deinit();
+    current.node_async.deinit();
     if (current.container_root) |root| allocator.free(root);
     if (current.bundle_path) |path| allocator.free(path);
     current.threaded.deinit();
@@ -356,15 +356,15 @@ export fn inferise_storage_node_attributes(handle: ?*NodeHandle, out: ?*Attribut
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_read(handle: ?*NodeHandle, request: ?*const ReadRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
-    const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
+    const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     call.submit("read", .{parameters.range()}, Bridge.bytes);
     return .ok;
 }
-/// Begin replacing an asset's contents, staged until `inferise_storage_sync`.
+/// Begin replacing an asset's contents, staged until `inferise_storage_save`.
 ///
 /// The staged contents start empty. Write into them with `inferise_storage_write`
-/// or `inferise_storage_append`; `inferise_storage_sync` commits atomically, and
-/// `inferise_storage_abort` discards. Freeing the node discards too.
+/// or `inferise_storage_append`; `inferise_storage_save` commits atomically, and
+/// `inferise_storage_close` discards. Freeing the node discards too.
 ///
 /// - `handle`: The node the operation runs against.
 /// - `request`: The content type to record, and any per-call overrides. The byte
@@ -381,21 +381,24 @@ export fn inferise_storage_open(handle: ?*NodeHandle, request: ?*const WriteRequ
         node.setContentType(std.mem.span(text)) catch return .outOfMemory;
     }
 
-    const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
+    const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     call.submit("open", .{}, Bridge.empty);
     return .ok;
 }
 
-/// Discard a staged replacement, leaving the asset untouched. Synchronous, and
-/// safe to call when no session is open.
+/// End a write session without committing it, leaving the asset untouched.
 ///
-/// - `handle`: The node whose session is discarded.
+/// The counterpart to `inferise_storage_save`, and not an error path. Whatever was
+/// staged is discarded; nothing here can overwrite the asset. Synchronous, and safe
+/// to call when no session is open.
+///
+/// - `handle`: The node whose session is ended.
 /// - Returns: `ok`, or `invalidState` when the library is uninitialised or the
 ///   handle is null.
-export fn inferise_storage_abort(handle: ?*NodeHandle) ErrorCode {
+export fn inferise_storage_close(handle: ?*NodeHandle) ErrorCode {
     if (runtime == null) return .invalidState;
     const node = handle orelse return .invalidState;
-    node.abort();
+    node.close();
     return .ok;
 }
 
@@ -419,7 +422,7 @@ export fn inferise_storage_is_open(handle: ?*NodeHandle) bool {
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
-    const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
+    const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
         call.context.release();
         return .outOfMemory;
@@ -437,7 +440,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
-    const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
+    const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
         call.context.release();
         return .outOfMemory;
@@ -455,7 +458,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
-    const call = begin(handle, context, completion, options) orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit("truncate", .{length}, Bridge.empty);
     return .ok;
 }
@@ -472,9 +475,9 @@ export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: 
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_sync(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
-    const call = begin(handle, context, completion, options) orelse return .invalidState;
-    call.submit("sync", .{}, Bridge.empty);
+export fn inferise_storage_save(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit("save", .{}, Bridge.empty);
     return .ok;
 }
 
@@ -486,7 +489,7 @@ export fn inferise_storage_sync(handle: ?*NodeHandle, options: ?*const Options, 
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_remove(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
-    const call = begin(handle, context, completion, options) orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit("remove", .{}, Bridge.empty);
     return .ok;
 }
@@ -499,7 +502,7 @@ export fn inferise_storage_remove(handle: ?*NodeHandle, options: ?*const Options
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_exists(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
-    const call = begin(handle, context, completion, options) orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit("exists", .{}, Bridge.boolean);
     return .ok;
 }
@@ -512,7 +515,7 @@ export fn inferise_storage_exists(handle: ?*NodeHandle, options: ?*const Options
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_fetch_attributes(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
-    const call = begin(handle, context, completion, options) orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit("fetchAttributes", .{}, Bridge.empty);
     return .ok;
 }
@@ -531,7 +534,7 @@ export fn inferise_storage_fetch_attributes(handle: ?*NodeHandle, options: ?*con
 export fn inferise_storage_stream(handle: ?*NodeHandle, request: ?*const ReadRequest, chunk: ?Chunk, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const sink = chunk orelse return .invalidState;
-    const call = begin(handle, context, completion, parameters.options) orelse return .invalidState;
+    const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
 
     call.context.chunk = sink;
     call.submit("streamTo", .{ &call.context.writer, parameters.range() }, Bridge.empty);
@@ -617,7 +620,7 @@ pub const ReadRequest = extern struct {
     fn range(self: *const ReadRequest) mod.Range {
         return .{
             .offset = self.offset,
-            .length = if (self.has_length) .{ .bytes = self.length } else .unlimited,
+            .length = if (self.has_length) self.length else mod.Range.unlimited,
         };
     }
 };
@@ -641,10 +644,10 @@ pub const WriteRequest = extern struct {
         return pointer[0..self.length];
     }
 
-    /// The write cap, in the byte layer's terms.
-    /// - Returns: The write cap.
-    fn writeLength(self: *const WriteRequest) mod.RangeLength {
-        return if (self.has_limit) .{ .bytes = self.limit } else .unlimited;
+    /// Convert this request's cap into the byte layer's terms.
+    /// - Returns: The cap, saturating at `Range.unlimited` when unset.
+    fn writeLength(self: *const WriteRequest) u64 {
+        return if (self.has_limit) self.limit else mod.Range.unlimited;
     }
 };
 
@@ -677,7 +680,7 @@ const Call = struct {
         // completion is derived rather than restated per call site.
         const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".params[1].type.?).error_union.payload;
         const completion: mod.Completion(Payload) = .{ .context = self.context, .function = bridge };
-        return self.current.async_storage.submit(
+        return self.current.node_async.submit(
             @field(mod.Node, method),
             .{self.node} ++ extra,
             completion,
@@ -693,13 +696,36 @@ const Call = struct {
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: The validated call, or null when the library is uninitialised or an argument is missing.
-fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, options: ?*const Options) ?Call {
-    const current = runtime orelse return null;
-    const node = handle orelse return null;
-    const callback = completion orelse return null;
-    applyOverrides(node, options) catch return null;
-    const context = CallContext.create(current, callback, user, options) orelse return null;
+fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, options: ?*const Options) BeginError!Call {
+    const current = runtime orelse return BeginError.Uninitialised;
+    const node = handle orelse return BeginError.Uninitialised;
+    const callback = completion orelse return BeginError.Uninitialised;
+    applyOverrides(node, options) catch return BeginError.NoMemory;
+    const context = CallContext.create(current, callback, user, options) orelse return BeginError.NoMemory;
     return .{ .current = current, .node = node, .context = context };
+}
+
+/// Why a call could not be started.
+///
+/// Distinguished so an allocation failure is not reported as a null argument: a C
+/// caller can retry the first and never the second, and collapsing them told it the
+/// wrong thing.
+const BeginError = error{
+    /// The library is uninitialised, or a required argument was null.
+    Uninitialised,
+    /// An allocation failed while preparing the call.
+    NoMemory,
+};
+
+/// The code a C caller sees when a call could not be started.
+///
+/// - `err`: Why the call could not be started.
+/// - Returns: The matching code.
+fn beginCode(err: BeginError) ErrorCode {
+    return switch (err) {
+        BeginError.Uninitialised => .invalidState,
+        BeginError.NoMemory => .outOfMemory,
+    };
 }
 
 /// Write this call's overrides onto the node's own backend.
@@ -707,7 +733,7 @@ fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, optio
 /// Safe because the backend belongs to this node alone: two calls carrying
 /// different roots touch different backends and cannot interfere. The values are
 /// copied, so they outlive the call — which a session needs, spanning as it does an
-/// `open`, several appends, and a `sync`.
+/// `open`, several appends, and a `save`.
 ///
 /// - `node`: The node whose backend is configured.
 /// - `options`: Per-call overrides, or null to leave the backend as it is.
@@ -952,11 +978,11 @@ test "ffi error codes cover the whole storage error set" {
 
 test "ffi read request maps onto a range" {
     const whole: ReadRequest = .{};
-    try std.testing.expectEqual(mod.RangeLength.unlimited, whole.range().length);
+    try std.testing.expectEqual(mod.Range.unlimited, whole.range().length);
 
     const bounded: ReadRequest = .{ .offset = 4, .length = 8, .has_length = true };
     try std.testing.expectEqual(4, bounded.range().offset);
-    try std.testing.expectEqual(8, bounded.range().length.bytes);
+    try std.testing.expectEqual(8, bounded.range().length);
 }
 
 test "ffi write request exposes an empty slice for a null buffer" {

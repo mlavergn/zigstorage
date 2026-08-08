@@ -58,7 +58,7 @@ struct StorageBoundaryTests {
 
         try await node.replace(data: Data("batched".utf8))
         try await node.append(data: Data(" writes".utf8))
-        try await node.sync()
+        try await node.save()
 
         let read: Data = try await node.read()
         #expect(String(bytes: read, encoding: .utf8) ?? "" == "batched writes")
@@ -225,6 +225,22 @@ struct StorageAddedApiTests {
         let text: String = "memory:///added/\(UUID().uuidString)/\(name)"
         let url: URL = try #require(URL(string: text))
         return try StorageNode(url)
+    }
+
+    /// Verifies that isEmpty separates an empty asset from a missing one.
+    @Test("isEmpty separates an empty asset from a missing one")
+    func isEmptySeparatesAbsentFromEmpty() async throws {
+        let node: StorageNode = try address("empty.bin")
+
+        // Absent is not empty: the two must stay distinguishable.
+        await #expect(throws: StorageError.notFound) { _ = try await node.isEmpty() }
+
+        try await node.replace(data: Data())
+        #expect(try await node.isEmpty())
+        #expect(try await node.exists())
+
+        try await node.append(data: Data("x".utf8))
+        #expect(try await !(node.isEmpty()))
     }
 
     /// Verifies that a caller-set content type survives a create.

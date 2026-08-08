@@ -37,10 +37,10 @@ struct StorageServiceTests {
         let service: any StorageServiceProtocol = StorageMemoryService.shared
 
         // Through the existential the requirement's full signature applies, so
-        // `sync` is explicit here even though the concrete methods default it.
+        // `save` is explicit here even though the concrete methods default it.
         try await service.open(node)
         try await service.append(node, data: Data("via protocol".utf8))
-        try await service.sync(node)
+        try await service.save(node)
         let read: Data = try await service.read(node, offset: 0, length: Int64.max)
         #expect(String(bytes: read, encoding: .utf8) ?? "" == "via protocol")
     }
@@ -64,7 +64,7 @@ struct StorageServiceTests {
 
         try await alpha.append(node, data: Data("alpha".utf8))
 
-        try await alpha.sync(node)
+        try await alpha.save(node)
 
         // Same address, different roots: the second service must not see it.
         let inBeta: Bool = try await beta.exists(node)

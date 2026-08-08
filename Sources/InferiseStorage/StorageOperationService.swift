@@ -29,7 +29,7 @@ enum StorageOperationService {
 
     /// Begin replacing the asset's contents, recording the node's content type.
     ///
-    /// The staged contents start empty and are committed by `sync`.
+    /// The staged contents start empty and are committed by `save`.
     /// - Parameters:
     ///   - node: The asset to replace.
     ///   - options: Per-call configuration.
@@ -39,11 +39,11 @@ enum StorageOperationService {
         }
     }
 
-    /// Discard a staged replacement, leaving the asset untouched.
+    /// End the write session without committing it, leaving the asset untouched.
     /// - Parameters:
-    ///   - node: The asset whose session is discarded.
-    static func abort(_ node: StorageNode) {
-        _ = inferise_storage_abort(node.handle)
+    ///   - node: The asset whose session is ended.
+    static func close(_ node: StorageNode) {
+        _ = inferise_storage_close(node.handle)
     }
 
     /// Whether a replacement is staged and awaiting a commit.
@@ -107,10 +107,10 @@ enum StorageOperationService {
     /// - Parameters:
     ///   - node: The asset to commit or make durable.
     ///   - options: Per-call configuration.
-    static func sync(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
+    static func save(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_sync(node.handle, optionsPointer, context, completion)
+                inferise_storage_save(node.handle, optionsPointer, context, completion)
             }
         }
     }

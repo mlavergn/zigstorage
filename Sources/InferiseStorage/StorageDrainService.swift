@@ -2,7 +2,7 @@ import Foundation
 
 /// Collects a streamed body into one buffer.
 ///
-/// The byte layer writes whole objects, so a streamed create, write, or append is
+/// The byte layer writes whole buffers, so a streamed write or append is
 /// drained first — which is exactly what the Swift package always did.
 enum StorageDrainService {
     /// Concatenate every chunk of `stream`.

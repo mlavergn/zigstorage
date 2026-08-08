@@ -75,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
 
     try node.append("hello");
 
-    try node.sync();
+    try node.save();
     try node.append(", storage");
     try node.fetchAttributes();
 

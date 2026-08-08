@@ -9,17 +9,17 @@ const mod = @import("module.zig");
 /// consequence of "the URL is the resource", carried over from the Swift package.
 ///
 /// Reads are positional, so a small slice of a huge file never loads the whole
-/// thing. `create` is atomic through a temp-file-and-rename; the in-place
+/// thing. A session is atomic through a temp-file-and-rename; the in-place
 /// mutations (`write`, `append`, `truncate`) are not, exactly as on the Swift
 /// side, and concurrent writers to one path are arbitrated by the filesystem
 /// rather than by this backend.
 ///
-/// Atomicity is not durability, and the two are reached differently. `create` and
-/// `createFrom` are both, always: their flush belongs before the rename that
-/// commits them, so it cannot be deferred to a later call and is not optional. The
-/// in-place three are neither, and `sync` is what makes them durable — a separate
-/// call because their flush has no such ordering constraint, which lets a caller
-/// batch several mutations behind one device round trip.
+/// Atomicity and durability arrive together, at the commit: `save` flushes the
+/// staged temp file and renames it in one step, so the two cannot be separated and
+/// neither is optional. The in-place mutations are neither atomic nor durable on
+/// their own, and `save` with no session open is what makes them durable — a
+/// separate call because their flush has no such ordering constraint, which lets a
+/// caller batch several behind one device round trip.
 ///
 /// One boundary bounds what any of that buys: only the file is synced, never its
 /// parent directory. A crash immediately after the rename can therefore leave the
@@ -33,7 +33,7 @@ const mod = @import("module.zig");
 /// Unlike memory, a write does **not** populate the node's attributes: that would
 /// cost an extra stat per write, and a post-write stat failure would spuriously
 /// fail a durable write. Disk attributes come only from `fetchAttributes`.
-/// A replacement being built against a temp file, committed by `sync`.
+/// A replacement being built against a temp file, committed by `save`.
 ///
 /// The temp file is what makes the replacement atomic: readers keep seeing the
 /// destination's previous contents for the whole session, and the rename that ends
@@ -61,6 +61,11 @@ pub const FileBackend = struct {
     /// Chunk size for streaming reads, so a large asset never lands in memory
     /// whole.
     const stream_chunk: usize = 64 * 1024;
+
+    /// How many temp names to try before giving up. A collision needs a 64-bit
+    /// random draw to repeat, so more than one attempt already means something is
+    /// badly wrong rather than unlucky.
+    const temp_attempts: u8 = 4;
 
     /// Distinguishes concurrent temp files during atomic creates.
     ///
@@ -90,10 +95,10 @@ pub const FileBackend = struct {
         self.discard();
     }
 
-    /// Begin a replacement of `node`, staged until `sync` commits it.
+    /// Begin a replacement of `node`, staged until `save` commits it.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
-    /// is already there. Nothing is visible to a reader until `sync` commits it, and
+    /// is already there. Nothing is visible to a reader until `save` commits it, and
     /// the previous contents stand until then.
     ///
     /// - `io`: I/O implementation the operation runs under.
@@ -111,24 +116,36 @@ pub const FileBackend = struct {
 
         // Staged in a sibling temp file, so the destination is untouched for the
         // whole session and the rename that commits it never crosses a filesystem.
-        const temp = try self.temporaryPath(path);
-        errdefer self.allocator.free(temp);
-
-        const file = std.Io.Dir.createFileAbsolute(io, temp, .{}) catch |err| {
-            return Self.mapError(err);
-        };
-        self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io };
+        //
+        // Created exclusively, and named unpredictably. Without both, the name is
+        // derivable from the destination and anyone who can write to that directory
+        // can pre-create it as a symlink — the open would follow the link and the
+        // session would write through it. Exclusivity also makes the create fail
+        // rather than silently share a file with another process that guessed the
+        // same name.
+        var attempts: u8 = 0;
+        while (true) {
+            const temp = try self.temporaryPath(io, path);
+            const file = std.Io.Dir.createFileAbsolute(io, temp, .{ .exclusive = true }) catch |err| {
+                self.allocator.free(temp);
+                attempts += 1;
+                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) continue;
+                return Self.mapError(err);
+            };
+            self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io };
+            return;
+        }
     }
 
-    /// Discard a staged replacement, leaving the asset untouched.
+    /// End the write session without committing it, leaving the asset untouched.
     ///
-    /// Does nothing when no session is open, so a caller unwinding an error can call
-    /// it unconditionally.
-    pub fn abort(self: *Self) void {
+    /// Whatever was staged is discarded; nothing here can overwrite the asset. Does
+    /// nothing when no session is open, so it is safe to call unconditionally.
+    pub fn close(self: *Self) void {
         self.discard();
     }
 
-    /// Whether a replacement is staged and awaiting `sync`.
+    /// Whether a replacement is staged and awaiting `save`.
     /// - Returns: Whether a session is open.
     pub fn isOpen(self: *const Self) bool {
         return self.staged != null;
@@ -159,8 +176,12 @@ pub const FileBackend = struct {
             return Self.mapError(err);
         };
         // A short read means the file shrank under us; hand back what is real.
+        // Shrinking through the allocator rather than re-slicing, because `free`
+        // sizes the release from the slice it is given — returning a prefix of a
+        // larger allocation would release the wrong size. `errdefer` covers the
+        // original if the shrink fails.
         if (read_count == bytes.len) return bytes;
-        return self.allocator.realloc(bytes, read_count) catch bytes[0..read_count];
+        return self.allocator.realloc(bytes, read_count);
     }
 
     /// Write up to `range` bytes into `writer`, without holding the asset in memory.
@@ -201,19 +222,16 @@ pub const FileBackend = struct {
     /// within it.
     ///
     /// The bytes are visible to readers on return but need not have reached the
-    /// storage medium; `sync` is what makes them durable.
+    /// storage medium; `save` is what makes them durable.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to overwrite.
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
         if (self.staged) |*staged| {
-            const count: usize = switch (length) {
-                .unlimited => bytes.len,
-                .bytes => |wanted| @intCast(@min(wanted, bytes.len)),
-            };
+            const count = mod.Range.cap(length, bytes.len);
             if (offset > staged.length) {
                 log.debug("{s}:{d} :: staged write offset {d} beyond end {d}", .{
                     @src().file, @src().line, offset, staged.length,
@@ -238,11 +256,7 @@ pub const FileBackend = struct {
             return mod.StorageError.Permanent;
         }
 
-        // A cap larger than the buffer writes the buffer, not past its end.
-        const count: usize = switch (length) {
-            .unlimited => bytes.len,
-            .bytes => |wanted| @intCast(@min(wanted, bytes.len)),
-        };
+        const count = mod.Range.cap(length, bytes.len);
         file.writePositionalAll(io, bytes[0..count], offset) catch |err| {
             return Self.mapError(err);
         };
@@ -251,7 +265,7 @@ pub const FileBackend = struct {
     /// Append to the end of an asset that must already exist.
     ///
     /// The bytes are visible to readers on return but need not have reached the
-    /// storage medium; `sync` is what makes them durable.
+    /// storage medium; `save` is what makes them durable.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
@@ -275,7 +289,7 @@ pub const FileBackend = struct {
     /// Shrink an asset to at most `length` bytes. Never extends.
     ///
     /// The new size is visible to readers on return but need not have reached the
-    /// storage medium; `sync` is what makes it durable.
+    /// storage medium; `save` is what makes it durable.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
@@ -314,7 +328,7 @@ pub const FileBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit or flush.
-    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+    pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         if (self.staged == null) {
             var file = try self.openMutable(io, node);
             defer file.close(io);
@@ -360,7 +374,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
-    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
+    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
         const path = try self.absolutePath(node);
         errdefer self.allocator.free(path);
 
@@ -369,13 +383,13 @@ pub const FileBackend = struct {
         };
         errdefer dir.close(io);
 
-        return .{
+        return .{ .disk = .{
             .allocator = self.allocator,
             .io = io,
             .dir = dir,
             .walker = try dir.walk(self.allocator),
             .base = path,
-        };
+        } };
     }
 
     /// Populate the node's attributes from the filesystem.
@@ -435,7 +449,7 @@ pub const FileBackend = struct {
 
     /// Translate a native failure into the closest storage error.
     ///
-    /// Public because `FileIterator` maps the same failures from its own file.
+    /// Public because the disk walk in `NodeIterator` maps the same failures.
     ///
     /// Without this every `errno` collapses to `Permanent`, hiding permission and
     /// retryable failures — and a file that vanishes between a check and its open
@@ -574,14 +588,23 @@ pub const FileBackend = struct {
         self.allocator.free(staged.dest_path);
     }
 
-    /// A sibling path for the atomic-create temp file. A sibling, not a temp dir,
-    /// so the rename never crosses a filesystem boundary.
+    /// A sibling path for a session's temp file, unpredictable to anyone but this
+    /// process. A sibling, not a temp dir, so the rename never crosses a filesystem
+    /// boundary.
     ///
+    /// - `io`: I/O implementation the randomness is drawn from.
     /// - `path`: The destination the temp file sits beside.
     /// - Returns: A sibling path for the temp file, owned by the caller.
-    fn temporaryPath(self: *Self, path: []const u8) mod.StorageError![]const u8 {
+    fn temporaryPath(self: *Self, io: std.Io, path: []const u8) mod.StorageError![]const u8 {
+        // The counter alone repeats across processes — every one of them starts at
+        // zero — so it only orders names within this process. The random draw is
+        // what makes a name unguessable and collision-free between processes.
+        var seed: [8]u8 = undefined;
+        io.random(&seed);
         const ticket = sequence.fetchAdd(1, .monotonic);
-        return std.fmt.allocPrint(self.allocator, "{s}.zigstorage-{d}.tmp", .{ path, ticket });
+        return std.fmt.allocPrint(self.allocator, "{s}.zigstorage-{x}-{d}.tmp", .{
+            path, std.mem.readInt(u64, &seed, .little), ticket,
+        });
     }
 
     /// The real filesystem path a `file://` node addresses.
@@ -687,7 +710,7 @@ test "file backend creates missing parent directories" {
 
     try backend.append(io, &node, "made it");
 
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
     const bytes = try backend.read(io, &node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("made it", bytes);
@@ -712,10 +735,10 @@ test "file backend leaves no temp files behind after create" {
     // temp-file block, so a leak there would otherwise go unnoticed.
     try backend.open(io, &node);
     try backend.append(io, &node, "one");
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
     try backend.open(io, &node);
     try backend.append(io, &node, "two");
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
 
     var directory = try std.Io.Dir.openDirAbsolute(io, temp.path, .{ .iterate = true });
     defer directory.close(io);
@@ -750,9 +773,9 @@ test "file backend sync targets the asset, not a temp file" {
 
     try backend.append(io, &node, "fsync");
 
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
     try backend.append(io, &node, " bytes");
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
 
     // The temp file only exists inside `create`, before the rename. A standalone
     // sync opens the destination path itself, so nothing transient is left and the
@@ -790,7 +813,7 @@ test "file backend sync requires the asset to exist" {
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
     defer node.deinit();
 
-    try std.testing.expectError(mod.StorageError.NotFound, backend.sync(io, &node));
+    try std.testing.expectError(mod.StorageError.NotFound, backend.save(io, &node));
 }
 
 test "file backend does not populate attributes on write" {
@@ -813,7 +836,7 @@ test "file backend does not populate attributes on write" {
 
     try backend.append(io, &node, "{}");
 
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
     // Disk deliberately does not fill attributes in place — memory does.
     try std.testing.expectEqual(@as(?u64, null), node.size);
 
@@ -846,9 +869,9 @@ test "file backend reads a slice without loading the whole file" {
     for (payload, 0..) |*byte, index| byte.* = @intCast(index % 251);
     try backend.open(io, &node);
     try backend.append(io, &node, payload);
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
 
-    const slice = try backend.read(io, &node, .{ .offset = 100 * 1024, .length = .{ .bytes = 4 } });
+    const slice = try backend.read(io, &node, .{ .offset = 100 * 1024, .length = 4 });
     defer allocator.free(slice);
     try std.testing.expectEqualSlices(u8, payload[100 * 1024 ..][0..4], slice);
 }
@@ -874,7 +897,7 @@ test "file backend streams a large asset in chunks" {
     @memset(payload, 'z');
     try backend.open(io, &node);
     try backend.append(io, &node, payload);
-    try backend.sync(io, &node);
+    try backend.save(io, &node);
 
     var sink: std.Io.Writer.Allocating = .init(allocator);
     defer sink.deinit();

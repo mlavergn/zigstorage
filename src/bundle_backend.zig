@@ -180,7 +180,7 @@ pub const BundleBackend = struct {
     }
 
     /// Does nothing: a bundle can never hold a staged replacement.
-    pub fn abort(self: *Self) void {
+    pub fn close(self: *Self) void {
         _ = self;
     }
 
@@ -198,7 +198,7 @@ pub const BundleBackend = struct {
     /// - `bytes`: The contents to lay down.
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
-    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: mod.RangeLength) mod.StorageError!void {
+    pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
         _ = .{ self, io, node, bytes, offset, length };
         return Self.readOnly("write");
     }
@@ -241,7 +241,7 @@ pub const BundleBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The resource the request names.
-    pub fn sync(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+    pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         _ = .{ self, io, node };
     }
 
@@ -250,7 +250,7 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
-    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.FileIterator {
+    pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.enumerate(io, &resolved);
@@ -560,7 +560,7 @@ test "bundle backend rejects every mutation" {
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.Unsupported, backend.open(io, &node));
-    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, .unlimited));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.write(io, &node, "x", 0, mod.Range.unlimited));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));

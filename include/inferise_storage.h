@@ -15,7 +15,7 @@
  * Submissions are concurrent, not ordered: two calls made back to back may run in
  * either order. Anything order-dependent must be chained, by submitting the next
  * call from the previous one's completion. This matters most for a staged
- * replacement, where open, append, and sync only mean what they say in sequence.
+ * replacement, where open, append, and save only mean what they say in sequence.
  *
  * Lifetimes
  * ---------
@@ -238,12 +238,12 @@ inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
                                                inferise_storage_completion completion);
 
 /*
- * Begin replacing a node's contents, staged until inferise_storage_sync.
+ * Begin replacing a node's contents, staged until inferise_storage_save.
  *
  * The staged contents start empty. Build them with inferise_storage_write and
- * inferise_storage_append, then commit with inferise_storage_sync — which swaps
+ * inferise_storage_append, then commit with inferise_storage_save — which swaps
  * them in atomically, so a reader sees the previous contents or the new ones and
- * never a partial asset. inferise_storage_abort discards the session, as does
+ * never a partial asset. inferise_storage_close discards the session, as does
  * freeing the node. Only the request's content_type and options are read; the byte
  * fields are ignored, because this call writes nothing.
  */
@@ -252,8 +252,12 @@ inferise_storage_error inferise_storage_open(inferise_storage_node *node,
                                              void *context,
                                              inferise_storage_completion completion);
 
-/* Discard a staged replacement. Synchronous, and safe with no session open. */
-inferise_storage_error inferise_storage_abort(inferise_storage_node *node);
+/*
+ * End a write session without committing it, leaving the node untouched. The
+ * counterpart to inferise_storage_save, not an error path. Synchronous, and safe
+ * to call with no session open.
+ */
+inferise_storage_error inferise_storage_close(inferise_storage_node *node);
 
 /* Whether a replacement is staged and awaiting a commit. */
 bool inferise_storage_is_open(inferise_storage_node *node);
@@ -278,7 +282,7 @@ inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
  * Flush an asset's contents to the storage medium. Writes nothing; makes writes
  * that already landed durable. memory:// and bundle:// succeed without acting.
  */
-inferise_storage_error inferise_storage_sync(inferise_storage_node *node,
+inferise_storage_error inferise_storage_save(inferise_storage_node *node,
                                              const inferise_storage_options *options,
                                              void *context,
                                              inferise_storage_completion completion);

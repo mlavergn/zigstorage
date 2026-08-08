@@ -5,7 +5,7 @@ const mod = @import("module.zig");
 /// JSON persistence over the byte layer.
 ///
 /// The format layer sits *on top of* storage rather than beside it: every helper
-/// goes through `Storage`, so the same JSON persistence works over `memory://`,
+/// goes through a `Node`, so the same JSON persistence works over `memory://`,
 /// `file://`, `container://`, and read-only `bundle://` alike. It is not a
 /// backend and must never become one.
 ///
@@ -183,9 +183,9 @@ pub const JsonFormat = struct {
     /// - `bytes`: The contents to store.
     fn replace(node: *mod.Node, bytes: []const u8) mod.StorageError!void {
         try node.open();
-        errdefer node.abort();
+        errdefer node.close();
         try node.append(bytes);
-        try node.sync();
+        try node.save();
     }
 
     /// Read the asset as a JSON object, or null when it is absent, unreadable, or
@@ -379,7 +379,7 @@ test "json format load returns null for corrupt json" {
     defer node.deinit();
     try node.open();
     try node.append("{not json");
-    try node.sync();
+    try node.save();
 
     try std.testing.expectEqual(@as(?std.json.Parsed(Settings), null), mod.JsonFormat.load(Settings, &node));
 }
@@ -453,7 +453,7 @@ test "json format updateKey resets a corrupt asset rather than failing" {
     defer node.deinit();
     try node.open();
     try node.append("}{ broken");
-    try node.sync();
+    try node.save();
 
     try std.testing.expect(mod.JsonFormat.updateKey(Settings{ .theme = "dark", .scale = 2 }, &node, "fresh"));
 

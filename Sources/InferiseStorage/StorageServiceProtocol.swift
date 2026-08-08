@@ -25,18 +25,18 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Returns: A stream of the asset's bytes.
     func stream(_ node: StorageNode, offset: Int64, length: Int64) -> AsyncThrowingStream<Data, any Error>
 
-    /// Begin replacing the asset's contents, staged until `sync`.
+    /// Begin replacing the asset's contents, staged until `save`.
     ///
-    /// The staged contents start empty; `write` and `append` build them and `sync`
-    /// commits atomically. `abort` discards the session.
+    /// The staged contents start empty; `write` and `append` build them and `save`
+    /// commits atomically. `close` discards the session.
     /// - Parameters:
     ///   - node: The asset to replace.
     func open(_ node: StorageNode) async throws(StorageError)
 
-    /// Discard a staged replacement, leaving the asset untouched.
+    /// End the write session without committing it, leaving the asset untouched.
     /// - Parameters:
-    ///   - node: The asset whose session is discarded.
-    func abort(_ node: StorageNode)
+    ///   - node: The asset whose session is ended.
+    func close(_ node: StorageNode)
 
     /// Overwrite bytes at `offset` in an asset that must already exist.
     /// - Parameters:
@@ -92,7 +92,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// that already landed durable, writing nothing itself. `memory://` and
     /// `bundle://` succeed without doing anything.
     /// - Parameter node: The asset to commit or make durable.
-    func sync(_ node: StorageNode) async throws(StorageError)
+    func save(_ node: StorageNode) async throws(StorageError)
 
     /// Whether anything exists at the address.
     /// - Parameter node: The asset or directory to test for.
