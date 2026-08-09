@@ -55,8 +55,11 @@ private let storageStreamCompletion: inferise_storage_completion = { context, re
 /// Turns the core's streamed read into an `AsyncThrowingStream`.
 ///
 /// Genuinely streamed: the backend holds its lock or file handle for the whole
-/// transfer and writes through as it goes, so a concurrent writer cannot tear the
-/// result — which successive ranged reads could not guarantee.
+/// transfer and writes through as it goes, so the result can never straddle a
+/// session commit — which successive ranged reads could not guarantee, since a
+/// rename between two of them would splice the old contents onto the new. On disk
+/// that descriptor does not exclude the in-place mutations, so `write`, `append`,
+/// and `truncate` from elsewhere can still land partway through a transfer.
 ///
 /// **The core never holds the asset whole; this stream's buffer can.** Chunks are
 /// pushed from a C callback, which has no way to apply back-pressure, so the

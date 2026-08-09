@@ -7,9 +7,6 @@ import Foundation
 /// Keeping the C calls here means the four service façades are one-line
 /// delegations rather than four copies of the marshalling.
 enum StorageOperationService {
-    /// Bytes read per chunk when streaming, so a large asset never lands whole.
-    static let streamChunk: Int = 64 * 1024
-
     /// Read up to `length` bytes from `offset`.
     /// - Parameters:
     ///   - node: The asset to read.
@@ -140,16 +137,6 @@ enum StorageOperationService {
             }
         }
         node.reloadAttributes()
-    }
-
-    /// The size an asset currently reports, used to bound a stream.
-    /// - Parameters:
-    ///   - node: The asset to measure.
-    ///   - options: Per-call configuration.
-    /// - Returns: The asset's size in bytes.
-    static func size(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Int64 {
-        try await self.fetchAttributes(node, options: options)
-        return node.size ?? 0
     }
 
     /// Build the C read request.

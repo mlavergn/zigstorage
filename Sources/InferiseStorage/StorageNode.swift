@@ -99,8 +99,10 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Stream up to `length` bytes from `offset`.
     ///
-    /// The asset is never held whole, and the result cannot be torn by a
-    /// concurrent writer.
+    /// The asset is never held whole. The transfer cannot observe a session commit
+    /// half-applied — it yields the contents from before the commit or the ones
+    /// from after it — but on disk it is not isolated from `write`, `append`, or
+    /// `truncate`, which can land partway through.
     /// - Parameters:
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes to take; `Int64.max` means to the end of the asset.

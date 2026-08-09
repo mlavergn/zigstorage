@@ -23,7 +23,7 @@ const DiskWalk = struct {
     /// Absolute path of `dir`, the base every yielded URL is built from.
     base: []const u8,
     /// Storage for the URL handed out by the current `next`.
-    current: std.ArrayList(u8) = .empty,
+    current: std.Io.Writer.Allocating,
 
     /// Advance the walk to the next regular file, skipping directories.
     ///
@@ -40,22 +40,56 @@ const DiskWalk = struct {
             if (entry.kind != .file) continue;
 
             self.current.clearRetainingCapacity();
-            try self.current.appendSlice(self.allocator, "file://");
-            try self.current.appendSlice(self.allocator, self.base);
-            if (!std.mem.endsWith(u8, self.base, "/")) {
-                try self.current.appendSlice(self.allocator, "/");
-            }
-            try self.current.appendSlice(self.allocator, entry.path);
-            return self.current.items;
+            Self.writeUrl(&self.current.writer, self.base, entry.path) catch {
+                return mod.StorageError.OutOfMemory;
+            };
+            return self.current.written();
         }
     }
 
     /// End the walk and release its resources.
     fn close(self: *Self) void {
-        self.current.deinit(self.allocator);
+        self.current.deinit();
         self.walker.deinit();
         self.dir.close(self.io);
         self.allocator.free(self.base);
+    }
+
+    /// Write the `file://` URL addressing `path` beneath `base`.
+    ///
+    /// The result parses back to the file it names, whatever the file is called.
+    /// Both components are percent-encoded, because a filename is arbitrary bytes
+    /// while a URL is not: an unescaped `#` or `?` would be read as the start of a
+    /// fragment or a query and silently truncate the address, and an unescaped `%`
+    /// would be read as an escape. Separators are left alone so the path keeps its
+    /// structure.
+    ///
+    /// - `writer`: Where the URL is written.
+    /// - `base`: Absolute path of the directory being walked.
+    /// - `path`: The entry's path, relative to `base`.
+    fn writeUrl(writer: *std.Io.Writer, base: []const u8, path: []const u8) std.Io.Writer.Error!void {
+        try writer.writeAll("file://");
+        try std.Uri.Component.percentEncode(writer, base, Self.isPathSafe);
+        if (!std.mem.endsWith(u8, base, "/")) try writer.writeAll("/");
+        try std.Uri.Component.percentEncode(writer, path, Self.isPathSafe);
+    }
+
+    /// Whether a byte may appear in a URL path unescaped.
+    ///
+    /// RFC 3986's `pchar` plus `/`: unreserved, sub-delimiters, `:`, `@`, and the
+    /// separator itself. `std.Uri` keeps the equivalent predicate private, so it is
+    /// restated here rather than reached for.
+    ///
+    /// - `char`: The byte to test.
+    /// - Returns: Whether the byte is safe to emit as-is.
+    fn isPathSafe(char: u8) bool {
+        return switch (char) {
+            'A'...'Z', 'a'...'z', '0'...'9' => true,
+            '-', '.', '_', '~' => true,
+            '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
+            ':', '@', '/' => true,
+            else => false,
+        };
     }
 };
 

@@ -386,33 +386,16 @@ pub const FileBackend = struct {
                 // once, including the failures.
                 self.staged = null;
                 defer {
-                    staged.file.close(io);
                     self.allocator.free(staged.temp_path);
                     self.allocator.free(staged.dest_path);
                 }
-                errdefer std.Io.Dir.deleteFileAbsolute(io, staged.temp_path) catch |err| {
-                    log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{
-                        @src().file, @src().line, staged.temp_path, err,
-                    });
-                };
-
-                // Before the rename, so the commit point is never reached with the
-                // contents still only in the page cache.
-                try Self.syncFile(io, staged.file);
-
-                // The rename is the commit point. POSIX replaces atomically;
-                // Windows needs the destination gone first, so a replace there is
-                // not atomic — a documented platform divergence rather than a
-                // silent one.
-                if (mod.is_windows) {
-                    // Absence is the normal case here; anything else surfaces on
-                    // the rename below, which is the real commit point.
-                    std.Io.Dir.deleteFileAbsolute(io, staged.dest_path) catch |err| {
-                        log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
-                    };
-                }
-                std.Io.Dir.renameAbsolute(staged.temp_path, staged.dest_path, io) catch |err| {
-                    return Self.mapError(err);
+                // `commit` closes the staged file before returning, on both paths,
+                // which is what lets the failure path unlink it below: Windows
+                // refuses to delete a file that is still open, so the two steps
+                // cannot be ordered the other way round.
+                Self.commit(io, staged) catch |err| {
+                    Self.discardTemp(io, staged.temp_path);
+                    return err;
                 };
                 return;
             }
@@ -445,6 +428,7 @@ pub const FileBackend = struct {
             .dir = dir,
             .walker = try dir.walk(self.allocator),
             .base = path,
+            .current = .init(self.allocator),
         } };
     }
 
@@ -637,17 +621,59 @@ pub const FileBackend = struct {
         self.lock.lock(io) catch return mod.StorageError.Cancelled;
     }
 
+    /// Make a staged replacement durable and swap it in, closing the staged file
+    /// either way.
+    ///
+    /// Either the new contents land whole or the previous ones survive untouched;
+    /// a failure leaves the temp file for the caller to remove. The staged file is
+    /// always closed, so the caller can unlink it on every platform.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `staged`: The replacement to commit.
+    fn commit(io: std.Io, staged: StagedWrite) mod.StorageError!void {
+        defer staged.file.close(io);
+
+        // Before the rename, so the commit point is never reached with the
+        // contents still only in the page cache.
+        try Self.syncFile(io, staged.file);
+
+        // The rename is the commit point. POSIX replaces atomically; Windows needs
+        // the destination gone first, so a replace there is not atomic — a
+        // documented platform divergence rather than a silent one.
+        if (mod.is_windows) {
+            // Absence is the normal case here; anything else surfaces on the
+            // rename below, which is the real commit point.
+            std.Io.Dir.deleteFileAbsolute(io, staged.dest_path) catch |err| {
+                log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
+            };
+        }
+        std.Io.Dir.renameAbsolute(staged.temp_path, staged.dest_path, io) catch |err| {
+            return Self.mapError(err);
+        };
+    }
+
+    /// Remove a temp file that will never be committed. The staged file must
+    /// already be closed.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The temp file to remove.
+    fn discardTemp(io: std.Io, path: []const u8) void {
+        std.Io.Dir.deleteFileAbsolute(io, path) catch |err| {
+            log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{
+                @src().file, @src().line, path, err,
+            });
+        };
+    }
+
     /// End any open session, discarding whatever it staged. Called with the session
     /// lock held, or from `deinit` where there is nothing left to contend with.
     fn discard(self: *Self) void {
         const staged = self.staged orelse return;
         self.staged = null;
+        // Closed before the unlink, because Windows refuses to delete a file that
+        // is still open. `save` orders its failure path the same way.
         staged.file.close(staged.io);
-        std.Io.Dir.deleteFileAbsolute(staged.io, staged.temp_path) catch |err| {
-            log.warn("{s}:{d} :: leaked temp file [{s}] [{t}]", .{
-                @src().file, @src().line, staged.temp_path, err,
-            });
-        };
+        Self.discardTemp(staged.io, staged.temp_path);
         self.allocator.free(staged.temp_path);
         self.allocator.free(staged.dest_path);
     }
@@ -938,6 +964,55 @@ test "file backend reads a slice without loading the whole file" {
     const slice = try backend.read(io, &node, .{ .offset = 100 * 1024, .length = 4 });
     defer allocator.free(slice);
     try std.testing.expectEqualSlices(u8, payload[100 * 1024 ..][0..4], slice);
+}
+
+test "file backend enumerates a url-hostile filename that still addresses its file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "hostile");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator);
+    defer backend.deinit();
+
+    // `#` would otherwise open a fragment and `?` a query, truncating the address
+    // at that byte — the walk has to escape them or it names the wrong file.
+    const names = [_][]const u8{ "hash%23tag.json", "q%3Fuery.json", "with%20space.json", "plain.json" };
+    for (names) |name| {
+        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        defer allocator.free(url);
+
+        var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer node.deinit();
+        try backend.open(io, &node);
+        try backend.append(io, &node, name);
+        try backend.save(io, &node);
+    }
+
+    const directory = try std.fmt.allocPrint(allocator, "file://{s}/", .{temp.path});
+    defer allocator.free(directory);
+    var root = try mod.Node.init(allocator, io, .{ .block = .empty }, directory);
+    defer root.deinit();
+
+    var iterator = try backend.enumerate(io, &root);
+    defer iterator.close();
+
+    var seen: usize = 0;
+    while (try iterator.next()) |url| {
+        // The yielded URL is the contract: reparsing it must reach the same asset,
+        // which is what a caller does with every entry a walk hands back.
+        var round = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer round.deinit();
+
+        const bytes = try round.read(.all);
+        defer allocator.free(bytes);
+        // Each asset holds its own encoded name, so reading the wrong file is a
+        // mismatch rather than a silent pass.
+        try std.testing.expect(std.mem.endsWith(u8, url, bytes));
+        seen += 1;
+    }
+    try std.testing.expectEqual(names.len, seen);
 }
 
 test "file backend streams a large asset in chunks" {

@@ -432,7 +432,6 @@ pub const Node = struct {
     }
 
     /// Populate this node's attributes in place.
-    ///
     pub fn fetchAttributes(self: *Self) mod.StorageError!void {
         const routed = try self.router();
         return switch (routed.*) {
@@ -441,7 +440,6 @@ pub const Node = struct {
     }
 
     /// Delete this asset, failing if it is not there.
-    ///
     pub fn remove(self: *Self) mod.StorageError!void {
         const routed = try self.router();
         return switch (routed.*) {

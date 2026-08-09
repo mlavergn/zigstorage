@@ -74,13 +74,17 @@ The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_t
 
 - A node handle and callback context must stay valid until the callback runs. **Byte buffers need only survive the submitting call** — the library copies them, so a scoped Swift buffer is safe.
 - **Releasing a handle never depends on the library being initialised.** `inferise_storage_node_free` and `inferise_storage_enumerate_close` work after `inferise_storage_deinit`, because the allocator is process-wide and outlives the runtime. Gating them on it would strand the handle — and, for a disk walk, its open directory handle — rather than protect anything. That is why `Runtime.allocator` takes no receiver.
+- **The `Io` outlives the runtime too, and for the same reason.** Freeing a node runs `Node.deinit` → `close` → the backend's session lock, and `std.Io.RwLock` reaches through the `Io` the node captured at `init`. Shutting the worker pool down in `inferise_storage_deinit` therefore made the one call that must always work into a use-after-free. `Runtime.threaded` is a process-wide static that is started once and never torn down, and `Runtime.io()` takes no receiver — the allocator rule above, applied to the second capability a handle holds.
+- **The runtime is taken by a call, not merely read.** `acquireRuntime`/`releaseRuntime` bracket every entry point that touches it, and `inferise_storage_deinit` clears the pointer under the guard and then waits for the count to drain. The guard alone was not enough: a call read the pointer and kept using it across submission, so `deinit` could destroy the runtime underneath one already in progress. The count covers the submission window only — past that the operation is in the group, and `NodeAsync.deinit` is what waits for it.
 - Per-call configuration travels in `Options` and is written onto **the node's own backend** by `applyOverrides`. That is safe only because a node owns its backend — there is no shared state left for two calls to race over. The values are copied, because a session spans several calls and the caller's C string does not.
 - `include/inferise_storage.h` is hand-written and kept honest by `src/header_test.zig`, which `@cImport`s it, links the real library, and compares enums, sizes, alignments, and offsets. Update both together.
 - `src/module.zig` has a `comptime { _ = ffi; }` block. **Do not remove it** — without it the exports are never analysed and the shipped library has no symbols.
 
 ## Streaming, and the one remaining asymmetry
 
-`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and cannot tear. Atomicity and durability arrive together, at the commit: a session's flush and rename are one step, so a reader sees the previous contents or the new ones and never a partial asset. The in-place mutations are neither, and `save` with no session open is what makes them durable. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation and it could interleave with a concurrent writer.
+`streamTo` **is** exported (`inferise_storage_stream`) and Swift's `stream()` uses it, so a streamed read holds the backend's lock or file handle for the whole transfer and can never straddle a commit. Atomicity and durability arrive together, at the commit: a session's flush and rename are one step, so a reader sees the previous contents or the new ones and never a partial asset. The in-place mutations are neither, and `save` with no session open is what makes them durable. Do not reintroduce chunking built from repeated ranged reads — that was the earlier implementation, and a rename between two of them would splice the old contents onto the new.
+
+**The isolation a streamed read gives is against a commit, not against every writer.** `memory://` streams under the store's read lock, so nothing can change underneath it. On disk the transfer holds one descriptor, which is what keeps a rename from splicing — but `write`, `append`, and `truncate` from another node reach the same inode through a descriptor of their own and can land partway through. Do not restate this as "cannot be torn by a concurrent writer"; that claim was wrong for `file://` and is the sort of thing a caller builds on.
 
 **The core never holds the asset whole; Swift's `stream()` can.** Chunks arrive on a C callback, which has no way to apply back-pressure, so the `AsyncThrowingStream` buffers `.unbounded` — the only correct policy, since a bounded one would silently *drop* chunks and hand back a corrupt body rather than a slow one. A consumer slower than the backend accumulates the difference in memory, and bounding it for real needs a pause on the C surface that does not exist. Abandoning the stream cannot stop a transfer in flight either; what it does is stop chunks being copied, which the chunk callback detects from the yield result.
 
@@ -117,6 +121,7 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | No install; in-tree pkg-config; git-URL consumption deferred | Nothing is distributed yet, so nothing is installed. Revisit with a committed `.a` or a `.binaryTarget` when an external consumer exists. |
 | The conformance suite is the only home for behavioural tests | Generic over the backend, so a change must hold on all four. Swift tests cover the boundary and must not duplicate it. |
 | `enumerate` crosses as an iterator, not an array | Disk walks recursively, so one page can be arbitrarily large. |
+| A disk walk percent-encodes the URLs it yields | A filename is arbitrary bytes and a URL is not. Emitting `entry.path` verbatim meant a file called `a#b.json` was yielded as `file:///dir/a#b.json`, which parses as `/dir/a` plus a fragment — so the enumerated address named a *different* file, and `remove` on it would have deleted that one. `?` and `%` fail the same way. Only the disk walk needs this; the memory snapshot yields the keys a caller supplied, which were URLs already. |
 | One `NodeIterator` with two variants, not three iterator types | The old union was keyed by scheme, so it carried four tags for two behaviours — `container://` and `bundle://` resolve to real paths and were literally the file walk. Collapsing it also let every backend return the same type, which is what lets `Node.enumerate` dispatch with `inline else` like the twelve operations beside it, instead of a hand-written tagged switch. |
 | Swift keeps `StorageServiceProtocol` and the four services | Drop-in fidelity for existing callers. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped instead. |
 | Linux and Windows are compile-only | Catches the compile-time platform mistakes, which is most of them, at near-zero cost. |
@@ -153,8 +158,8 @@ default; override it when the port is busy).
 
 Every function carries a `///` doc comment stating **what it does, not how**, and
 **documents every parameter**. The contract belongs in the doc — "either the new
-contents land or the previous ones survive", "the result cannot be torn by a
-concurrent writer" — while the mechanism that delivers it belongs in a `//` comment
+contents land or the previous ones survive", "the result can never straddle a
+commit" — while the mechanism that delivers it belongs in a `//` comment
 inside the body, next to the code it explains. Type-level docs are the exception: a
 type's doc is the right place for its design rationale.
 

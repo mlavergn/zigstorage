@@ -186,7 +186,15 @@ typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
 /* Initialise the library. Idempotent. `options` may be null. */
 inferise_storage_error inferise_storage_init(const inferise_storage_options *options);
 
-/* Wait for in-flight operations, then release everything the library owns. */
+/*
+ * Wait for in-flight operations, then release the library's state.
+ *
+ * Safe to call while other threads are calling in: a call that has already been
+ * accepted completes, and one arriving afterwards reports
+ * INFERISE_STORAGE_INVALID_STATE rather than touching released memory. The worker
+ * pool is deliberately kept alive, because node and iterator handles may outlive
+ * this call and releasing one runs through it.
+ */
 void inferise_storage_deinit(void);
 
 /* The package version, a static NUL-terminated string. */
@@ -234,8 +242,11 @@ inferise_storage_error inferise_storage_read(inferise_storage_node *node,
  * Stream a read into `chunk` rather than materialising it.
  *
  * Unlike read, the backend holds its lock or file handle for the whole transfer,
- * so a concurrent writer cannot tear the result. `context` is passed to both the
- * chunk callback and the completion.
+ * so the result can never straddle a session commit: it is the contents from
+ * before the commit or the ones from after it. On disk that does not exclude the
+ * in-place mutations, which write through their own descriptor and can land
+ * partway through a transfer. `context` is passed to both the chunk callback and
+ * the completion.
  */
 inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
                                                const inferise_storage_read_request *request,

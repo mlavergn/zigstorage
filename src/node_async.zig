@@ -81,11 +81,6 @@ pub const NodeAsync = struct {
         };
     }
 
-    /// Cancel every in-flight operation and wait for them to unwind.
-    pub fn cancelAll(self: *Self) void {
-        self.group.cancel(self.io);
-    }
-
     /// Read up to `range` bytes, delivering them to `completion`.
     ///
     /// - `node`: The asset to read.
@@ -188,12 +183,12 @@ pub const NodeAsync = struct {
     /// The callback is invoked from inside the spawned task, not by awaiting from
     /// here — awaiting would make the submission synchronous and defeat the point.
     ///
-    /// Public because a caller may need to target something other than the shared
-    /// a node — the C-FFI dispatches operations this way,
-    /// which is what keeps per-instance configuration off shared state.
+    /// Public because a caller may need to dispatch a `Node` method this type
+    /// exposes no wrapper for — which is how the C-FFI drives every operation from
+    /// one code path rather than twelve.
     ///
-    /// - `operation`: Name of the rejected operation, for the diagnostic.
-    /// - `args`: Arguments to call it with.
+    /// - `operation`: The `Node` method to run.
+    /// - `args`: Arguments to call it with, receiver included.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn submit(self: *Self, comptime operation: anytype, args: std.meta.ArgsTuple(@TypeOf(operation)), completion: anytype) void {
         const Task = struct {

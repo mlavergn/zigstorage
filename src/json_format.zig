@@ -240,15 +240,11 @@ pub const JsonFormat = struct {
         return Self.encodeValue(allocator, try Self.toValue(arena.allocator(), value));
     }
 
-    /// The dynamic tree a value encodes to.
+    /// The dynamic tree a value encodes to, which is what the sorted emitter walks.
     ///
-    /// Sorting happens over the tree rather than over the type, because
-    /// `std.json.Stringify` writes struct fields in declaration order and has no
-    /// sorted-keys option — so a typed value takes this detour to reach the same
-    /// guarantee a dynamic one gets directly. A value that is *already* a tree is
-    /// handed straight back rather than round-tripped through text.
-    ///
-    /// Allocates into `allocator` without freeing, so pass an arena.
+    /// A value that is *already* a tree is handed straight back, so nothing is
+    /// copied for the common case. Allocates into `allocator` without freeing, so
+    /// pass an arena.
     ///
     /// - `allocator`: Arena the tree is built in.
     /// - `value`: The value to convert.
@@ -256,6 +252,10 @@ pub const JsonFormat = struct {
     fn toValue(allocator: std.mem.Allocator, value: anytype) !std.json.Value {
         if (@TypeOf(value) == std.json.Value) return value;
 
+        // A typed value reaches the tree through text because `std.json.Stringify`
+        // writes struct fields in declaration order and offers no sorted-keys
+        // option — the sort has to happen over a tree, which a dynamic value
+        // already is and a typed one is not.
         var compact: std.Io.Writer.Allocating = .init(allocator);
         defer compact.deinit();
         try std.json.Stringify.value(value, .{}, &compact.writer);

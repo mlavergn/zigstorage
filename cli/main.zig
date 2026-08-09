@@ -31,8 +31,10 @@ pub const std_options: std.Options = .{
     .logFn = mod.Logger.logFn,
 };
 
-/// The `make demo` walkthrough. It grows into a full tour of the storage API as
-/// the backends land; for now it reports what the library is and what it can do.
+/// Run the `make demo` walkthrough over a scratch directory it cleans up after.
+///
+/// Exercises a write session, the in-place mutations, an attribute fetch, a
+/// recursive walk, and the JSON format layer, printing what each one produced.
 ///
 /// - `init`: Runtime-supplied process state.
 pub fn main(init: std.process.Init) !void {

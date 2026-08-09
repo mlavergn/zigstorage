@@ -98,10 +98,11 @@ pub const Attributes = extern struct {
     owner: ?[*:0]const u8 = null,
 };
 
-/// Everything the library owns for the life of the process.
+/// Everything the library owns between `inferise_storage_init` and
+/// `inferise_storage_deinit`.
 ///
-/// The FFI cannot take an `Io` in its signatures, so it owns one. Deliberately
-/// **not** `Io.Threaded.global_single_threaded`, which ZIGMIGRATE suggests for FFI
+/// The `Io` is deliberately **not**
+/// `Io.Threaded.global_single_threaded`, which ZIGMIGRATE suggests for FFI
 /// boundaries: that instance supports neither concurrency nor cancellation, and
 /// this library's contract is thread-safe. A real threaded instance is what lets
 /// `NodeAsync` dispatch concurrently instead of silently running everything
@@ -109,11 +110,25 @@ pub const Attributes = extern struct {
 const Runtime = struct {
     const Self = @This();
 
-    threaded: std.Io.Threaded,
     node_async: mod.NodeAsync,
     /// Owned copies of the process-wide defaults, if any were supplied.
     container_root: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
+
+    /// The `Io` every operation and every node handle runs on.
+    ///
+    /// Process-wide and **never torn down**, on the same terms as the allocator
+    /// below. A node handle may outlive `inferise_storage_deinit`, and releasing
+    /// one takes its backend's session lock — which runs through this `Io`. Shutting
+    /// the worker pool down while a handle still refers to it would turn
+    /// `inferise_storage_node_free` into a use-after-free, which is precisely the
+    /// call that has to work unconditionally. Re-initialising the library reuses it
+    /// rather than building a second pool.
+    var threaded: std.Io.Threaded = undefined;
+
+    /// Whether `threaded` has been started. Read and written under the runtime
+    /// guard, like `runtime` itself.
+    var threaded_started: bool = false;
 
     /// Build the runtime, releasing every part again if a later step fails.
     ///
@@ -127,19 +142,21 @@ const Runtime = struct {
         // Named for what it is rather than `allocator`, which would shadow the
         // container-level declaration below — Zig forbids that.
         const allocation = Self.allocator();
+        if (!Self.threaded_started) {
+            Self.threaded = .init(allocation, .{});
+            Self.threaded_started = true;
+        }
+
         const created = try allocation.create(Self);
         errdefer allocation.destroy(created);
 
-        created.* = .{ .threaded = .init(allocation, .{}), .node_async = undefined };
-        errdefer created.threaded.deinit();
+        created.* = .{ .node_async = .init(Self.io()) };
 
         if (options) |config| {
             created.container_root = try dupeOptional(allocation, config.container_root);
             errdefer if (created.container_root) |root| allocation.free(root);
             created.bundle_path = try dupeOptional(allocation, config.bundle_path);
         }
-
-        created.node_async = .init(created.threaded.io());
         return created;
     }
 
@@ -154,17 +171,36 @@ const Runtime = struct {
         // Thread-safe by construction, which the FFI's concurrency contract needs.
         return std.heap.smp_allocator;
     }
+
+    /// Hand back the `Io` every node captures.
+    ///
+    /// Takes no receiver for the same reason as `allocator`: a node outlives the
+    /// runtime, and so must the `Io` it was built with.
+    ///
+    /// - Returns: The process-wide `Io`.
+    fn io() std.Io {
+        return Self.threaded.io();
+    }
 };
 
 /// The process-global runtime.
 ///
-/// Guarded only for init and deinit; once initialised, each node is internally
-/// thread-safe and callers go straight to it. `std.Thread.Mutex` no longer exists
-/// in 0.16 and `Io.Mutex` needs an `Io` that does not exist yet at init time, so
-/// this is a plain atomic flag — held across a handful of instructions, never
-/// across I/O.
+/// Guarded only for init, deinit, and the moment a call takes it; once taken, each
+/// node is internally thread-safe and callers go straight to it. `std.Thread.Mutex`
+/// no longer exists in 0.16 and `Io.Mutex` needs an `Io` that does not exist yet at
+/// init time, so this is a plain atomic flag — held across a handful of
+/// instructions, never across I/O.
 var runtime: ?*Runtime = null;
 var runtime_guard: std.atomic.Value(bool) = .init(false);
+
+/// How many calls have taken the runtime and not yet let go of it.
+///
+/// The guard alone cannot make releasing the runtime safe: a call reads the pointer
+/// and then uses it for as long as submission takes, so clearing the pointer under
+/// the guard would still leave `inferise_storage_deinit` free to destroy the
+/// runtime underneath a call already in progress. This count is what closes that
+/// window.
+var runtime_users: std.atomic.Value(usize) = .init(0);
 
 /// Take the runtime guard.
 fn lockRuntime() void {
@@ -176,6 +212,25 @@ fn lockRuntime() void {
 /// Release the runtime guard.
 fn unlockRuntime() void {
     runtime_guard.store(false, .release);
+}
+
+/// Take the runtime for the duration of one call.
+///
+/// The result stays valid until the matching `releaseRuntime`, which is what makes
+/// it safe to keep across a submission. Every taker must release exactly once.
+///
+/// - Returns: The runtime, or null when the library is uninitialised.
+fn acquireRuntime() ?*Runtime {
+    lockRuntime();
+    defer unlockRuntime();
+    const current = runtime orelse return null;
+    _ = runtime_users.fetchAdd(1, .acquire);
+    return current;
+}
+
+/// Let go of a runtime taken by `acquireRuntime`.
+fn releaseRuntime() void {
+    _ = runtime_users.fetchSub(1, .release);
 }
 
 /// A node handle as C sees it.
@@ -201,17 +256,27 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
 }
 
 /// Wait for in-flight work, then release everything the library owns.
+///
+/// The worker pool is deliberately left running — see `Runtime.threaded`.
 export fn inferise_storage_deinit() void {
     lockRuntime();
-    defer unlockRuntime();
-    const current = runtime orelse return;
+    const current = runtime orelse {
+        unlockRuntime();
+        return;
+    };
     runtime = null;
+    unlockRuntime();
+
+    // Clearing the pointer stops anyone new taking the runtime; this waits for the
+    // callers that already had. Only the submission window is covered, which is all
+    // that is needed — once an operation is in the group, `node_async.deinit` is
+    // what waits for it.
+    while (runtime_users.load(.acquire) != 0) std.atomic.spinLoopHint();
 
     const allocator = Runtime.allocator();
     current.node_async.deinit();
     if (current.container_root) |root| allocator.free(root);
     if (current.bundle_path) |path| allocator.free(path);
-    current.threaded.deinit();
     allocator.destroy(current);
 }
 
@@ -259,7 +324,8 @@ export fn inferise_storage_set_log_level(level: mod.LogLevel) void {
 /// - Returns: A handle the caller must free, or null when the URL is malformed
 ///   or the library is uninitialised.
 export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
-    const current = runtime orelse return null;
+    const current = acquireRuntime() orelse return null;
+    defer releaseRuntime();
     const text = url orelse return null;
 
     const allocator = Runtime.allocator();
@@ -267,7 +333,7 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
     // The environment is unavailable through `Io`, so `container://` resolves from
     // an explicit root rather than `$HOME`: the process default applied just below,
     // or a per-call override.
-    node.* = mod.Node.init(allocator, current.threaded.io(), .{ .block = .empty }, std.mem.span(text)) catch {
+    node.* = mod.Node.init(allocator, Runtime.io(), .{ .block = .empty }, std.mem.span(text)) catch {
         allocator.destroy(node);
         return null;
     };
@@ -399,7 +465,8 @@ export fn inferise_storage_open(handle: ?*NodeHandle, request: ?*const WriteRequ
 /// - Returns: `ok`, or `invalidState` when the library is uninitialised or the
 ///   handle is null.
 export fn inferise_storage_close(handle: ?*NodeHandle) ErrorCode {
-    if (runtime == null) return .invalidState;
+    if (acquireRuntime() == null) return .invalidState;
+    defer releaseRuntime();
     const node = handle orelse return .invalidState;
     node.close();
     return .ok;
@@ -410,7 +477,8 @@ export fn inferise_storage_close(handle: ?*NodeHandle) ErrorCode {
 /// - `handle`: The node to test.
 /// - Returns: True when a session is open on the node.
 export fn inferise_storage_is_open(handle: ?*NodeHandle) bool {
-    if (runtime == null) return false;
+    if (acquireRuntime() == null) return false;
+    defer releaseRuntime();
     const node = handle orelse return false;
     return node.isOpen();
 }
@@ -427,7 +495,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
-        call.context.release();
+        call.abandon();
         return .outOfMemory;
     };
     call.submit("write", .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
@@ -445,7 +513,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
-        call.context.release();
+        call.abandon();
         return .outOfMemory;
     };
     call.submit("append", .{payload}, Bridge.empty);
@@ -525,8 +593,12 @@ export fn inferise_storage_fetch_attributes(handle: ?*NodeHandle, options: ?*con
 
 /// Stream a read into the caller's chunk callback.
 ///
-/// Unlike `read`, the asset is never held whole, and the result cannot be torn by
-/// a concurrent writer.
+/// Unlike `read`, the asset is never held whole. The transfer runs against one
+/// descriptor — or, for `memory://`, under the store's read lock — so it can never
+/// observe a session commit half-applied: the bytes are the ones from before the
+/// commit or the ones from after it. It is **not** isolated from the in-place
+/// mutations on disk, which write through their own descriptor and can land partway
+/// through a transfer.
 ///
 /// - `handle`: The node the operation runs against.
 /// - `request`: The byte range to stream, and any per-call overrides.
@@ -559,7 +631,8 @@ export fn inferise_storage_stream(handle: ?*NodeHandle, request: ?*const ReadReq
 /// - Returns: `ok`, or the code for why the walk could not be opened.
 export fn inferise_storage_enumerate_open(handle: ?*NodeHandle, options: ?*const Options, out: ?**IteratorHandle) ErrorCode {
     const node = handle orelse return .invalidState;
-    if (runtime == null) return .invalidState;
+    if (acquireRuntime() == null) return .invalidState;
+    defer releaseRuntime();
     const out_iterator = out orelse return .invalidState;
 
     const allocator = Runtime.allocator();
@@ -664,6 +737,9 @@ pub const Chunk = *const fn (context: ?*anyopaque, bytes: ?[*]const u8, length: 
 // Internals
 
 /// The validated pieces every operation needs.
+///
+/// Holds the runtime taken by `begin` for as long as the call lasts, so exactly one
+/// of `submit` or `abandon` must be reached on every path out of an entry point.
 const Call = struct {
     const Self = @This();
 
@@ -671,7 +747,7 @@ const Call = struct {
     node: *NodeHandle,
     context: *CallContext,
 
-    /// Submit `method` against this call's node.
+    /// Submit `method` against this call's node, and let go of the runtime.
     ///
     /// Per-call overrides are written onto the node's own backend by `begin`, not
     /// routed to a separate instance: a node owns its backend, so there is nothing
@@ -682,15 +758,28 @@ const Call = struct {
     /// - `extra`: Arguments beyond the receiver and the node.
     /// - `bridge`: Completion bridge matching this operation's result type.
     fn submit(self: Self, comptime method: []const u8, extra: anytype, comptime bridge: anytype) void {
+        // Released only once the operation is in the group, which is the point from
+        // which `node_async.deinit` can wait for it instead.
+        defer releaseRuntime();
+
         // The bridge's result type names the operation's payload, so the typed
         // completion is derived rather than restated per call site.
         const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".params[1].type.?).error_union.payload;
         const completion: mod.Completion(Payload) = .{ .context = self.context, .function = bridge };
-        return self.current.node_async.submit(
+        self.current.node_async.submit(
             @field(mod.Node, method),
             .{self.node} ++ extra,
             completion,
         );
+    }
+
+    /// Drop a call that will never be submitted, releasing everything `begin` took.
+    ///
+    /// No callback fires for an abandoned call — the entry point reports the failure
+    /// through its return code instead.
+    fn abandon(self: Self) void {
+        self.context.release();
+        releaseRuntime();
     }
 };
 
@@ -703,7 +792,10 @@ const Call = struct {
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: The validated call, or null when the library is uninitialised or an argument is missing.
 fn begin(handle: ?*NodeHandle, user: ?*anyopaque, completion: ?Completion, options: ?*const Options) BeginError!Call {
-    const current = runtime orelse return BeginError.Uninitialised;
+    const current = acquireRuntime() orelse return BeginError.Uninitialised;
+    // Every failure below hands the runtime straight back; a success passes it to
+    // the returned `Call`, which releases it in `submit` or `abandon`.
+    errdefer releaseRuntime();
     const node = handle orelse return BeginError.Uninitialised;
     const callback = completion orelse return BeginError.Uninitialised;
     applyOverrides(node, options) catch return BeginError.NoMemory;

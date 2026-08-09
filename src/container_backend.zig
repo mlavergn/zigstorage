@@ -358,7 +358,8 @@ pub const ContainerBackend = struct {
         return value;
     }
 
-    /// No home directory means no container to resolve against.
+    /// Reject an address whose container cannot be located, the environment naming
+    /// no home directory to resolve it against.
     /// - Returns: Always `InvalidUrl`.
     fn missingHome() mod.StorageError {
         log.debug("{s}:{d} :: no home directory in the environment", .{ @src().file, @src().line });

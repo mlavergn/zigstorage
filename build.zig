@@ -3,6 +3,13 @@ const std = @import("std");
 /// The package version, read from `build.zig.zon` so nothing else declares one.
 const package_version: []const u8 = @import("build.zig.zon").version;
 
+/// Declare every artifact this package builds and the steps that drive them.
+///
+/// The library, its C header consumer, the CLI demo, the test runners, the
+/// generated docs, and the pkg-config file the Swift package resolves the static
+/// library through.
+///
+/// - `b`: The build graph the artifacts and steps are added to.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

@@ -91,7 +91,7 @@ pub const BundleBackend = struct {
     const path_max: usize = 4096;
 
     allocator: std.mem.Allocator,
-    /// The file backend reads are forwarded to. Borrowed, never owned.
+    /// The file backend reads are forwarded to.
     ///
     /// Owned by value rather than borrowed. A file backend holds nothing unique —
     /// its temp-file counter is process-wide — so a private one costs a word and
@@ -414,7 +414,7 @@ pub const BundleBackend = struct {
         return CoreFoundation.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), CoreFoundation.utf8, false) orelse mod.StorageError.OutOfMemory;
     }
 
-    /// Every mutation, uniformly.
+    /// Refuse a mutation, which a bundle can never satisfy.
     ///
     /// - `operation`: Name of the rejected operation, for the diagnostic.
     /// - Returns: Always `Unsupported`.
@@ -423,7 +423,7 @@ pub const BundleBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
-    /// Off Darwin there is no `CFBundle` to resolve against.
+    /// Refuse an operation on a platform with no `CFBundle` to resolve against.
     /// - Returns: Always `Unsupported`.
     fn unavailable() mod.StorageError {
         log.debug("{s}:{d} :: bundle:// requires CoreFoundation", .{ @src().file, @src().line });
