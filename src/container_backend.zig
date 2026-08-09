@@ -20,6 +20,16 @@ const mod = @import("module.zig");
 /// duplicated I/O. The resolved `file://` path may surface in a thrown error, and
 /// `enumerate` yields `file://` URLs — both accepted, and both true of the Swift
 /// package.
+///
+/// **Every operation resolves, including the ones a session makes redundant.**
+/// Skipping the resolution when `isOpen` reports a staged session looks free —
+/// the file backend does ignore the node it is handed while one is open — but the
+/// check is unsynchronised, so a session ending between the check and the call
+/// left the file backend resolving a `container://` address as though it were a
+/// `file://` one: `Application Support/x.json` became `/Application Support/x.json`,
+/// under the filesystem root rather than the configured base. Resolving
+/// unconditionally costs one `allocPrint` on a path that is already doing I/O, and
+/// removes the window rather than narrowing it.
 pub const ContainerBackend = struct {
     const Self = @This();
 
@@ -161,11 +171,6 @@ pub const ContainerBackend = struct {
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
     pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
-        // A staged session already holds the resolved destination, and the file
-        // backend ignores the node it is handed while one is open — so resolving
-        // again would allocate and re-read the environment for nothing.
-        if (self.file.isOpen()) return self.file.write(io, node, bytes, offset, length);
-
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.write(io, &resolved, bytes, offset, length);
@@ -177,11 +182,6 @@ pub const ContainerBackend = struct {
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        // A staged session already holds the resolved destination, and the file
-        // backend ignores the node it is handed while one is open — so resolving
-        // again would allocate and re-read the environment for nothing.
-        if (self.file.isOpen()) return self.file.append(io, node, bytes);
-
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.append(io, &resolved, bytes);
@@ -193,11 +193,6 @@ pub const ContainerBackend = struct {
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
-        // A staged session already holds the resolved destination, and the file
-        // backend ignores the node it is handed while one is open — so resolving
-        // again would allocate and re-read the environment for nothing.
-        if (self.file.isOpen()) return self.file.truncate(io, node, length);
-
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.truncate(io, &resolved, length);
@@ -209,11 +204,6 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit or make durable.
     pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        // A staged session already holds the resolved destination, and the file
-        // backend ignores the node it is handed while one is open — so resolving
-        // again would allocate and re-read the environment for nothing.
-        if (self.file.isOpen()) return self.file.save(io, node);
-
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.save(io, &resolved);

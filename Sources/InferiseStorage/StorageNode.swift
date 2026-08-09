@@ -203,7 +203,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
     public func write(stream: AsyncThrowingStream<Data, any Error>, offset: Int64 = 0, length: Int64 = Int64.max) async throws(StorageError) {
-        let drained: Data = try await Self.drain(stream)
+        let drained: Data = try await StorageDrainService.drain(stream)
         try await StorageOperationService.write(self, data: drained, offset: offset, length: length, options: .none)
     }
 
@@ -218,7 +218,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// - Parameters:
     ///   - stream: The streamed body to append.
     public func append(stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
-        let drained: Data = try await Self.drain(stream)
+        let drained: Data = try await StorageDrainService.drain(stream)
         try await StorageOperationService.append(self, data: drained, options: .none)
     }
 
@@ -292,20 +292,5 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         self.contentType = attributes.content_type.map { String(cString: $0) }
         self.etag = attributes.etag.map { String(cString: $0) }
         self.owner = attributes.owner.map { String(cString: $0) }
-    }
-
-    /// Collect every chunk of a stream into one buffer.
-    /// - Parameter stream: The streamed body to collect.
-    /// - Returns: Every chunk of the stream, concatenated.
-    private static func drain(_ stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) -> Data {
-        var data: Data = Data()
-        do {
-            for try await chunk in stream {
-                data.append(chunk)
-            }
-        } catch {
-            throw StorageError.permanent
-        }
-        return data
     }
 }
