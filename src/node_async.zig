@@ -22,6 +22,9 @@ pub fn Completion(comptime T: type) type {
 
         /// Deliver `result` to the caller's callback.
         ///
+        /// The single place a completion is invoked, so the contract that it runs
+        /// exactly once has one enforcement point rather than one per operation.
+        ///
         /// - `result`: The outcome to hand back.
         fn invoke(self: Self, result: mod.StorageError!T) void {
             self.function(self.context, result);
@@ -64,6 +67,10 @@ pub const NodeAsync = struct {
 
     /// Create a callback face over `io`.
     ///
+    /// Takes the `Io` once rather than per call so every operation this adapter
+    /// submits runs on the same executor, which is what lets `deinit` wait for all
+    /// of them together.
+    ///
     /// - `io`: The I/O implementation in-flight work runs on.
     /// - Returns: The initialised value.
     pub fn init(io: std.Io) Self {
@@ -83,6 +90,9 @@ pub const NodeAsync = struct {
 
     /// Read up to `range` bytes, delivering them to `completion`.
     ///
+    /// The one operation whose completion carries a payload the caller must
+    /// release, which is why its `Completion` is specialised on `[]u8`.
+    ///
     /// - `node`: The asset to read.
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -92,6 +102,9 @@ pub const NodeAsync = struct {
 
     /// Write up to `range` bytes into `writer`, reporting the outcome to `completion`.
     ///
+    /// Exists so a consumer can take an asset larger than memory: the bytes reach
+    /// `writer` as they are read, and no completion ever carries the whole body.
+    ///
     /// - `node`: The asset to stream.
     /// - `writer`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
@@ -100,7 +113,22 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.streamTo, .{ node, writer, range }, completion);
     }
 
+    /// Replace an asset's contents from `reader`, reporting the outcome to
+    /// `completion`.
+    ///
+    /// - `node`: The asset to replace.
+    /// - `reader`: The source to drain, read to end of stream. Must stay valid
+    ///   until the completion runs.
+    /// - `completion`: Invoked exactly once when the operation finishes.
+    pub fn streamFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, completion: Completion(void)) void {
+        self.submit(mod.Node.streamFrom, .{ node, reader }, completion);
+    }
+
     /// Begin replacing an asset's contents, reporting the outcome to `completion`.
+    ///
+    /// The first of the three calls a replacement takes. They only mean what they
+    /// say in order, and submissions are concurrent, so a caller chains each from
+    /// the previous one's completion.
     ///
     /// - `node`: The asset to replace.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -109,6 +137,9 @@ pub const NodeAsync = struct {
     }
 
     /// Overwrite part of an existing asset, reporting the outcome to `completion`.
+    ///
+    /// The in-place counterpart to a session: it edits what is already stored
+    /// rather than staging a replacement, so nothing has to be read back first.
     ///
     /// - `node`: The asset to overwrite.
     /// - `bytes`: The contents to lay down.
@@ -121,6 +152,9 @@ pub const NodeAsync = struct {
 
     /// Append to an existing asset, reporting the outcome to `completion`.
     ///
+    /// Extends without reading, so a log-shaped writer never pays for the bytes
+    /// already stored. Inside a session it is also how a body is built.
+    ///
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -129,6 +163,9 @@ pub const NodeAsync = struct {
     }
 
     /// Shrink an asset, reporting the outcome to `completion`.
+    ///
+    /// The one way to make an asset smaller without rewriting it, which neither a
+    /// session nor `write` can express.
     ///
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
@@ -148,6 +185,9 @@ pub const NodeAsync = struct {
 
     /// Open a walk beneath the address, delivering the iterator to `completion`.
     ///
+    /// Hands back an iterator rather than an array because a disk walk recurses:
+    /// one page of results can be arbitrarily large.
+    ///
     /// - `node`: The directory whose contents are walked.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn enumerate(self: *Self, node: *mod.Node, completion: Completion(mod.NodeIterator)) void {
@@ -155,6 +195,9 @@ pub const NodeAsync = struct {
     }
 
     /// Populate the node's attributes, reporting the outcome to `completion`.
+    ///
+    /// Exists so size, type, and timestamps can be had without reading the bytes,
+    /// which for a large asset is the whole point.
     ///
     /// - `node`: The asset whose attributes are filled in.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -164,6 +207,9 @@ pub const NodeAsync = struct {
 
     /// Delete an asset, reporting the outcome to `completion`.
     ///
+    /// Fails rather than succeeding silently when nothing is there, so a caller
+    /// deleting something it believes exists learns that it did not.
+    ///
     /// - `node`: The asset to delete.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn remove(self: *Self, node: *mod.Node, completion: Completion(void)) void {
@@ -171,6 +217,9 @@ pub const NodeAsync = struct {
     }
 
     /// Report whether anything exists at the address, through `completion`.
+    ///
+    /// Answers presence without moving bytes. A zero-length asset exists, so a
+    /// caller asking whether there is anything to read wants `isEmpty` instead.
     ///
     /// - `node`: The asset or directory to test for.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -193,6 +242,9 @@ pub const NodeAsync = struct {
     pub fn submit(self: *Self, comptime operation: anytype, args: std.meta.ArgsTuple(@TypeOf(operation)), completion: anytype) void {
         const Task = struct {
             /// Run the operation and report its outcome.
+            ///
+            /// The body every submitted task shares: it exists so the operation and
+            /// its completion are captured together and cannot be paired wrongly.
             ///
             /// - `task_args`: Arguments to call the operation with.
             /// - `task_completion`: Invoked exactly once with the outcome.
@@ -223,8 +275,10 @@ fn Recorder(comptime T: type) type {
     return struct {
         const Self = @This();
 
-        called: bool = false,
-        result: mod.StorageError!T = undefined,
+        /// The outcome, once one has arrived. Null until then, which is also what
+        /// says the completion has not run — no separate flag can fall out of step
+        /// with it.
+        result: ?(mod.StorageError!T) = null,
 
         /// A completion that records into this recorder.
         ///
@@ -239,7 +293,6 @@ fn Recorder(comptime T: type) type {
         /// - `result`: The outcome to record.
         fn receive(context: ?*anyopaque, result: mod.StorageError!T) void {
             const self: *Self = @ptrCast(@alignCast(context.?));
-            self.called = true;
             self.result = result;
         }
     };
@@ -259,8 +312,8 @@ test "async storage completes a read" {
     node_async.read(&node, .all, recorder.completion());
     node_async.deinit();
 
-    try std.testing.expect(recorder.called);
-    const bytes = try recorder.result;
+    try std.testing.expect(recorder.result != null);
+    const bytes = try recorder.result.?;
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("payload", bytes);
 }
@@ -277,8 +330,8 @@ test "async storage reports failures through the callback" {
     node_async.deinit();
 
     // The typed error survives the callback rather than degrading to a code.
-    try std.testing.expect(recorder.called);
-    try std.testing.expectError(mod.StorageError.NotFound, recorder.result);
+    try std.testing.expect(recorder.result != null);
+    try std.testing.expectError(mod.StorageError.NotFound, recorder.result.?);
 }
 
 test "async storage completes a write and an exists check" {
@@ -299,8 +352,8 @@ test "async storage completes a write and an exists check" {
 
     node_async.deinit();
 
-    try created.result;
-    try std.testing.expect(try present.result);
+    try created.result.?;
+    try std.testing.expect(try present.result.?);
 }
 
 test "async storage runs many operations concurrently" {
@@ -328,8 +381,8 @@ test "async storage runs many operations concurrently" {
     node_async.deinit();
 
     for (&recorders) |*recorder| {
-        try std.testing.expect(recorder.called);
-        try recorder.result;
+        try std.testing.expect(recorder.result != null);
+        try recorder.result.?;
     }
 }
 
@@ -345,7 +398,7 @@ test "async storage shares state with the synchronous face" {
     try node.append("written asynchronously");
     node_async.save(&node, recorder.completion());
     node_async.deinit();
-    try recorder.result;
+    try recorder.result.?;
 
     // One implementation, two faces: the synchronous read sees the async write.
     const bytes = try node.read(.all);
@@ -382,7 +435,7 @@ test "async storage keeps concurrent reads separate" {
 
     // Each read must return its own asset's bytes, not a neighbour's.
     for (&recorders, 0..) |*recorder, index| {
-        const bytes = try recorder.result;
+        const bytes = try recorder.result.?;
         defer allocator.free(bytes);
         var expected: [8]u8 = undefined;
         const text = try std.fmt.bufPrint(&expected, "{d}", .{index});

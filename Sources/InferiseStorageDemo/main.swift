@@ -15,12 +15,18 @@ struct PaletteModel: Codable, Sendable {
 }
 
 /// Write one line to standard output.
+///
+/// One place for output so the walkthrough reads as a script rather than a
+/// scattering of prints.
 /// - Parameter line: The text to write.
 func emit(_ line: String) {
     FileHandle.standardOutput.write(Data((line + "\n").utf8))
 }
 
 /// Build a node from a URL string.
+///
+/// The demo addresses everything by literal, so the two failure points —
+/// parsing and construction — collapse into one call.
 /// - Parameter address: The URL string to address.
 /// - Returns: A node beneath this test's unique prefix.
 func node(_ address: String) throws(StorageError) -> StorageNode {
@@ -29,6 +35,9 @@ func node(_ address: String) throws(StorageError) -> StorageNode {
 }
 
 /// Exercise the byte layer: create, append, and read back with attributes.
+///
+/// Shows the session and the in-place mutators side by side, which is the one
+/// distinction a new caller most often gets wrong.
 func showBytes() async throws {
     let greeting: StorageNode = try node("memory:///demo/greeting.txt")
     try await greeting.replace(data: Data("hello".utf8))
@@ -45,6 +54,9 @@ func showBytes() async throws {
 }
 
 /// Exercise the format layer: two stores sharing one file, each owning a key.
+///
+/// The arrangement partial writes exist for, and the one that shows why a
+/// failed read must not reset the document.
 func showFormat() async throws {
     let settings: StorageNode = try node("memory:///demo/settings.json")
     await StorageJSONFormat.updateKey(PaletteModel(theme: "dark", scale: 2), forKey: "editor", in: settings)
@@ -56,6 +68,8 @@ func showFormat() async throws {
 }
 
 /// Exercise enumeration: every asset beneath a prefix, recursively.
+///
+/// Shows that a walk yields addresses that can be fed straight back in.
 func showEnumeration() async throws {
     let directory: StorageNode = try node("memory:///demo/")
     for try await page in directory.enumerate() {
@@ -66,6 +80,9 @@ func showEnumeration() async throws {
 }
 
 /// Run the walkthrough.
+///
+/// Mirrors the Zig demo step for step, so the two layers can be compared by
+/// reading them side by side.
 func run() async throws {
     emit("InferiseStorage \(StorageRuntimeService.version)")
     emit("")

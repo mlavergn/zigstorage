@@ -46,6 +46,7 @@ pub const MemoryBackend = @import("memory_backend.zig").MemoryBackend;
 pub const Mime = @import("mime.zig").Mime;
 pub const Node = @import("node.zig").Node;
 pub const NodeAsync = @import("node_async.zig").NodeAsync;
+pub const NodeUrl = @import("node_url.zig").NodeUrl;
 pub const NodeIterator = @import("node_iterator.zig").NodeIterator;
 pub const Range = @import("range.zig").Range;
 pub const Scheme = @import("scheme.zig").Scheme;

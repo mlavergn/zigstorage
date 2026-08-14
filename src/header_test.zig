@@ -97,6 +97,9 @@ const Capture = struct {
 
     /// Record one completion for the test to assert on.
     ///
+    /// The C surface reports through a callback, so a test has to park the outcome
+    /// somewhere it can be examined after the operation has finished.
+    ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - `result`: The outcome to record.
     fn receive(context: ?*anyopaque, result: ?*const c.inferise_storage_result) callconv(.c) void {
@@ -182,11 +185,180 @@ test "c surface exposes the node url" {
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
     defer c.inferise_storage_deinit();
 
-    const url = "memory:///ffi/url.txt";
-    const node = c.inferise_storage_node_create(url);
+    // Deliberately not canonical: an empty authority and a raw space, so this
+    // asserts what crosses the boundary is the canonical spelling rather than
+    // whatever the caller happened to write.
+    const node = c.inferise_storage_node_create("memory:///ffi/url name.txt");
     defer c.inferise_storage_node_free(node);
 
     var length: usize = 0;
     const bytes = c.inferise_storage_node_url(node, &length);
-    try std.testing.expectEqualStrings(url, bytes[0..length]);
+    try std.testing.expectEqualStrings("memory://localhost/ffi/url%20name.txt", bytes[0..length]);
+}
+
+test "c surface exposes every address component" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const node = c.inferise_storage_node_create("memory:///ffi/parts/data.json");
+    defer c.inferise_storage_node_free(node);
+
+    var length: usize = 0;
+    try std.testing.expectEqualStrings("memory", c.inferise_storage_node_scheme(node, &length)[0..length]);
+    try std.testing.expectEqualStrings("localhost", c.inferise_storage_node_host(node, &length)[0..length]);
+    try std.testing.expectEqualStrings("ffi/parts/data.json", c.inferise_storage_node_path(node, &length)[0..length]);
+    try std.testing.expectEqualStrings("application/json", c.inferise_storage_node_inferred_content_type(node, &length)[0..length]);
+    try std.testing.expect(!c.inferise_storage_node_is_directory(node));
+
+    const directory = c.inferise_storage_node_create("memory:///ffi/parts/");
+    defer c.inferise_storage_node_free(directory);
+    try std.testing.expect(c.inferise_storage_node_is_directory(directory));
+}
+
+test "c surface folds two spellings of one address" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const spaced = c.inferise_storage_node_create("memory:///ffi/one two.txt");
+    defer c.inferise_storage_node_free(spaced);
+    const escaped = c.inferise_storage_node_create("memory:///ffi/one%20two.txt");
+    defer c.inferise_storage_node_free(escaped);
+
+    // Identity crosses the boundary rather than being rebuilt on the far side, so
+    // a caller cannot disagree with the library about what is the same asset.
+    try std.testing.expect(c.inferise_storage_node_equals(spaced, escaped));
+    try std.testing.expectEqual(c.inferise_storage_node_hash(spaced), c.inferise_storage_node_hash(escaped));
+
+    var length: usize = 0;
+    const decoded = c.inferise_storage_node_absolute_string(spaced, &length);
+    try std.testing.expectEqualStrings("memory://localhost/ffi/one two.txt", decoded[0..length]);
+}
+
+test "c surface empties the shared memory store" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    var writer = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/reset.bin");
+    defer writer.deinit();
+    try writer.open();
+    try writer.append("x");
+    try writer.save();
+    try std.testing.expect(try writer.exists());
+
+    c.inferise_storage_memory_reset();
+    try std.testing.expect(!try writer.exists());
+}
+
+test "c surface answers is_empty separately from exists" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    var seeded = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/empty.bin");
+    defer seeded.deinit();
+    try seeded.open();
+    try seeded.save();
+
+    const node = c.inferise_storage_node_create("memory:///ffi/empty.bin");
+    defer c.inferise_storage_node_free(node);
+
+    var capture: Capture = .{};
+    _ = c.inferise_storage_is_empty(node, null, &capture, Capture.receive);
+    c.inferise_storage_deinit();
+
+    // A zero-length asset exists and is empty; `exists` alone cannot say so.
+    try std.testing.expect(capture.called);
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, capture.code);
+    try std.testing.expect(capture.present);
+}
+
+test "c surface stores a json document, normalised" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const node = c.inferise_storage_node_create("memory:///ffi/json/doc.json");
+    defer c.inferise_storage_node_free(node);
+
+    // Deliberately unsorted and unindented: the layer normalises on the way in,
+    // so what lands is what the Zig entries would have written.
+    const document = "{\"b\":2,\"a\":1}";
+    var saved: Capture = .{};
+    _ = c.inferise_storage_json_save(node, document.ptr, document.len, null, &saved, Capture.receive);
+    // Submissions run concurrently; draining the runtime is what orders them.
+    c.inferise_storage_deinit();
+
+    try std.testing.expect(saved.called);
+    try std.testing.expect(saved.present);
+
+    const allocator = std.testing.allocator;
+    var reader = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/json/doc.json");
+    defer reader.deinit();
+    const bytes = try reader.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("{\n  \"a\": 1,\n  \"b\": 2\n}", bytes);
+}
+
+test "c surface reads a json document back" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    var seed = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/json/read.json");
+    defer seed.deinit();
+    try std.testing.expect(mod.JsonFormat.saveData(&seed, "{\"a\":1}"));
+
+    const node = c.inferise_storage_node_create("memory:///ffi/json/read.json");
+    defer c.inferise_storage_node_free(node);
+
+    var loaded: Capture = .{};
+    _ = c.inferise_storage_json_load(node, null, &loaded, Capture.receive);
+    c.inferise_storage_deinit();
+
+    try std.testing.expect(loaded.called);
+    try std.testing.expect(loaded.present);
+    defer c.inferise_storage_free(loaded.bytes, loaded.length);
+    try std.testing.expectEqualStrings("{\n  \"a\": 1\n}", loaded.bytes.?[0..loaded.length]);
+}
+
+test "c surface reads a missing json document as absent, not an error" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const node = c.inferise_storage_node_create("memory:///ffi/json/absent.json");
+    defer c.inferise_storage_node_free(node);
+
+    var loaded: Capture = .{};
+    _ = c.inferise_storage_json_load(node, null, &loaded, Capture.receive);
+    c.inferise_storage_deinit();
+
+    // Best-effort: the format layer resolves a miss to nothing, not `NOT_FOUND`.
+    try std.testing.expect(loaded.called);
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, loaded.code);
+    try std.testing.expect(!loaded.present);
+    try std.testing.expect(loaded.bytes == null);
+}
+
+test "c surface updates one json key and preserves its siblings" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    var seed = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/json/shared.json");
+    defer seed.deinit();
+    try std.testing.expect(mod.JsonFormat.setKeyData(&seed, "editor", "{\"theme\":\"dark\"}"));
+
+    const node = c.inferise_storage_node_create("memory:///ffi/json/shared.json");
+    defer c.inferise_storage_node_free(node);
+
+    const viewer = "{\"theme\":\"light\"}";
+    var written: Capture = .{};
+    _ = c.inferise_storage_json_set_key(node, "viewer", viewer.ptr, viewer.len, null, &written, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expect(written.present);
+
+    // The write through C must not have dropped the key seeded before it.
+    const editor = mod.JsonFormat.getKeyData(&seed, "editor").?;
+    defer allocator.free(editor);
+    try std.testing.expectEqualStrings("{\n  \"theme\": \"dark\"\n}", editor);
 }

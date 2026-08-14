@@ -20,6 +20,9 @@ final class StorageCompletionBox: @unchecked Sendable {
     let resume: (Result<StorageOutcomeModel, StorageError>) -> Void
 
     /// Wrap a resume handler for the trip through C.
+    ///
+    /// C carries no closures, so the continuation is boxed and passed as an opaque
+    /// pointer the completion casts back.
     /// - Parameter resume: Delivers the outcome to the suspended caller.
     init(resume: @escaping (Result<StorageOutcomeModel, StorageError>) -> Void) {
         self.resume = resume
@@ -63,6 +66,10 @@ private let storageCompletion: inferise_storage_completion = { context, result i
 /// continuation is resumed here instead and the retained box released.
 enum StorageBridgeService {
     /// Submit an operation and await its completion.
+    ///
+    /// The single bridge from the core's callback surface to Swift concurrency, so
+    /// the rule that a completion runs exactly once has one enforcement point
+    /// rather than one per operation.
     /// - Parameter operation: Submits the work and returns its status code.
     /// - Returns: The operation's outcome.
     static func submit(_ operation: (UnsafeMutableRawPointer, inferise_storage_completion) -> inferise_storage_error) async throws(StorageError) -> StorageOutcomeModel {

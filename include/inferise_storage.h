@@ -108,7 +108,7 @@ typedef void (*inferise_storage_completion)(void *context,
  * defaults supplied at init.
  */
 typedef struct {
-    /* Base directory `Application Support` resolves to, for container://. */
+    /* Container directory container:// resolves beneath, replacing it in full. */
     const char *container_root;
     /* Bundle directory used for bundle:// with an empty or localhost host. */
     const char *bundle_path;
@@ -215,13 +215,122 @@ void inferise_storage_set_log_level(inferise_storage_log_level level);
 /* -------------------------------------------------------------------------- */
 /* Nodes                                                                       */
 
-/* Address `url`. Returns null when the URL is malformed or carries no scheme. */
+/*
+ * Address `url`. Returns null only when the URL carries a malformed percent
+ * escape.
+ *
+ * The address is canonicalised rather than kept verbatim: escapes are decoded and
+ * re-encoded by one rule, a text naming no routable scheme becomes a file://
+ * address, and an empty authority becomes localhost. So the string handed back by
+ * inferise_storage_node_url may differ from the one passed in, and two spellings
+ * of one address produce equal nodes.
+ */
 inferise_storage_node *inferise_storage_node_create(const char *url);
 
 void inferise_storage_node_free(inferise_storage_node *node);
 
-/* The node's URL, borrowed for the node's lifetime. `length` may be null. */
+/*
+ * The node's canonical URL, borrowed for the node's lifetime. `length` may be
+ * null. This is the spelling to store or hand back to node_create.
+ */
 const uint8_t *inferise_storage_node_url(inferise_storage_node *node, size_t *length);
+
+/*
+ * The node's decoded address, borrowed for the node's lifetime. For display only:
+ * decoding is lossy for the characters that delimit a URL, so this must not be
+ * handed back to node_create.
+ */
+const uint8_t *inferise_storage_node_absolute_string(inferise_storage_node *node, size_t *length);
+
+/* The node's scheme, borrowed for the node's lifetime. Never empty. */
+const uint8_t *inferise_storage_node_scheme(inferise_storage_node *node, size_t *length);
+
+/* The node's authority, borrowed for the node's lifetime. Never empty. */
+const uint8_t *inferise_storage_node_host(inferise_storage_node *node, size_t *length);
+
+/* The node's key within its container, decoded and without a leading slash. */
+const uint8_t *inferise_storage_node_path(inferise_storage_node *node, size_t *length);
+
+/* Whether the address denotes a directory rather than an asset. */
+bool inferise_storage_node_is_directory(inferise_storage_node *node);
+
+/* The content type the address implies, borrowed for the node's lifetime. */
+const uint8_t *inferise_storage_node_inferred_content_type(inferise_storage_node *node, size_t *length);
+
+/*
+ * Whether two handles address the same asset. Two spellings of one address are
+ * equal here even though their texts differ.
+ */
+bool inferise_storage_node_equals(inferise_storage_node *left, inferise_storage_node *right);
+
+/* A hash of the address, agreeing with inferise_storage_node_equals. */
+uint64_t inferise_storage_node_hash(inferise_storage_node *node);
+
+/*
+ * Discard every asset held by the process-wide memory:// store.
+ *
+ * For tests, so a suite can start from a known state. Does not touch sessions
+ * staged on live nodes, so a node with one open will revive its key when it
+ * commits — call this with no live nodes.
+ */
+void inferise_storage_memory_reset(void);
+
+/* -------------------------------------------------------------------------- */
+/* JSON format layer                                                           */
+/*                                                                             */
+/* Documents rather than typed values: the Zig entries are generic over a Zig   */
+/* type, which has no C spelling. A caller encodes its own values and this      */
+/* surface owns every rule above that — sorted-key output, best-effort reads,   */
+/* and set_key's refusal to write a document it could not read.                 */
+/*                                                                             */
+/* Best-effort, unlike every other entry point: a missing, corrupt, or          */
+/* unreadable document completes OK with a null `bytes` pointer rather than an  */
+/* error code.                                                                  */
+
+/*
+ * Read the whole document. On completion `bytes` is null when there is no
+ * usable document; release it with inferise_storage_free.
+ */
+inferise_storage_error inferise_storage_json_load(inferise_storage_node *node,
+                                                  const inferise_storage_options *options,
+                                                  void *context,
+                                                  inferise_storage_completion completion);
+
+/*
+ * Store `json` as the whole document, atomically. The text is normalised before
+ * it lands, so the bytes match what the Zig entries would have written. On
+ * completion `present` reports whether it was stored.
+ */
+inferise_storage_error inferise_storage_json_save(inferise_storage_node *node,
+                                                  const uint8_t *json,
+                                                  size_t length,
+                                                  const inferise_storage_options *options,
+                                                  void *context,
+                                                  inferise_storage_completion completion);
+
+/*
+ * Read one top-level key's value. On completion `bytes` is null when the key is
+ * absent; release it with inferise_storage_free.
+ */
+inferise_storage_error inferise_storage_json_get_key(inferise_storage_node *node,
+                                                      const char *key,
+                                                      const inferise_storage_options *options,
+                                                      void *context,
+                                                      inferise_storage_completion completion);
+
+/*
+ * Merge `json` in under `key`, leaving every sibling key untouched. Refuses to
+ * write when the document could not be read: an absent or non-object asset
+ * resets, while a permission or resource failure reports `present` false and
+ * leaves the asset alone. On completion `present` reports whether it was written.
+ */
+inferise_storage_error inferise_storage_json_set_key(inferise_storage_node *node,
+                                                        const char *key,
+                                                        const uint8_t *json,
+                                                        size_t length,
+                                                        const inferise_storage_options *options,
+                                                        void *context,
+                                                        inferise_storage_completion completion);
 
 /* Copy the node's currently-known attributes into `out`. */
 inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *node,
@@ -317,6 +426,17 @@ inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
                                                const inferise_storage_options *options,
                                                void *context,
                                                inferise_storage_completion completion);
+
+/*
+ * Whether the asset is present but holds no bytes — the question exists cannot
+ * answer, since a zero-length asset exists. Reports NOT_FOUND when nothing is
+ * there, keeping "absent" and "empty" distinct. Populates the node's attributes
+ * on the way. On completion `present` carries the answer.
+ */
+inferise_storage_error inferise_storage_is_empty(inferise_storage_node *node,
+                                                 const inferise_storage_options *options,
+                                                 void *context,
+                                                 inferise_storage_completion completion);
 
 inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *node,
                                                          const inferise_storage_options *options,

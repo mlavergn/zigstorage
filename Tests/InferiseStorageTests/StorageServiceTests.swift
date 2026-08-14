@@ -8,6 +8,17 @@ private let testLog: Logger = Logger(subsystem: "com.inferise.storage", category
 
 /// Tests for the service façades and the format layer.
 struct StorageServiceTests {
+    /// Make a file readable again so cleanup can remove it, reporting rather than
+    /// swallowing a failure.
+    /// - Parameter file: The file whose permissions are restored.
+    static func restore(_ file: URL) {
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        } catch {
+            testLog.debug("restore \(file.path, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+    }
+
     /// Remove throwaway directories, reporting rather than swallowing a failure.
     /// - Parameter directories: Directories to remove.
     static func discard(_ directories: URL...) {
@@ -57,7 +68,7 @@ struct StorageServiceTests {
         let alpha: StorageContainerService = StorageContainerService(applicationSupport: first)
         let beta: StorageContainerService = StorageContainerService(applicationSupport: second)
 
-        let url: URL = try #require(URL(string: "container:///Application%20Support/shared-name.json"))
+        let url: URL = try #require(URL(string: "container:///shared-name.json"))
         let node: StorageNode = try StorageNode(url)
 
         try await alpha.open(node)
@@ -132,6 +143,63 @@ struct StorageServiceTests {
         let second: Data = try await node.read()
 
         #expect(first == second)
+    }
+
+    /// Verifies that document formatting comes from the core, not Foundation.
+    ///
+    /// The wrapper encodes with a plain `JSONEncoder` — no `.sortedKeys`, no
+    /// `.prettyPrinted`. If what lands is still sorted and indented, the document
+    /// went through the Zig layer on the way in, which is the whole point of the
+    /// migration.
+    @Test("the core normalises what the wrapper writes")
+    func coreNormalisesWrittenDocuments() async throws {
+        let url: URL = try #require(URL(string: "memory:///swift-tests/\(UUID().uuidString)/normalise.json"))
+        let node: StorageNode = try StorageNode(url)
+
+        // `zulu` sorts after `alpha`, so ordering proves who serialised it.
+        let saved: Bool = await StorageJSONFormat.save(["zulu": 2, "alpha": 1], to: node)
+        #expect(saved)
+
+        let stored: Data = try await node.read()
+        #expect(String(bytes: stored, encoding: .utf8) ?? "" == "{\n  \"alpha\": 1,\n  \"zulu\": 2\n}")
+    }
+
+    /// Verifies that a document which could not be read refuses the write rather
+    /// than resetting it.
+    ///
+    /// The distinction the wrapper used to collapse. Its `readObject` returned an
+    /// empty object on *any* read failure, so a partial write against a readable-
+    /// but-unreadable asset wrote only the new key and silently dropped every
+    /// sibling. The core keeps "no document yet" and "the document could not be
+    /// read" apart.
+    ///
+    /// An unreadable file in a writable directory is what separates the two: the
+    /// read fails with `.permission`, while the write would have succeeded, since
+    /// a session stages into a sibling temp file and renames it.
+    @Test("updateKey refuses a document it could not read")
+    func updateKeyRefusesUnreadableDocument() async throws {
+        // Root ignores the permission bits, so the case cannot be staged there.
+        try #require(getuid() != 0)
+
+        let directory: URL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("zigstorage-swift-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { Self.discard(directory) }
+
+        let file: URL = directory.appendingPathComponent("shared.json")
+        let node: StorageNode = try StorageNode(file)
+        #expect(await StorageJSONFormat.updateKey(SettingsFixtureModel(theme: "dark", scale: 1), forKey: "editor", in: node))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { Self.restore(file) }
+
+        let written: Bool = await StorageJSONFormat.updateKey(SettingsFixtureModel(theme: "light", scale: 2), forKey: "viewer", in: node)
+        #expect(!written)
+
+        // The refusal is the point: the document is untouched, so `editor` is still
+        // there once it can be read again.
+        Self.restore(file)
+        let editor: SettingsFixtureModel? = await StorageJSONFormat.loadKey(SettingsFixtureModel.self, forKey: "editor", from: node)
+        #expect(editor?.theme == "dark")
     }
 }
 

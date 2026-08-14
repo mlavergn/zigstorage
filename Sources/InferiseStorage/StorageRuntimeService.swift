@@ -33,6 +33,9 @@ public enum StorageRuntimeService {
     nonisolated(unsafe) private static var isActive: Bool = false
 
     /// Initialise the Zig core if it is not already running.
+    ///
+    /// Called from every entry point that could be the first one a caller touches,
+    /// so no explicit setup step is ever required of them.
     public static func activate() {
         self.activation.lock()
         defer { Self.activation.unlock() }

@@ -8,6 +8,11 @@ let package = Package(
     products: [
         .library(name: "InferiseStorage", targets: ["InferiseStorage"]),
     ],
+    dependencies: [
+        // Dev-only command plugin for `make docs-swift` (DocC). No target links it,
+        // so nothing it brings in reaches the shipped library.
+        .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.0.0"),
+    ],
     targets: [
         // The hand-written C header and module map. `pkgConfig` resolves the
         // static library through the descriptor `zig build` writes into

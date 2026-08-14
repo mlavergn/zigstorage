@@ -13,12 +13,18 @@ pub const Format = enum {
     json,
 
     /// Name the file extension this format conventionally uses.
+    ///
+    /// The single place the convention is written down, so naming a file and
+    /// recognising one cannot disagree.
     /// - Returns: The extension, without a leading dot.
     pub fn extension(self: Format) []const u8 {
         return @tagName(self);
     }
 
     /// The format a path's extension implies, or null when it names none.
+    ///
+    /// The inverse of `extension`, for deciding how to read an asset whose format
+    /// the caller did not state.
     ///
     /// - `path`: The path whose extension is inspected.
     /// - Returns: The format, or null when the extension names none.

@@ -32,6 +32,9 @@ const MemoryEntry = struct {
 
     /// Release the entry's bytes and attribute strings.
     ///
+    /// Takes the allocator rather than holding one: an entry is owned by the map,
+    /// so the map is what knows where its memory came from.
+    ///
     /// - `allocator`: Allocator the value was taken from.
     fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         self.data.deinit(allocator);
@@ -48,6 +51,20 @@ const MemoryEntry = struct {
 /// a cache, and a process that keeps writing without removing grows without bound.
 /// That is the Swift package's behaviour and is deliberate.
 ///
+/// **The assets are shared; the session is not.** The map, the lock, and the
+/// allocator behind them are container-level statics, so every node in the
+/// process sees the same assets — a node owns its backend, but not the bytes.
+/// `staged` is an ordinary field, because a session belongs to the node that
+/// opened it: sharing it would make one node's `open` fail while another held a
+/// session, and one node's `close` discard another's staged contents. That
+/// mirrors `file://`, where the temp file is per node and the filesystem is
+/// shared.
+///
+/// **The static allocator is not the node's.** The assets outlive every node, so
+/// anything the map keeps is drawn from `store_allocator` instead. That split is
+/// the discipline of this file: `self.allocator` for what a caller frees,
+/// `Self.store_allocator` for what the map keeps.
+///
 /// Unlike the file backend, every mutation populates the passed node's attributes
 /// in place, because the bytes and attributes are already in hand under the lock.
 pub const MemoryBackend = struct {
@@ -56,42 +73,66 @@ pub const MemoryBackend = struct {
     /// The scheme this backend owns.
     pub const scheme: mod.Scheme = .memory;
 
-    allocator: std.mem.Allocator,
-    /// Guards `cache`, `sequence`, and `staged`. `std.Io.RwLock`, never
+    /// Where everything the map keeps is drawn from.
+    ///
+    /// Process-wide and never torn down: the assets are meant to outlive the nodes
+    /// that wrote them, and nothing holds a handle to them. Thread-safe by
+    /// construction, which the concurrency contract needs.
+    var store_allocator: std.mem.Allocator = std.heap.smp_allocator;
+
+    /// Guards `cache` and every backend's staged session. `std.Io.RwLock`, never
     /// `std.Thread.RwLock` — the thread lock parks an OS thread and would stall a
     /// fiber scheduler.
-    lock: std.Io.RwLock = .init,
-    /// Stored assets, keyed by the owned URL text.
-    cache: std.StringHashMapUnmanaged(MemoryEntry) = .empty,
-    /// Source of monotonically increasing entity tags.
-    sequence: u64 = 0,
+    var lock: std.Io.RwLock = .init;
+
+    /// Stored assets, keyed by the owned canonical URL. Shared by every node in
+    /// the process, which is what makes an address alone enough to reach one.
+    var cache: std.StringHashMapUnmanaged(MemoryEntry) = .empty;
+
+    /// The node's allocator — for results the caller frees, and nothing else.
+    allocator: std.mem.Allocator,
     /// Contents being staged by an open session, or null when none is open.
     ///
-    /// Held outside `cache` so nothing a session writes is visible to a reader
-    /// until `save` commits it, and under `lock` like everything else — two
-    /// concurrent appends into one session would otherwise race the buffer's
-    /// length against its capacity and write past the allocation.
+    /// Drawn from `store_allocator`, not the node's, so committing can hand the
+    /// buffer over instead of copying it. Held outside `cache` so nothing a session
+    /// writes is visible to a reader until `save` commits it, and under `lock` like
+    /// everything else — two concurrent appends into one session would otherwise
+    /// race the buffer's length against its capacity and write past the allocation.
     staged: ?std.ArrayList(u8) = null,
 
-    /// Create an empty store.
+    /// A backend over the shared assets.
     ///
-    /// - `allocator`: Allocator to draw from.
+    /// Takes the node's allocator for results the caller frees; everything the map
+    /// keeps comes from the static allocator instead, because it outlives the
+    /// node.
+    ///
+    /// - `allocator`: Allocator results handed to the caller are drawn from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{ .allocator = allocator };
     }
 
-    /// Release every stored asset, discarding any staged replacement.
+    /// Discard every stored asset.
+    ///
+    /// **For tests**, so a suite can start from a known state; nothing in ordinary
+    /// use needs it. The assets are shared by every `memory://` node in the process,
+    /// so this wipes them out from under any that are live. It reaches the map but
+    /// not the sessions staged inside individual backends, so a node holding one
+    /// open will revive its key when it commits — call it with no live nodes.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    pub fn reset(io: std.Io) void {
+        Self.lock.lock(io) catch return;
+        defer Self.lock.unlock(io);
+        Self.clear();
+    }
+
+    /// Discard any staged replacement. The stored assets are shared and outlive
+    /// this backend, so nothing else is released here.
     pub fn deinit(self: *Self) void {
         // Unlocked, unlike `close`: the backend is being destroyed, so anything
         // still holding a reference is a caller error no lock could rescue.
         self.discard();
-        var entries = self.cache.iterator();
-        while (entries.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            entry.value_ptr.deinit(self.allocator);
-        }
-        self.cache.deinit(self.allocator);
     }
 
     /// Begin a replacement of `node`, staged until `save` commits it.
@@ -105,11 +146,11 @@ pub const MemoryBackend = struct {
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
         if (self.staged != null) {
-            log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.url });
+            log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.Permanent;
         }
         self.staged = .empty;
@@ -126,8 +167,8 @@ pub const MemoryBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     pub fn close(self: *Self, io: std.Io) void {
-        self.lockExclusive(io) catch return;
-        defer self.lock.unlock(io);
+        Self.lockExclusive(io) catch return;
+        defer Self.lock.unlock(io);
         self.discard();
     }
 
@@ -151,10 +192,10 @@ pub const MemoryBackend = struct {
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        try self.lockShared(io);
-        defer self.lock.unlockShared(io);
+        try Self.lockShared(io);
+        defer Self.lock.unlockShared(io);
 
-        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         const clamped = range.clamp(entry.data.items.len);
         const start: usize = @intCast(clamped.start);
         const count: usize = @intCast(clamped.count);
@@ -163,17 +204,23 @@ pub const MemoryBackend = struct {
 
     /// Write up to `range` bytes into `writer`, without materialising a copy.
     ///
+    /// Runs under the read lock for the whole transfer, so unlike the disk
+    /// backend nothing can change the asset underneath it.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
     /// - `writer`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
     pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+        // The receiver is the dispatch shape every backend shares, not state this
+        // operation needs: the assets it reads are static.
+        _ = self;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        try self.lockShared(io);
-        defer self.lock.unlockShared(io);
+        try Self.lockShared(io);
+        defer Self.lock.unlockShared(io);
 
-        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         const clamped = range.clamp(entry.data.items.len);
         const start: usize = @intCast(clamped.start);
         const count: usize = @intCast(clamped.count);
@@ -196,9 +243,9 @@ pub const MemoryBackend = struct {
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
-        const now = Self.nowSeconds(io);
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        const now = Self.nowNanoseconds(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
         if (self.staged) |*staged| {
             const start: usize = @intCast(offset);
@@ -210,12 +257,12 @@ pub const MemoryBackend = struct {
             }
             const count = mod.Range.cap(length, bytes.len);
             const end = start + count;
-            if (end > staged.items.len) try staged.resize(self.allocator, end);
+            if (end > staged.items.len) try staged.resize(Self.store_allocator, end);
             @memcpy(staged.items[start..end], bytes[0..count]);
             return;
         }
 
-        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         const start: usize = @intCast(offset);
         if (start > entry.data.items.len) {
             log.debug("{s}:{d} :: write offset {d} beyond end {d}", .{
@@ -227,13 +274,16 @@ pub const MemoryBackend = struct {
         const count = mod.Range.cap(length, bytes.len);
         const end = start + count;
         if (end > entry.data.items.len) {
-            try entry.data.resize(self.allocator, end);
+            try entry.data.resize(Self.store_allocator, end);
         }
         @memcpy(entry.data.items[start..end], bytes[0..count]);
         try self.refresh(now, node, entry);
     }
 
     /// Append to the end of an asset that must already exist.
+    ///
+    /// Inside a session this is how a body is built without ever holding it whole;
+    /// outside one it extends what is stored.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
@@ -243,16 +293,16 @@ pub const MemoryBackend = struct {
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
-        const now = Self.nowSeconds(io);
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        const now = Self.nowNanoseconds(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
         if (self.staged) |*staged| {
-            return staged.appendSlice(self.allocator, bytes);
+            return staged.appendSlice(Self.store_allocator, bytes);
         }
 
-        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
-        try entry.data.appendSlice(self.allocator, bytes);
+        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
+        try entry.data.appendSlice(Self.store_allocator, bytes);
         try self.refresh(now, node, entry);
     }
 
@@ -267,16 +317,16 @@ pub const MemoryBackend = struct {
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
-        const now = Self.nowSeconds(io);
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        const now = Self.nowNanoseconds(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
         if (self.staged) |*staged| {
             staged.shrinkRetainingCapacity(mod.Range.cap(length, staged.items.len));
             return;
         }
 
-        const entry = self.cache.getPtr(node.url) orelse return mod.StorageError.NotFound;
+        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         const target = mod.Range.cap(length, entry.data.items.len);
         entry.data.shrinkRetainingCapacity(target);
         try self.refresh(now, node, entry);
@@ -298,24 +348,24 @@ pub const MemoryBackend = struct {
     pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
-        const now = Self.nowSeconds(io);
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        const now = Self.nowNanoseconds(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
         if (self.staged == null) return;
 
         var staged = self.staged.?;
         // Cleared up front so every exit below ends the session exactly once.
         self.staged = null;
-        errdefer staged.deinit(self.allocator);
+        errdefer staged.deinit(Self.store_allocator);
 
         // One swap under the lock, so a reader sees the previous contents or the new
         // ones and never a partial asset. The staged buffer is handed over rather
         // than copied — the session already built the whole body, and copying it
         // would hold two of them at once. An existing entry is refilled rather than
         // re-inserted: `put` would replace the value and strand the old key.
-        if (self.cache.getPtr(node.url)) |existing| {
-            existing.data.deinit(self.allocator);
+        if (Self.cache.getPtr(node.urlString())) |existing| {
+            existing.data.deinit(Self.store_allocator);
             existing.data = staged;
             staged = .empty;
             return self.refresh(now, node, existing);
@@ -326,6 +376,9 @@ pub const MemoryBackend = struct {
     }
 
     /// Open a walk over every asset stored beneath the address.
+    ///
+    /// Snapshots the matching keys under the lock and walks the copy, so a caller
+    /// that abandons the walk cannot stall every other writer in the process.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory whose contents are walked.
@@ -341,10 +394,10 @@ pub const MemoryBackend = struct {
         }
 
         {
-            try self.lockShared(io);
-            defer self.lock.unlockShared(io);
+            try Self.lockShared(io);
+            defer Self.lock.unlockShared(io);
 
-            var entries = self.cache.iterator();
+            var entries = Self.cache.iterator();
             while (entries.next()) |entry| {
                 if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
                 try urls.append(self.allocator, try self.allocator.dupe(u8, entry.key_ptr.*));
@@ -363,10 +416,10 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
     pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        try self.lockShared(io);
-        defer self.lock.unlockShared(io);
+        try Self.lockShared(io);
+        defer Self.lock.unlockShared(io);
 
-        if (self.cache.getPtr(node.url)) |entry| {
+        if (Self.cache.getPtr(node.urlString())) |entry| {
             return self.populate(node, entry);
         }
 
@@ -374,63 +427,88 @@ pub const MemoryBackend = struct {
         // nor the walk over every entry lands on the hot path.
         const prefix = try self.directoryPrefix(node);
         defer self.allocator.free(prefix);
-        if (self.hasPrefixLocked(prefix)) return;
+        if (Self.hasPrefixLocked(prefix)) return;
         return mod.StorageError.NotFound;
     }
 
     /// Delete an asset, failing if it is not there.
     ///
+    /// The only way the store ever shrinks: it never evicts, so a process that
+    /// writes without removing grows to exit.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = self;
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        try self.lockExclusive(io);
-        defer self.lock.unlock(io);
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
 
-        const removed = self.cache.fetchRemove(node.url) orelse return mod.StorageError.NotFound;
-        self.allocator.free(removed.key);
+        const removed = Self.cache.fetchRemove(node.urlString()) orelse return mod.StorageError.NotFound;
+        Self.store_allocator.free(removed.key);
         var entry = removed.value;
-        entry.deinit(self.allocator);
+        entry.deinit(Self.store_allocator);
     }
 
     /// Whether an asset or an implicit-prefix directory exists at the address.
+    ///
+    /// Directories are prefixes rather than entries here, so one exists exactly
+    /// when something is stored beneath it — which is why the scan is needed at
+    /// all.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset or directory to test for.
     /// - Returns: Whether anything exists at the address.
     pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
-        try self.lockShared(io);
-        defer self.lock.unlockShared(io);
+        try Self.lockShared(io);
+        defer Self.lock.unlockShared(io);
 
-        if (self.cache.contains(node.url)) return true;
+        if (Self.cache.contains(node.urlString())) return true;
 
         // Only a miss needs the implicit-directory scan, so neither the allocation
         // nor the walk over every entry lands on the hot path.
         const prefix = try self.directoryPrefix(node);
         defer self.allocator.free(prefix);
-        return self.hasPrefixLocked(prefix);
+        return Self.hasPrefixLocked(prefix);
+    }
+
+    /// Release every stored asset. Called with the write lock held, or from a
+    /// teardown where there is nothing left to contend with.
+    fn clear() void {
+        var entries = Self.cache.iterator();
+        while (entries.next()) |entry| {
+            Self.store_allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(Self.store_allocator);
+        }
+        Self.cache.clearAndFree(Self.store_allocator);
     }
 
     /// End any open session, discarding whatever it staged. Called with the write
     /// lock held, or from `deinit` where there is nothing left to contend with.
     fn discard(self: *Self) void {
-        if (self.staged) |*staged| staged.deinit(self.allocator);
+        if (self.staged) |*staged| staged.deinit(Self.store_allocator);
         self.staged = null;
     }
 
     /// Take the write lock, mapping cancellation onto the storage error set.
     ///
+    /// Cancellation is not a storage failure, but every caller in this file
+    /// reports the library's error set, so it is translated once here.
+    ///
     /// - `io`: I/O implementation the operation runs under.
-    fn lockExclusive(self: *Self, io: std.Io) mod.StorageError!void {
-        self.lock.lock(io) catch return mod.StorageError.Cancelled;
+    fn lockExclusive(io: std.Io) mod.StorageError!void {
+        Self.lock.lock(io) catch return mod.StorageError.Cancelled;
     }
 
     /// Take the read lock, mapping cancellation onto the storage error set.
     ///
+    /// The shared counterpart to `lockExclusive`, so concurrent readers never
+    /// serialise against each other.
+    ///
     /// - `io`: I/O implementation the operation runs under.
-    fn lockShared(self: *Self, io: std.Io) mod.StorageError!void {
-        self.lock.lockShared(io) catch return mod.StorageError.Cancelled;
+    fn lockShared(io: std.Io) mod.StorageError!void {
+        Self.lock.lockShared(io) catch return mod.StorageError.Cancelled;
     }
 
     /// Store a new entry, taking ownership of `data`.
@@ -438,41 +516,40 @@ pub const MemoryBackend = struct {
     /// Ownership transfers only if this succeeds; on any failure `data` is released
     /// here and nothing reaches the store.
     ///
-    /// - `now`: Wall-clock time the entry is stamped with, read before the lock
-    ///   was taken.
+    /// - `now`: Wall-clock time in nanoseconds, read before the lock was taken.
+    ///   Stamps the entry and, rendered as decimal, becomes its etag.
     /// - `node`: The asset being stored, whose attributes are filled in.
     /// - `data`: The contents to take ownership of.
-    fn insert(self: *Self, now: i64, node: *mod.Node, data: std.ArrayList(u8)) mod.StorageError!void {
+    fn insert(self: *Self, now: i96, node: *mod.Node, data: std.ArrayList(u8)) mod.StorageError!void {
         var owned = data;
-        errdefer owned.deinit(self.allocator);
+        errdefer owned.deinit(Self.store_allocator);
 
-        const key = try self.allocator.dupe(u8, node.url);
-        errdefer self.allocator.free(key);
+        const key = try Self.store_allocator.dupe(u8, node.urlString());
+        errdefer Self.store_allocator.free(key);
 
-        const path = try self.allocator.dupe(u8, node.path());
-        errdefer self.allocator.free(path);
+        const path = try Self.store_allocator.dupe(u8, node.path());
+        errdefer Self.store_allocator.free(path);
 
-        const content_type = try self.allocator.dupe(u8, node.effectiveContentType());
-        errdefer self.allocator.free(content_type);
+        const content_type = try Self.store_allocator.dupe(u8, node.effectiveContentType());
+        errdefer Self.store_allocator.free(content_type);
 
-        self.sequence += 1;
-        const etag = try std.fmt.allocPrint(self.allocator, "{d}", .{self.sequence});
-        errdefer self.allocator.free(etag);
+        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        errdefer Self.store_allocator.free(etag);
 
         const entry: MemoryEntry = .{
             .data = owned,
             .path = path,
             .content_type = content_type,
             .etag = etag,
-            .created = now,
-            .modified = now,
+            .created = Self.toSeconds(now),
+            .modified = Self.toSeconds(now),
         };
 
         // Filled from the entry before it is stored, so that the insert is the last
         // step that can fail. Populating afterwards would leave a failure unable to
         // unwind: the errdefers above would release memory the store now points at.
         try self.populate(node, &entry);
-        try self.cache.put(self.allocator, key, entry);
+        try Self.cache.put(Self.store_allocator, key, entry);
     }
 
     /// Refresh size, etag, and modification time after a mutation, then copy the
@@ -481,19 +558,22 @@ pub const MemoryBackend = struct {
     /// Takes the time rather than reading it, because the caller holds the lock and
     /// the clock is reached through `Io`.
     ///
-    /// - `now`: Wall-clock time to stamp, read before the lock was taken.
+    /// - `now`: Wall-clock time in nanoseconds, read before the lock was taken.
+    ///   Stamps the entry and, rendered as decimal, becomes its etag.
     /// - `node`: The asset whose attributes are refreshed.
     /// - `entry`: The stored entry to copy from.
-    fn refresh(self: *Self, now: i64, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
-        self.sequence += 1;
-        const etag = try std.fmt.allocPrint(self.allocator, "{d}", .{self.sequence});
-        self.allocator.free(entry.etag);
+    fn refresh(self: *Self, now: i96, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
+        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        Self.store_allocator.free(entry.etag);
         entry.etag = etag;
-        entry.modified = now;
+        entry.modified = Self.toSeconds(now);
         try self.populate(node, entry);
     }
 
     /// Copy an entry's attributes onto the node, honouring the in-place contract.
+    ///
+    /// This backend fills attributes on every mutation, unlike the disk one, since
+    /// the bytes and their metadata are already in hand under the lock.
     ///
     /// - `node`: The asset the attributes are copied onto.
     /// - `entry`: The stored entry to copy from.
@@ -519,23 +599,40 @@ pub const MemoryBackend = struct {
 
     /// Whether any stored asset lies under `prefix`. Called with a lock held.
     ///
+    /// A scan, so it is reached only after a point lookup misses — an implicit
+    /// directory is the uncommon answer, and it must not cost the common one.
+    ///
     /// - `prefix`: The path prefix to match.
     /// - Returns: Whether any stored asset lies under the prefix.
-    fn hasPrefixLocked(self: *Self, prefix: []const u8) bool {
-        var entries = self.cache.valueIterator();
+    fn hasPrefixLocked(prefix: []const u8) bool {
+        var entries = Self.cache.valueIterator();
         while (entries.next()) |entry| {
             if (std.mem.startsWith(u8, entry.path, prefix)) return true;
         }
         return false;
     }
 
-    /// Read the current wall-clock time.
+    /// Read the current wall-clock time, unrounded.
+    ///
+    /// Nanoseconds rather than seconds because the etag is the timestamp: a
+    /// second-granular value would repeat across every mutation in the same
+    /// second, and change detection would go quiet exactly when it mattered.
     ///
     /// - `io`: I/O implementation the operation runs under.
+    /// - Returns: The time in nanoseconds since the Unix epoch.
+    fn nowNanoseconds(io: std.Io) i96 {
+        return std.Io.Clock.real.now(io).nanoseconds;
+    }
+
+    /// Unix seconds from a nanosecond timestamp, for the stored attributes.
+    ///
+    /// The clock is read at full precision because the etag needs it; attributes
+    /// carry seconds, so the truncation happens here rather than at the read.
+    ///
+    /// - `nanoseconds`: The time to convert.
     /// - Returns: The time in Unix seconds.
-    fn nowSeconds(io: std.Io) i64 {
-        const timestamp = std.Io.Clock.real.now(io);
-        return @intCast(@divTrunc(timestamp.nanoseconds, std.time.ns_per_s));
+    fn toSeconds(nanoseconds: i96) i64 {
+        return @intCast(@divTrunc(nanoseconds, std.time.ns_per_s));
     }
 };
 
@@ -556,7 +653,7 @@ test "memory backend populates node attributes on every write" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///attrs.json");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///backend/attrs.json");
     defer node.deinit();
 
     try backend.open(io, &node);
@@ -581,7 +678,7 @@ test "memory backend keeps creation time across overwrites" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///stable.bin");
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///backend/stable.bin");
     defer node.deinit();
 
     try backend.open(io, &node);
@@ -603,7 +700,7 @@ test "memory backend serialises concurrent appends into one session" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///contended.bin");
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/contended.bin");
     defer node.deinit();
 
     try node.open();
@@ -646,7 +743,7 @@ test "memory backend never evicts" {
     var index: usize = 0;
     while (index < 64) : (index += 1) {
         var buffer: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&buffer, "memory:///bulk/{d}.bin", .{index});
+        const url = try std.fmt.bufPrint(&buffer, "memory:///backend/bulk/{d}.bin", .{index});
         var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
         defer node.deinit();
         try backend.open(io, &node);
@@ -654,7 +751,7 @@ test "memory backend never evicts" {
         try backend.save(io, &node);
     }
 
-    var root = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///bulk/");
+    var root = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///backend/bulk/");
     defer root.deinit();
     var iterator = try backend.enumerate(io, &root);
     defer iterator.close();
@@ -662,4 +759,36 @@ test "memory backend never evicts" {
     var seen: usize = 0;
     while (try iterator.next()) |_| seen += 1;
     try std.testing.expectEqual(64, seen);
+}
+
+test "memory backend etags survive a reset" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/etag.bin");
+    defer node.deinit();
+
+    // Reset *first*, so what follows is whatever an emptied store issues. The
+    // assets are process-wide, so without this the first etag carries whatever
+    // other tests had already advanced — and a counter that reset returns to zero
+    // would be compared against that instead of against its own reissued value,
+    // which is exactly the bug this case exists to catch.
+    mod.MemoryBackend.reset(io);
+    try backend.open(io, &node);
+    try backend.append(io, &node, "first");
+    try backend.save(io, &node);
+    const before = try allocator.dupe(u8, node.etag.?);
+    defer allocator.free(before);
+
+    mod.MemoryBackend.reset(io);
+    try backend.open(io, &node);
+    try backend.append(io, &node, "second");
+    try backend.save(io, &node);
+
+    // The etag is a wall-clock reading rather than a counter, so emptying the
+    // store cannot hand back a value a caller has already seen.
+    try std.testing.expect(!std.mem.eql(u8, before, node.etag.?));
 }

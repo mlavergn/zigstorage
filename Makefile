@@ -19,11 +19,6 @@ VERSION := $(shell sed -n -E 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"
 # The static library the Swift package links against.
 LIBRARY := zig-out/lib/libinferise_storage.a
 
-# Tools live under /usr/local/inferise, not on PATH.
-ZLINT := /usr/local/inferise/zlint/bin/zlint
-SWIFTFORMAT := /usr/local/inferise/swiftformat/bin/swiftformat
-SWIFTLINT := /usr/local/inferise/swiftlint/bin/swiftlint
-
 # Swift sources to format and lint.
 SWIFT_SOURCES := Sources Tests
 
@@ -40,7 +35,7 @@ export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
         test test-zig test-swift \
         format format-zig format-swift lint lint-zig lint-swift \
         demo run-demo run-demo-swift \
-        docs tag substyle subwiki subpull \
+        docs docs-zig docs-swift tag substyle subwiki subpull \
         st open github clone claude help clean
 
 # ---------------------------------------------
@@ -138,19 +133,19 @@ format-zig:
 
 # Format the Swift sources against the shared config.
 format-swift:
-	$(SWIFTFORMAT) --config styleguide/swiftformat.cfg $(SWIFT_SOURCES)
+	swiftformat --config styleguide/swiftformat.cfg $(SWIFT_SOURCES)
 
 # Lint both languages.
 lint: lint-zig lint-swift
 
 # Lint the Zig sources. Warnings are errors, and zlint only sees tracked files.
 lint-zig:
-	./zlintpre **.zig
-	$(ZLINT) --deny-warnings
+	zlintpre
+	zlint -c styleguide
 
 # Lint the Swift sources. --strict promotes warnings to errors.
 lint-swift:
-	$(SWIFTLINT) lint --strict --config styleguide/swiftlint.yml $(SWIFT_SOURCES)
+	swiftlint lint --strict --config styleguide/swiftlint.yml $(SWIFT_SOURCES)
 
 # ---------------------------------------------
 # Demos
@@ -172,11 +167,50 @@ run-demo-swift: build-swift
 # Documentation
 # ---------------------------------------------
 
-# Build the API docs and serve them locally. Runs in the foreground; Ctrl-C stops it.
-docs:
+# Port the Swift documentation server binds to. Distinct from DOCS_PORT so both
+# sites can be served at once.
+DOCS_SWIFT_PORT ?= 8081
+# A DocC site renders under /documentation/<module>, not at the root shell.
+DOCS_SWIFT_URL := http://127.0.0.1:$(DOCS_SWIFT_PORT)/documentation/inferisestorage
+
+# The Zig docs, kept as the bare target name for the callers that already use it.
+docs: docs-zig
+
+# Build the Zig API docs and serve them. Runs in the foreground; Ctrl-C stops it.
+#
+# Autodoc renders public declarations only, so the private helpers — which carry
+# the same headerdoc as everything else — would be absent. The wasm side already
+# supports including them (`namespace_members(parent, include_private)`); it is
+# the shipped front-end that asks for public members at two hardcoded call sites.
+# Flipping those in *our own emitted copy* is the Zig counterpart of the Swift
+# target's `--symbol-graph-minimum-access-level internal`. The toolchain is never
+# touched, and `zig build docs` rewrites the file each time, so the patch cannot
+# drift.
+docs-zig:
 	zig build docs
+	@sed -i.bak \
+		-e 's/type_fn_members(decl_index, false)/type_fn_members(decl_index, true)/' \
+		-e 's/namespaceMembers(decl_index, false)/namespaceMembers(decl_index, true)/' \
+		zig-out/docs/main.js && rm -f zig-out/docs/main.js.bak
 	open "http://127.0.0.1:$(DOCS_PORT)" &
 	python3 -m http.server -b 127.0.0.1 $(DOCS_PORT) -d zig-out/docs
+
+# Build the Swift API docs from the wrapper's `///` headerdoc and serve them.
+#
+# A DocC site is a JS app with absolute paths, so it has to be served — opening
+# docs/index.html directly shows a blank page. `xcrun` lets the plugin find `docc`
+# in the Xcode toolchain, and `--symbol-graph-minimum-access-level internal`
+# documents the internal services the façades own, not just the public API.
+# Depends on build-zig because the plugin builds the target, which links the
+# static library through pkg-config.
+docs-swift: build-zig
+	xcrun swift package --allow-writing-to-directory docs-swift generate-documentation \
+		--target InferiseStorage \
+		--symbol-graph-minimum-access-level internal \
+		--output-path docs-swift
+	@echo "📚 Serving $(DOCS_SWIFT_URL)  (Ctrl-C to stop)"
+	@( until nc -z 127.0.0.1 $(DOCS_SWIFT_PORT) 2>/dev/null; do sleep 1; done; open "$(DOCS_SWIFT_URL)" ) &
+	@python3 -m http.server -b 127.0.0.1 $(DOCS_SWIFT_PORT) -d docs-swift
 
 # ---------------------------------------------
 # Release
@@ -246,3 +280,4 @@ clean:
 	rm -rf .zig-cache
 	rm -rf zig-out
 	rm -rf .build
+	rm -rf docs-swift

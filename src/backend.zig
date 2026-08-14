@@ -19,6 +19,9 @@ pub const Backend = union(mod.Scheme) {
     bundle: mod.BundleBackend,
 
     /// Release whichever backend this holds.
+    ///
+    /// Dispatches to the active variant so a node can drop its backend without
+    /// knowing which scheme it turned out to be.
     pub fn deinit(self: *Self) void {
         switch (self.*) {
             inline else => |*backend| backend.deinit(),

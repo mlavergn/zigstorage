@@ -1,6 +1,5 @@
 import CInferiseStorage
 import Foundation
-import UniformTypeIdentifiers
 
 /// The star of the API: a URL you operate on directly.
 ///
@@ -8,10 +7,17 @@ import UniformTypeIdentifiers
 /// scheme and does the work. A reference type, so `fetchAttributes()` populates
 /// this instance in place.
 ///
-/// Construction validates only that a scheme is present — an address no backend
-/// owns constructs fine and is rejected on first use.
+/// **Every part of the address comes from the core.** Nothing here parses a URL,
+/// compares one, or infers a type — the answers are the Zig library's, so the two
+/// layers cannot disagree about what an address means or which addresses are the
+/// same. The address is canonicalised at construction, so `url` may differ from
+/// the one passed in: escapes are normalised, an unroutable scheme becomes
+/// `file`, and an empty authority becomes `localhost`. Construction fails only on
+/// a malformed percent escape.
 public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConvertible {
-    /// The wrapped URL — the resource location and this value's whole identity.
+    /// The canonical URL — the resource location and this value's whole identity.
+    ///
+    /// The spelling to store or pass on. Not necessarily the one handed to `init`.
     public let url: URL
 
     /// Size in bytes, once known.
@@ -31,64 +37,97 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// The Zig-side address this node wraps.
     let handle: OpaquePointer
 
-    /// Backend-routing scheme string — e.g. `file`, `memory`.
+    /// Backend-routing scheme string — e.g. `file`, `memory`. Never empty: an
+    /// address naming no routable scheme is a `file` address.
     public var scheme: String {
-        self.url.scheme ?? ""
+        Self.text(inferise_storage_node_scheme, self.handle)
     }
 
-    /// Container within the scheme. Nil for an empty authority.
-    public var host: String? {
-        self.url.host()
+    /// Container within the scheme. Never empty: an address carrying no authority
+    /// takes the default.
+    public var host: String {
+        Self.text(inferise_storage_node_host, self.handle)
     }
 
-    /// Key within the container, without a leading slash.
+    /// Key within the container, decoded and without a leading slash.
     public var path: String {
-        let raw: String = self.url.path(percentEncoded: false)
-        return raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
+        Self.text(inferise_storage_node_path, self.handle)
     }
 
     /// Whether this address denotes a directory rather than an asset.
     public var isDirectory: Bool {
-        self.path.hasSuffix("/")
+        inferise_storage_node_is_directory(self.handle)
     }
 
     /// Content type derived from the path extension.
     public var inferredContentType: String {
-        UTType(filenameExtension: self.url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        Self.text(inferise_storage_node_inferred_content_type, self.handle)
     }
 
-    /// The address in string form.
+    /// The address with every escape decoded, for display.
+    ///
+    /// **Not an address to pass back in.** Decoding is lossy for the characters
+    /// that delimit a URL, so a decoded address can name a different asset when
+    /// re-parsed. Use `url` for anything but display.
+    public var absoluteString: String {
+        Self.text(inferise_storage_node_absolute_string, self.handle)
+    }
+
+    /// The address in string form, decoded.
     public var description: String {
-        self.url.absoluteString
+        self.absoluteString
     }
 
-    /// Address `url`. Throws when the URL is malformed or carries no scheme.
+    /// Address `url`. Throws when the URL carries a malformed percent escape.
+    ///
+    /// The address is canonicalised, so `self.url` may differ from `url`.
     /// - Parameter url: The URL to address.
     public init(_ url: URL) throws(StorageError) {
         StorageRuntimeService.activate()
         guard let handle = inferise_storage_node_create(url.absoluteString) else {
             throw StorageError.invalidURL
         }
-        self.url = url
         self.handle = handle
+        // Read back rather than kept: the core canonicalised it, and a Swift copy
+        // of the caller's spelling would disagree with everything below.
+        guard let canonical = URL(string: Self.text(inferise_storage_node_url, handle)) else {
+            inferise_storage_node_free(handle)
+            throw StorageError.invalidURL
+        }
+        self.url = canonical
     }
 
+    /// Release the core-side address this node wraps.
+    ///
+    /// The handle is this type's only owned resource, and releasing it discards
+    /// any session the node still had open — a staged replacement was never
+    /// promised to anyone. Safe whether or not the library is still initialised:
+    /// the core keeps its allocator alive past `shutDown()` precisely so a handle
+    /// outliving it can still be freed rather than stranded.
     deinit {
         inferise_storage_node_free(handle)
     }
 
-    /// Two nodes are equal when they address the same URL.
+    /// Two nodes are equal when they address the same asset.
+    ///
+    /// The core answers, so two spellings of one address are equal here exactly
+    /// when they are equal to every operation.
     public static func == (lhs: StorageNode, rhs: StorageNode) -> Bool {
-        lhs.url == rhs.url
+        inferise_storage_node_equals(lhs.handle, rhs.handle)
     }
 
-    /// Hash on the URL — the whole identity.
+    /// Hash of the identity, from the core, so it agrees with `==`.
+    ///
+    /// Forwarded rather than computed here, so a `Set` or dictionary key can never
+    /// disagree with the library about which addresses are the same.
     /// - Parameter into: The hasher to feed.
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(self.url)
+        hasher.combine(inferise_storage_node_hash(self.handle))
     }
 
     /// Read up to `length` bytes from `offset` (defaults: the whole asset).
+    ///
+    /// The read that materialises. Use `stream()` for a body you will not hold.
     /// - Parameters:
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes to take; `Int64.max` means to the end of the asset.
@@ -198,6 +237,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Drain `stream` and overwrite up to `length` bytes at `offset`.
+    ///
+    /// Exists because an in-place write needs the bytes in hand; the streamed body
+    /// is collected first, so this holds it whole.
     /// - Parameters:
     ///   - stream: The streamed body to lay down.
     ///   - offset: Byte offset to start at.
@@ -208,6 +250,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Append to the end of an asset that must already exist.
+    ///
+    /// Extends without reading what is already stored, and inside a session it is how
+    /// a body is built a piece at a time.
     /// - Parameters:
     ///   - data: The bytes to append.
     public func append(data: Data) async throws(StorageError) {
@@ -215,6 +260,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Drain `stream` and append it to an asset that must already exist.
+    ///
+    /// Holds the body whole, unlike `replace(stream:)`, which appends each chunk as
+    /// it arrives — prefer that one for a large source.
     /// - Parameters:
     ///   - stream: The streamed body to append.
     public func append(stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) {
@@ -223,6 +271,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Shrink the asset to at most `length` bytes. Never extends.
+    ///
+    /// The only way to make an asset smaller without rewriting it, which neither a
+    /// session nor `write` can express.
     /// - Parameters:
     ///   - length: The size to shrink to.
     public func truncate(length: Int64) async throws(StorageError) {
@@ -230,17 +281,26 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Stream every asset under this address, recursively.
+    ///
+    /// Pages rather than one array, because a disk walk recurses and the result has
+    /// no bound.
     /// - Returns: A stream of pages of addresses beneath the node.
     public func enumerate() -> AsyncThrowingStream<[StorageNode], any Error> {
         StorageEnumerationService.stream(self, options: .none)
     }
 
     /// Populate this node's attributes in place.
+    ///
+    /// Size, type, and timestamps without reading the bytes. In place rather than
+    /// returning a value, because this type is a reference and callers hold it.
     public func fetchAttributes() async throws(StorageError) {
         try await StorageOperationService.fetchAttributes(self, options: .none)
     }
 
     /// Delete the asset, failing if it is not there.
+    ///
+    /// Failing rather than succeeding silently tells a caller deleting something it
+    /// believed existed that it did not.
     public func remove() async throws(StorageError) {
         try await StorageOperationService.remove(self, options: .none)
     }
@@ -261,6 +321,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     }
 
     /// Whether anything exists at this address.
+    ///
+    /// Presence without moving bytes. A zero-length asset exists, so use `isEmpty()`
+    /// to ask whether there is anything to read.
     /// - Returns: Whether anything exists at the address.
     public func exists() async throws(StorageError) -> Bool {
         try await StorageOperationService.exists(self, options: .none)
@@ -277,11 +340,32 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// answers the question.
     /// - Returns: Whether the asset is present and zero-length.
     public func isEmpty() async throws(StorageError) -> Bool {
-        try await self.fetchAttributes()
-        return (self.size ?? 0) == 0
+        try await StorageOperationService.isEmpty(self, options: .none)
+    }
+
+    /// Copy a borrowed string out of the core.
+    ///
+    /// Every address accessor returns a pointer into the node, valid until the node
+    /// is freed; this copies at each call rather than caching, because a cache is
+    /// exactly the Swift-side state this type is meant not to hold.
+    ///
+    /// - Parameters:
+    ///   - accessor: The C entry point to read from.
+    ///   - handle: The node to read.
+    /// - Returns: The text, or an empty string when the core returned nothing.
+    private static func text(
+        _ accessor: (OpaquePointer?, UnsafeMutablePointer<Int>?) -> UnsafePointer<UInt8>?,
+        _ handle: OpaquePointer
+    ) -> String {
+        var length: Int = 0
+        guard let bytes = accessor(handle, &length) else { return "" }
+        return String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
     }
 
     /// Copy the core's current attribute view onto this instance.
+    ///
+    /// The attributes live on the Zig node; this is what makes them visible on the
+    /// Swift one after an operation that populates them.
     func reloadAttributes() {
         var attributes: inferise_storage_attributes = inferise_storage_attributes()
         guard inferise_storage_node_attributes(self.handle, &attributes) == INFERISE_STORAGE_OK else { return }

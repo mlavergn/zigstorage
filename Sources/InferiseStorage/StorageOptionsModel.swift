@@ -7,7 +7,7 @@ import Foundation
 /// two services configured differently never interfere — which is what keeps
 /// `StorageContainerService(applicationSupport:)` honest about being per-instance.
 struct StorageOptionsModel: Sendable {
-    /// Base directory `Application Support` resolves to.
+    /// Container directory `container://` resolves beneath, replacing it in full.
     let containerRoot: String?
     /// Bundle directory used for an empty or `localhost` host.
     let bundlePath: String?
@@ -49,6 +49,9 @@ struct StorageOptionsModel: Sendable {
     }
 
     /// Materialise the C struct on the stack and hand `body` a pointer to it.
+    ///
+    /// Scoped rather than returned, because the pointer is only valid while the
+    /// struct and the strings it borrows are still alive.
     /// - Parameters:
     ///   - container: C string for the container root, or nil.
     ///   - bundle: The bundle to resolve against, or nil for the default.

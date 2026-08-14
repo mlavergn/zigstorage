@@ -40,8 +40,8 @@ Nothing is installed and no binaries are distributed; every artifact stays under
 
 The library reads no configuration files and no environment variables of its own — everything arrives as an argument.
 
-- **`environ`** — handed to `Node.init` as a capability, because `std.Io` exposes no environment access. `container://` resolves its base directory through it, from `HOME`, `XDG_DATA_HOME`, or `APPDATA`. Pass `.{ .block = .empty }` when no container addresses are used.
-- **Per-call overrides** — `container://`'s base directory and `bundle://`'s bundle are overridable per instance: `StorageContainerService(applicationSupport:)` and `StorageBundleService(bundle:)` in Swift, `container_root` and `bundle_path` on the C `Options` struct.
+- **`environ`** — handed to `Node.init` as a capability, because `std.Io` exposes no environment access. `container://` resolves its directory through it, from `HOME`, `XDG_DATA_HOME`, or `APPDATA`. Pass `.{ .block = .empty }` when no container addresses are used.
+- **Per-call overrides** — `container://`'s directory and `bundle://`'s bundle are overridable per instance: `StorageContainerService(applicationSupport:)` and `StorageBundleService(bundle:)` in Swift, `container_root` and `bundle_path` on the C `Options` struct. A container override replaces the whole directory, application identifier included.
 - **Diagnostics** — `inferise_storage_set_log_level` and `inferise_storage_set_log_callback` redirect the scoped logger, which otherwise writes to stderr.
 - **`DOCS_PORT`** — the port `make docs` serves on, 8080 by default.
 
@@ -90,6 +90,8 @@ Three stacked layers, each consuming the one below it:
 | `Sources/InferiseStorage/` | A Swift wrapper over the FFI restoring `async` / `AsyncThrowingStream`. macOS only. |
 
 `Node` is the central type. It owns the backend its scheme selects, and every operation is one of its methods — `read`, `streamTo`, `open`, `close`, `isOpen`, `write`, `append`, `truncate`, `save`, `enumerate`, `fetchAttributes`, `remove`, `exists`, `isEmpty`. Replacing an asset is a session: `open` stages an empty replacement, `write` and `append` build it, and `save` commits it atomically. The same mutators outside a session edit what is already there, in place. `JsonFormat` sits on top of the byte layer and works unchanged over every backend.
+
+An address is canonicalised at construction: escapes are decoded and re-encoded by one rule, so `a b.json` and `a%20b.json` are one node. `url` is the canonical escaped spelling — the one to store or pass on — and `absoluteString()` is the decoded one, for display. A text naming no routable scheme addresses a local file, and an empty authority is `localhost`, so scheme and host are never absent and construction fails only on a malformed escape.
 
 `src/conformance.zig` is the executable specification — generic over the backend and run against all four, so a behavioural change has to hold everywhere or the build fails.
 

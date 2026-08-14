@@ -7,6 +7,12 @@ import Foundation
 enum StorageDrainService {
     /// Concatenate every chunk of `stream`.
     /// - Parameter stream: The streamed body to collect.
+    /// Exists because the C surface takes a buffer, not a stream: `write` and
+    /// `append` need the whole body in hand, so a streamed source has to be
+    /// collected before it can cross. `replace(stream:)` deliberately does *not*
+    /// use this — it appends each chunk as it arrives, so an asset larger than
+    /// memory still stores.
+    ///
     /// - Returns: Every chunk of the stream, concatenated.
     static func drain(_ stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError) -> Data {
         var data: Data = Data()

@@ -24,6 +24,14 @@ struct StorageBoundaryTests {
         #expect(!StorageRuntimeService.version.isEmpty)
     }
 
+    /// Verifies that the ported `packageVersion` name reports the same version,
+    /// rather than a literal that could drift from `build.zig.zon`.
+    @Test("packageVersion matches the core")
+    func packageVersionMatchesTheCore() {
+        #expect(packageVersion == StorageRuntimeService.version)
+        #expect(packageVersion.split(separator: ".").count == 3)
+    }
+
     /// Verifies that bytes survive the round trip.
     @Test("bytes survive the round trip")
     func bytesRoundTrip() async throws {
@@ -89,25 +97,6 @@ struct StorageBoundaryTests {
         let node: StorageNode = try StorageNode(url)
         await #expect(throws: StorageError.unsupported) {
             try await node.replace(data: Data("x".utf8))
-        }
-    }
-
-    /// Verifies that a URL with no scheme is rejected at construction.
-    @Test("a URL with no scheme is rejected at construction")
-    func schemelessURLIsRejected() throws {
-        let url: URL = URL(fileURLWithPath: "/tmp/plain")
-        // A file URL always carries a scheme, so this must succeed — the rejection
-        // case is a genuinely schemeless string, which URL itself will not build.
-        #expect(throws: Never.self) { try StorageNode(url) }
-    }
-
-    /// Verifies that an unroutable scheme fails on use, not construction.
-    @Test("an unroutable scheme fails on use, not construction")
-    func unroutableSchemeFailsOnUse() async throws {
-        let url: URL = try #require(URL(string: "s3://bucket/key"))
-        let node: StorageNode = try StorageNode(url)
-        await #expect(throws: StorageError.invalidURL) {
-            _ = try await node.exists()
         }
     }
 

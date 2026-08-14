@@ -8,6 +8,9 @@ import Foundation
 /// delegations rather than four copies of the marshalling.
 enum StorageOperationService {
     /// Read up to `length` bytes from `offset`.
+    ///
+    /// The read that materialises: the bytes arrive as one `Data`, which is what a
+    /// caller wants for anything it will hold anyway. Use `stream` when it will not.
     /// - Parameters:
     ///   - node: The asset to read.
     ///   - offset: Byte offset to start at.
@@ -37,6 +40,9 @@ enum StorageOperationService {
     }
 
     /// End the write session without committing it, leaving the asset untouched.
+    ///
+    /// The counterpart to `save`, and not an error path: abandoning a replacement is
+    /// ordinary. It is the one terminator that cannot touch the asset.
     /// - Parameters:
     ///   - node: The asset whose session is ended.
     static func close(_ node: StorageNode) {
@@ -44,6 +50,9 @@ enum StorageOperationService {
     }
 
     /// Whether a replacement is staged and awaiting a commit.
+    ///
+    /// Synchronous and advisory: the answer can be stale the moment it returns, so
+    /// it reports what this caller did rather than gating anything.
     /// - Parameters:
     ///   - node: The asset to test.
     /// - Returns: Whether a session is open on the node.
@@ -52,6 +61,9 @@ enum StorageOperationService {
     }
 
     /// Overwrite up to `length` bytes at `offset` in an asset that must already exist.
+    ///
+    /// Edits in place rather than staging a replacement, so changing part of a large
+    /// asset does not rewrite the rest.
     /// - Parameters:
     ///   - node: The asset to overwrite.
     ///   - data: The bytes to lay down.
@@ -65,6 +77,9 @@ enum StorageOperationService {
     }
 
     /// Append to the end of an asset that must already exist.
+    ///
+    /// Extends without reading what is already stored, and inside a session it is how
+    /// a body is built a piece at a time.
     /// - Parameters:
     ///   - node: The asset to extend.
     ///   - data: The bytes to append.
@@ -76,6 +91,8 @@ enum StorageOperationService {
     }
 
     /// Shrink an asset. Never extends.
+    ///
+    /// The only way to make an asset smaller without rewriting it.
     /// - Parameters:
     ///   - node: The asset to shrink.
     ///   - length: The size to shrink to.
@@ -89,6 +106,9 @@ enum StorageOperationService {
     }
 
     /// Delete an asset, failing if it is not there.
+    ///
+    /// Failing rather than succeeding silently tells a caller deleting something it
+    /// believed existed that it did not.
     /// - Parameters:
     ///   - node: The asset to delete.
     ///   - options: Per-call configuration.
@@ -101,6 +121,10 @@ enum StorageOperationService {
     }
 
     /// Commit a staged replacement, or make the asset durable when none is staged.
+    ///
+    /// Two jobs behind one name because they are the same guarantee at different
+    /// times: with a session open it is the commit point, and without one it makes
+    /// writes that already landed survive a crash.
     /// - Parameters:
     ///   - node: The asset to commit or make durable.
     ///   - options: Per-call configuration.
@@ -113,6 +137,9 @@ enum StorageOperationService {
     }
 
     /// Whether anything exists at the address.
+    ///
+    /// Presence without moving bytes. A zero-length asset exists, so a caller asking
+    /// whether there is anything to read wants `isEmpty`.
     /// - Parameters:
     ///   - node: The asset or directory to test for.
     ///   - options: Per-call configuration.
@@ -126,7 +153,105 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
+    /// Whether the asset is present but holds no bytes.
+    ///
+    /// Distinct from `exists`, which a zero-length asset also satisfies. Throws
+    /// `.notFound` when nothing is there, and populates the node's attributes on
+    /// the way, since the size is what answers the question.
+    /// - Parameters:
+    ///   - node: The asset to test.
+    ///   - options: Per-call configuration.
+    /// - Returns: Whether the asset is present and zero-length.
+    static func isEmpty(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Bool {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_is_empty(node.handle, optionsPointer, context, completion)
+            }
+        }
+        node.reloadAttributes()
+        return outcome.isPresent
+    }
+
+    /// Read the whole JSON document, or nil when there is nothing usable.
+    ///
+    /// Best-effort in the core: a missing, corrupt, or unreadable document arrives
+    /// as no data rather than an error.
+    /// - Parameters:
+    ///   - node: The asset to read.
+    ///   - options: Per-call configuration.
+    /// - Returns: The document, or nil when there is none.
+    static func jsonLoad(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Data? {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_json_load(node.handle, optionsPointer, context, completion)
+            }
+        }
+        return outcome.data
+    }
+
+    /// Store `data` as the whole JSON document, atomically.
+    ///
+    /// The core normalises what it is handed, so the bytes that land do not depend
+    /// on which encoder produced them.
+    /// - Parameters:
+    ///   - node: The asset to replace.
+    ///   - data: The document to store.
+    ///   - options: Per-call configuration.
+    /// - Returns: Whether the document was stored.
+    static func jsonSave(_ node: StorageNode, data: Data, options: StorageOptionsModel) async throws(StorageError) -> Bool {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                data.withUnsafeBytes { raw in
+                    inferise_storage_json_save(node.handle, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
+                }
+            }
+        }
+        return outcome.isPresent
+    }
+
+    /// Read one top-level key's value, or nil when it is absent.
+    ///
+    /// Lets several stores share one file without any of them parsing the siblings.
+    /// - Parameters:
+    ///   - node: The asset holding the document.
+    ///   - key: The top-level key to read.
+    ///   - options: Per-call configuration.
+    /// - Returns: The key's value as JSON, or nil when absent.
+    static func jsonGetKey(_ node: StorageNode, key: String, options: StorageOptionsModel) async throws(StorageError) -> Data? {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_json_get_key(node.handle, key, optionsPointer, context, completion)
+            }
+        }
+        return outcome.data
+    }
+
+    /// Merge `data` in under `key`, leaving every sibling key untouched.
+    ///
+    /// The core refuses the write when the document could not be read, which is what
+    /// stops a transient failure from dropping keys another store owns.
+    /// - Parameters:
+    ///   - node: The asset holding the document.
+    ///   - key: The top-level key to write.
+    ///   - data: The key's new value, as JSON.
+    ///   - options: Per-call configuration.
+    /// - Returns: Whether the document was rewritten.
+    static func jsonSetKey(_ node: StorageNode, key: String, data: Data, options: StorageOptionsModel) async throws(StorageError) -> Bool {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                data.withUnsafeBytes { raw in
+                    inferise_storage_json_set_key(node.handle, key, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
+                }
+            }
+        }
+        return outcome.isPresent
+    }
+
     /// Populate the node's attributes in place.
+    ///
+    /// Size, type, and timestamps without reading the bytes, which is the whole reason
+    /// to ask. In place rather than returning a value, matching the node's
+    /// reference semantics.
     /// - Parameters:
     ///   - node: The asset whose attributes are filled in.
     ///   - options: Per-call configuration.
@@ -140,6 +265,9 @@ enum StorageOperationService {
     }
 
     /// Build the C read request.
+    ///
+    /// C has no optional, so the header spells "to the end" as a flag; the
+    /// translation lives here rather than at each call site.
     /// - Parameters:
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes to read; `Int64.max` means to the end.
@@ -151,6 +279,9 @@ enum StorageOperationService {
     }
 
     /// Shared marshalling for the three write-shaped operations.
+    ///
+    /// `open`, `write`, and `append` differ only in which export they call, so the
+    /// buffer and options handling is written once and cannot drift between them.
     /// - Parameters:
     ///   - node: The asset being written.
     ///   - data: The bytes the request carries.
@@ -175,6 +306,9 @@ enum StorageOperationService {
     }
 
     /// Run `body` with a C string for an optional Swift string.
+    ///
+    /// Keeps the borrowed C string alive for exactly the call that uses it, which a
+    /// returned pointer could not promise.
     /// - Parameters:
     ///   - text: The string to convert, or nil for a null pointer.
     ///   - body: Runs with the prepared value, which is valid only for the call.

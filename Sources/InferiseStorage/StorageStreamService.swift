@@ -20,6 +20,9 @@ final class StorageStreamBox: @unchecked Sendable {
     var isTerminated: Bool = false
 
     /// Wrap a continuation for the trip through C.
+    ///
+    /// C carries no closures, so the continuation is boxed and passed as an opaque
+    /// pointer the chunk and completion callbacks cast back.
     /// - Parameter continuation: Where results and chunks are delivered.
     init(continuation: AsyncThrowingStream<Data, any Error>.Continuation) {
         self.continuation = continuation
@@ -74,6 +77,10 @@ private let storageStreamCompletion: inferise_storage_completion = { context, re
 /// abandonment does buy is that chunks stop being copied — see the chunk callback.
 enum StorageStreamService {
     /// Stream up to `length` bytes from `offset`.
+    ///
+    /// Buffers `.unbounded`, which is the only correct policy here: a bounded one
+    /// would drop chunks and hand back a corrupt body rather than a slow one, and
+    /// the C surface has no way to apply back-pressure.
     /// - Parameters:
     ///   - node: The asset to stream.
     ///   - offset: Byte offset to start at.

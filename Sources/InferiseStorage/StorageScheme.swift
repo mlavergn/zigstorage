@@ -7,7 +7,7 @@ public enum StorageScheme: String, Sendable, CaseIterable {
     case file
     /// In-memory store — `memory:///path`.
     case memory
-    /// Local application container — `container:///Application Support/…`.
+    /// Local application container — `container:///…`.
     case container
     /// Read-only bundled resource — `bundle:///Reference.json`.
     case bundle

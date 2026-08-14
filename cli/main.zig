@@ -3,6 +3,9 @@ const mod = @import("zigstorage");
 
 /// The directory the walkthrough writes its scratch assets into.
 ///
+/// Read from the environment rather than hardcoded, because a scratch directory
+/// is a per-platform, per-user value — `/tmp` does not exist on Windows.
+///
 /// - `allocator`: Allocator to draw from.
 /// - `environ`: Process environment the location is read from.
 /// - Returns: The directory path, owned by the caller.
@@ -84,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try node.read(.all);
     defer alloc.free(bytes);
 
-    try out.print("{s}\n", .{node.url});
+    try out.print("{s}\n", .{node.urlString()});
     try out.print("  content  {s}\n", .{bytes});
     try out.print("  size     {d}\n", .{node.size.?});
     try out.print("  type     {s}\n", .{node.content_type.?});
@@ -104,12 +107,12 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(settings_url);
     var settings = try mod.Node.init(alloc, io, init.minimal.environ, settings_url);
     defer settings.deinit();
-    _ = mod.JsonFormat.updateKey(Palette{ .theme = "dark", .scale = 2 }, &settings, "editor");
-    _ = mod.JsonFormat.updateKey(Palette{ .theme = "light", .scale = 1 }, &settings, "viewer");
+    _ = mod.JsonFormat.setKey(&settings, "editor", Palette{ .theme = "dark", .scale = 2 });
+    _ = mod.JsonFormat.setKey(&settings, "viewer", Palette{ .theme = "light", .scale = 1 });
 
     const document = try settings.read(.all);
     defer alloc.free(document);
-    try out.print("\n{s}\n{s}\n", .{ settings.url, document });
+    try out.print("\n{s}\n{s}\n", .{ settings.urlString(), document });
 
     try out.print("\nbackends: memory, file, container, bundle\n", .{});
     try out.print("bundle:// resolves through CoreFoundation: {s}\n", .{

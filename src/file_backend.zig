@@ -92,6 +92,9 @@ pub const FileBackend = struct {
 
     /// Create a backend over the real filesystem.
     ///
+    /// Holds no root and no sandbox: a node can touch anything the process can,
+    /// because the address is already an absolute path.
+    ///
     /// - `allocator`: Allocator to draw from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator) Self {
@@ -123,7 +126,7 @@ pub const FileBackend = struct {
         defer self.lock.unlock(io);
 
         if (self.staged != null) {
-            log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.url });
+            log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.Permanent;
         }
 
@@ -182,6 +185,9 @@ pub const FileBackend = struct {
 
     /// Read up to `range` bytes. The result is owned by the caller.
     ///
+    /// Reads positionally, so a slice of a huge file costs the slice rather than
+    /// the file.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to read.
     /// - `range`: The byte range to read; defaults to the whole asset.
@@ -214,6 +220,9 @@ pub const FileBackend = struct {
     }
 
     /// Write up to `range` bytes into `writer`, without holding the asset in memory.
+    ///
+    /// Holds one descriptor for the whole transfer, which is what stops a commit
+    /// splicing the previous contents onto the new ones part-way through.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
@@ -410,6 +419,10 @@ pub const FileBackend = struct {
 
     /// Open a recursive walk over the regular files beneath the address.
     ///
+    /// Hands back a live walk rather than a list because a directory tree has no
+    /// bound: collecting it first would cost the whole tree before the first
+    /// result.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
@@ -433,6 +446,9 @@ pub const FileBackend = struct {
     }
 
     /// Populate the node's attributes from the filesystem.
+    ///
+    /// Leaves `created` null: the platform stat this reaches carries no creation
+    /// time, a documented divergence from the Swift package.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
@@ -462,6 +478,10 @@ pub const FileBackend = struct {
 
     /// Delete a regular file, failing if it is not there.
     ///
+    /// Not durable, unlike a write: a crash can resurrect the entry, because
+    /// making an unlink survive one needs a directory sync this library does not
+    /// do.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
@@ -477,6 +497,9 @@ pub const FileBackend = struct {
     }
 
     /// Whether anything exists at the path, file or directory.
+    ///
+    /// Directories count, unlike in `read`, because the question is presence
+    /// rather than readability.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset or directory to test for.
@@ -521,6 +544,10 @@ pub const FileBackend = struct {
 
     /// Open for reading, rejecting directories and mapping absence to `NotFound`.
     ///
+    /// The one place a read-shaped operation turns a platform error into the
+    /// library's, so `read` and `streamTo` cannot classify the same failure
+    /// differently.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset being opened.
     /// - `path`: The resolved filesystem path.
@@ -534,6 +561,9 @@ pub const FileBackend = struct {
     }
 
     /// Open an existing regular file for in-place mutation.
+    ///
+    /// Never creates: an in-place mutation edits what is already stored, and
+    /// creating here would silently turn a mistaken address into a new file.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset being opened.
@@ -571,6 +601,9 @@ pub const FileBackend = struct {
 
     /// Stat a path, or null when nothing is there.
     ///
+    /// Absence is an answer rather than an error, so the callers that ask "is
+    /// anything there" need no error handling at all.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The filesystem path to stat.
     /// - Returns: The file's metadata, or null when nothing is there.
@@ -601,6 +634,9 @@ pub const FileBackend = struct {
 
     /// Create the parent directory chain for `path`.
     ///
+    /// Storing an asset should not require the caller to build the tree above it
+    /// first, which is what every other backend already implies.
+    ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: Path whose parent directories are created.
     fn ensureParent(self: *Self, io: std.Io, path: []const u8) mod.StorageError!void {
@@ -615,6 +651,10 @@ pub const FileBackend = struct {
     }
 
     /// Take the session lock, mapping cancellation onto the storage error set.
+    ///
+    /// Serialises a node's session so two operations cannot race its staged state
+    /// — losing a length update, or closing a temp file another is still writing
+    /// to.
     ///
     /// - `io`: I/O implementation the operation runs under.
     fn lockExclusive(self: *Self, io: std.Io) mod.StorageError!void {
@@ -699,6 +739,9 @@ pub const FileBackend = struct {
 
     /// The real filesystem path a `file://` node addresses.
     ///
+    /// The single translation from address to path, so the platform difference in
+    /// how a path is rooted is decided once rather than at each operation.
+    ///
     /// - `node`: The `file://` address to convert.
     /// - Returns: The filesystem path, owned by the caller.
     fn absolutePath(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
@@ -710,6 +753,9 @@ pub const FileBackend = struct {
     }
 
     /// Unix seconds from an `Io.Timestamp`.
+    ///
+    /// Attributes carry seconds because that is the resolution every backend can
+    /// agree on, so the finer value is truncated once, here.
     ///
     /// - `timestamp`: The timestamp to convert.
     /// - Returns: The timestamp in Unix seconds.

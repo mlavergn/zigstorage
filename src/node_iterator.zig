@@ -48,6 +48,9 @@ const DiskWalk = struct {
     }
 
     /// End the walk and release its resources.
+    ///
+    /// Required even on an abandoned walk: this variant holds an open directory
+    /// handle, which nothing else will close.
     fn close(self: *Self) void {
         self.current.deinit();
         self.walker.deinit();
@@ -55,41 +58,30 @@ const DiskWalk = struct {
         self.allocator.free(self.base);
     }
 
-    /// Write the `file://` URL addressing `path` beneath `base`.
+    /// Write the canonical `file://` URL addressing `path` beneath `base`.
     ///
-    /// The result parses back to the file it names, whatever the file is called.
-    /// Both components are percent-encoded, because a filename is arbitrary bytes
-    /// while a URL is not: an unescaped `#` or `?` would be read as the start of a
-    /// fragment or a query and silently truncate the address, and an unescaped `%`
-    /// would be read as an escape. Separators are left alone so the path keeps its
-    /// structure.
+    /// The result parses back to the file it names, whatever the file is called,
+    /// and spells the address exactly as the `Node` built from it will — same
+    /// default authority, same encoding rule. Anything else would make a walk yield
+    /// URLs that compare unequal to the nodes they produce.
+    ///
+    /// Encoding matters because a filename is arbitrary bytes while a URL is not:
+    /// an unescaped `#` or `?` would be read as the start of a fragment or a query
+    /// and silently truncate the address, and an unescaped `%` would be read as an
+    /// escape. Separators are left alone so the path keeps its structure.
     ///
     /// - `writer`: Where the URL is written.
     /// - `base`: Absolute path of the directory being walked.
     /// - `path`: The entry's path, relative to `base`.
     fn writeUrl(writer: *std.Io.Writer, base: []const u8, path: []const u8) std.Io.Writer.Error!void {
         try writer.writeAll("file://");
-        try std.Uri.Component.percentEncode(writer, base, Self.isPathSafe);
+        try writer.writeAll(mod.NodeUrl.default_host);
+        // A POSIX base is already rooted; a Windows one opens with its drive letter
+        // and would otherwise run straight into the authority.
+        if (!std.mem.startsWith(u8, base, "/")) try writer.writeAll("/");
+        try mod.NodeUrl.encodePath(writer, base);
         if (!std.mem.endsWith(u8, base, "/")) try writer.writeAll("/");
-        try std.Uri.Component.percentEncode(writer, path, Self.isPathSafe);
-    }
-
-    /// Whether a byte may appear in a URL path unescaped.
-    ///
-    /// RFC 3986's `pchar` plus `/`: unreserved, sub-delimiters, `:`, `@`, and the
-    /// separator itself. `std.Uri` keeps the equivalent predicate private, so it is
-    /// restated here rather than reached for.
-    ///
-    /// - `char`: The byte to test.
-    /// - Returns: Whether the byte is safe to emit as-is.
-    fn isPathSafe(char: u8) bool {
-        return switch (char) {
-            'A'...'Z', 'a'...'z', '0'...'9' => true,
-            '-', '.', '_', '~' => true,
-            '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
-            ':', '@', '/' => true,
-            else => false,
-        };
+        try mod.NodeUrl.encodePath(writer, path);
     }
 };
 
@@ -119,6 +111,10 @@ const Snapshot = struct {
     }
 
     /// End the walk and release its resources.
+    ///
+    /// Frees the snapshot taken at `open`: the keys were copied so the store's
+    /// lock could be released before the first `next`, and this is what pays for
+    /// that copy.
     fn close(self: *Self) void {
         for (self.urls) |url| self.allocator.free(url);
         self.allocator.free(self.urls);

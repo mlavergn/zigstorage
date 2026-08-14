@@ -11,6 +11,9 @@ pub const LogLevel = enum(u8) {
 
     /// Map a `std.log.Level` onto the FFI representation.
     ///
+    /// The library logs through `std.log`, but a host sees only these four levels,
+    /// so the two vocabularies meet in one place.
+    ///
     /// - `level`: The severity to map.
     /// - Returns: The matching level.
     pub fn fromStd(level: std.log.Level) LogLevel {
@@ -50,6 +53,10 @@ pub const Logger = struct {
 
     /// Install (or, with null, remove) the host callback.
     ///
+    /// How diagnostics reach a host's own logging rather than stderr — which for a
+    /// library embedded in an application is usually the only place they are
+    /// visible at all.
+    ///
     /// - `new_callback`: The sink to install, or null to return to stderr.
     pub fn setCallback(new_callback: ?LogCallback) void {
         Self.callback.store(new_callback, .release);
@@ -57,12 +64,18 @@ pub const Logger = struct {
 
     /// Set the minimum level that reaches the callback or stderr.
     ///
+    /// Filtering here rather than in the host means a suppressed message costs
+    /// nothing but the comparison.
+    ///
     /// - `new_level`: The minimum severity to emit.
     pub fn setLevel(new_level: LogLevel) void {
         Self.threshold.store(new_level, .release);
     }
 
     /// The current minimum level.
+    ///
+    /// Lets a caller skip building a message that would be dropped, which is the
+    /// only cost filtering cannot remove on its own.
     /// - Returns: The current minimum severity.
     pub fn level() LogLevel {
         return Self.threshold.load(.acquire);

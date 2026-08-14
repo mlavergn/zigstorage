@@ -13,7 +13,7 @@ pub const Scheme = enum {
     /// In-memory store — `memory:///path`.
     memory,
 
-    /// Local application container — `container:///Application%20Support/<path>`.
+    /// Local application container — `container:///<path>`.
     container,
 
     /// Read-only bundled resource — `bundle:///Reference.json`.
@@ -32,6 +32,9 @@ pub const Scheme = enum {
     }
 
     /// Render this scheme as it appears in a URL.
+    ///
+    /// The single source of the scheme strings, so a canonical address and the
+    /// parser that reads it back can never fall out of step.
     /// - Returns: The canonical lowercase scheme string.
     pub fn toString(self: Scheme) []const u8 {
         return @tagName(self);

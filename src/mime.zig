@@ -33,6 +33,9 @@ pub const Mime = struct {
 
     /// The MIME type for a bare extension (no leading dot), case-insensitively.
     ///
+    /// Case folding is here rather than at the call sites because a filename's
+    /// case is the user's, not the format's.
+    ///
     /// - `extension`: The extension, without a leading dot.
     /// - Returns: The MIME type, or `application/octet-stream` when unrecognised.
     pub fn forExtension(extension: []const u8) []const u8 {

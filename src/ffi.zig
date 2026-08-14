@@ -33,6 +33,9 @@ pub const ErrorCode = enum(c_int) {
 
     /// The code a C caller sees for `err`.
     ///
+    /// The one place the typed error set degrades to integers, so a consumer can
+    /// rebuild its own typed error rather than inspecting strings.
+    ///
     /// - `err`: The storage error to map.
     /// - Returns: The matching code.
     fn from(err: mod.StorageError) ErrorCode {
@@ -76,7 +79,7 @@ pub const Completion = *const fn (context: ?*anyopaque, result: *const Result) c
 /// setter: the values travel with the call, so two service instances configured
 /// differently cannot interfere.
 pub const Options = extern struct {
-    /// Overrides the `Application Support` base directory for `container://`.
+    /// Overrides the resolved container directory for `container://`, in full.
     container_root: ?[*:0]const u8 = null,
     /// Overrides the default bundle for `bundle://`.
     bundle_path: ?[*:0]const u8 = null,
@@ -124,6 +127,9 @@ const Runtime = struct {
     /// `inferise_storage_node_free` into a use-after-free, which is precisely the
     /// call that has to work unconditionally. Re-initialising the library reuses it
     /// rather than building a second pool.
+    // SAFETY: started by `create` before anything reads it, under the runtime
+    // guard, and `threaded_started` is what records that it has been. It cannot be
+    // initialised here because `.init` needs the allocator at run time.
     var threaded: std.Io.Threaded = undefined;
 
     /// Whether `threaded` has been started. Read and written under the runtime
@@ -203,6 +209,9 @@ var runtime_guard: std.atomic.Value(bool) = .init(false);
 var runtime_users: std.atomic.Value(usize) = .init(0);
 
 /// Take the runtime guard.
+///
+/// A spin lock rather than a mutex field: it is held for a pointer read and
+/// nothing else, so parking a thread would cost more than the wait it saves.
 fn lockRuntime() void {
     while (runtime_guard.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
         std.atomic.spinLoopHint();
@@ -210,6 +219,9 @@ fn lockRuntime() void {
 }
 
 /// Release the runtime guard.
+///
+/// Paired with `lockRuntime` at every site, which is what keeps the guard from
+/// outliving the pointer read it protects.
 fn unlockRuntime() void {
     runtime_guard.store(false, .release);
 }
@@ -229,6 +241,10 @@ fn acquireRuntime() ?*Runtime {
 }
 
 /// Let go of a runtime taken by `acquireRuntime`.
+///
+/// Ends this call's claim on the runtime. Once the count reaches zero a pending
+/// `deinit` may proceed, so this must not run until the operation is in the
+/// group and `NodeAsync.deinit` can wait for it instead.
 fn releaseRuntime() void {
     _ = runtime_users.fetchSub(1, .release);
 }
@@ -339,7 +355,7 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
     };
     // The node owns its backend, so a process-wide default is written onto that
     // backend rather than onto anything shared — two handles cannot interfere.
-    if (node.backend) |*backend| switch (backend.*) {
+    switch (node.backend) {
         .container => |*container| {
             if (current.container_root) |root| container.root = root;
         },
@@ -347,7 +363,7 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*NodeHandle {
             if (current.bundle_path) |path| bundle.default_bundle_path = path;
         },
         else => {},
-    };
+    }
     return node;
 }
 
@@ -371,8 +387,220 @@ export fn inferise_storage_node_free(handle: ?*NodeHandle) void {
 /// - Returns: The URL bytes, or null when the handle is null.
 export fn inferise_storage_node_url(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
-    if (length) |out| out.* = node.url.len;
-    return node.url.ptr;
+    if (length) |out| out.* = node.urlString().len;
+    return node.urlString().ptr;
+}
+
+/// The node's decoded address, borrowed for the node's lifetime.
+///
+/// For display only. Decoding is lossy for the characters that delimit a URL, so
+/// this cannot be handed back to `inferise_storage_node_create` — use
+/// `inferise_storage_node_url` for that.
+///
+/// - `handle`: The node whose address is wanted.
+/// - `length`: Set to the byte count, or null when the caller does not want it.
+/// - Returns: The decoded address, or null when the handle is null.
+export fn inferise_storage_node_absolute_string(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const text = node.absoluteString();
+    if (length) |out| out.* = text.len;
+    return text.ptr;
+}
+
+/// The node's scheme, borrowed for the node's lifetime. Never empty.
+///
+/// - `handle`: The node whose scheme is wanted.
+/// - `length`: Set to the byte count, or null when the caller does not want it.
+/// - Returns: The scheme text, or null when the handle is null.
+export fn inferise_storage_node_scheme(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const text = node.scheme().toString();
+    if (length) |out| out.* = text.len;
+    return text.ptr;
+}
+
+/// The node's authority, borrowed for the node's lifetime. Never empty — an
+/// address carrying none takes the default.
+///
+/// - `handle`: The node whose host is wanted.
+/// - `length`: Set to the byte count, or null when the caller does not want it.
+/// - Returns: The host text, or null when the handle is null.
+export fn inferise_storage_node_host(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const text = node.host();
+    if (length) |out| out.* = text.len;
+    return text.ptr;
+}
+
+/// The node's key within its container, decoded and without a leading slash.
+///
+/// - `handle`: The node whose path is wanted.
+/// - `length`: Set to the byte count, or null when the caller does not want it.
+/// - Returns: The path text, or null when the handle is null.
+export fn inferise_storage_node_path(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const text = node.path();
+    if (length) |out| out.* = text.len;
+    return text.ptr;
+}
+
+/// Whether the address denotes a directory rather than an asset.
+///
+/// - `handle`: The node to inspect.
+/// - Returns: Whether the address denotes a directory; false when the handle is null.
+export fn inferise_storage_node_is_directory(handle: ?*NodeHandle) bool {
+    const node = handle orelse return false;
+    return node.isDirectory();
+}
+
+/// The content type the address implies, borrowed for the node's lifetime.
+///
+/// - `handle`: The node to inspect.
+/// - `length`: Set to the byte count, or null when the caller does not want it.
+/// - Returns: The inferred type, or null when the handle is null.
+export fn inferise_storage_node_inferred_content_type(handle: ?*NodeHandle, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const text = node.inferredContentType();
+    if (length) |out| out.* = text.len;
+    return text.ptr;
+}
+
+/// Whether two handles address the same asset.
+///
+/// The comparison is the library's, not the caller's: two spellings of one
+/// address are equal here even though their texts differ.
+///
+/// - `left`: The first address.
+/// - `right`: The second address.
+/// - Returns: Whether both name the same asset; false when either handle is null.
+export fn inferise_storage_node_equals(left: ?*NodeHandle, right: ?*NodeHandle) bool {
+    const first = left orelse return false;
+    const second = right orelse return false;
+    return first.eql(second);
+}
+
+/// A hash of the address, agreeing with `inferise_storage_node_equals`.
+///
+/// - `handle`: The node to hash.
+/// - Returns: The hash, or zero when the handle is null.
+export fn inferise_storage_node_hash(handle: ?*NodeHandle) u64 {
+    const node = handle orelse return 0;
+    return node.hash();
+}
+
+/// Discard every asset held by the process-wide `memory://` store.
+///
+/// **For tests**, so a suite can start from a known state; nothing in ordinary
+/// use needs it. Does not touch sessions staged on live nodes, so a node with one
+/// open will revive its key when it commits — call this with no live nodes.
+///
+/// Independent of the library's initialisation state, like the other handle-free
+/// entry points.
+export fn inferise_storage_memory_reset() void {
+    mod.MemoryBackend.reset(Runtime.io());
+}
+
+// -----------------------------------------------------------------------------
+// The JSON format layer
+//
+// Documents rather than typed values: the Zig entries are generic over a Zig
+// type, which has no C spelling. A caller encodes its own values — Foundation's
+// `Codable`, on the Swift side — and this surface owns every rule above that:
+// sorted-key output, best-effort reads, and `set_key`'s refusal to write a
+// document it could not read. Reimplementing those in the consumer is what this
+// exists to stop.
+//
+// **Best-effort, unlike every other entry point here.** A missing, corrupt, or
+// unreadable document completes `ok` with a null `bytes` pointer rather than an
+// error code, so a caller substitutes its own default instead of branching on
+// failure.
+
+/// Read the whole document.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once; `bytes` is null when there is no usable
+///   document. Release it with `inferise_storage_free`.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_json_load(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.JsonFormat.loadData, .{}, Bridge.optionalBytes);
+    return .ok;
+}
+
+/// Store `json` as the whole document, atomically.
+///
+/// The text is normalised before it lands, so a document written here is
+/// byte-identical to one the Zig entries wrote, whatever encoder produced it.
+///
+/// - `handle`: The node the operation runs against.
+/// - `json`: The document to store; needs only to survive this call.
+/// - `length`: Byte count of `json`.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once; `present` reports whether it was stored.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_json_save(handle: ?*NodeHandle, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const data = json orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    const payload = call.context.adopt(data[0..length]) orelse {
+        call.abandon();
+        return .outOfMemory;
+    };
+    call.submit(mod.JsonFormat.saveData, .{payload}, Bridge.boolean);
+    return .ok;
+}
+
+/// Read one top-level key's value.
+///
+/// - `handle`: The node the operation runs against.
+/// - `key`: The top-level key to read; needs only to survive this call.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once; `bytes` is null when the key is absent.
+///   Release it with `inferise_storage_free`.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_json_get_key(handle: ?*NodeHandle, key: ?[*:0]const u8, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const name = key orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    const owned = call.context.adoptKey(std.mem.span(name)) orelse {
+        call.abandon();
+        return .outOfMemory;
+    };
+    call.submit(mod.JsonFormat.getKeyData, .{owned}, Bridge.optionalBytes);
+    return .ok;
+}
+
+/// Merge `json` in under `key`, leaving every sibling key untouched.
+///
+/// Refuses to write when the document could not be read: an absent or non-object
+/// asset resets, while a permission or resource failure reports `present` false
+/// and leaves the asset alone. Collapsing the two would drop every sibling on a
+/// failure that says nothing about them.
+///
+/// - `handle`: The node the operation runs against.
+/// - `key`: The top-level key to write; needs only to survive this call.
+/// - `json`: The key's new value; needs only to survive this call.
+/// - `length`: Byte count of `json`.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once; `present` reports whether it was written.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_json_set_key(handle: ?*NodeHandle, key: ?[*:0]const u8, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const name = key orelse return .invalidState;
+    const data = json orelse return .invalidState;
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    const owned_key = call.context.adoptKey(std.mem.span(name)) orelse {
+        call.abandon();
+        return .outOfMemory;
+    };
+    const payload = call.context.adopt(data[0..length]) orelse {
+        call.abandon();
+        return .outOfMemory;
+    };
+    call.submit(mod.JsonFormat.setKeyData, .{ owned_key, payload }, Bridge.boolean);
+    return .ok;
 }
 
 /// Copy the node's currently-known attributes into `out`.
@@ -426,7 +654,7 @@ export fn inferise_storage_node_attributes(handle: ?*NodeHandle, out: ?*Attribut
 export fn inferise_storage_read(handle: ?*NodeHandle, request: ?*const ReadRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
-    call.submit("read", .{parameters.range()}, Bridge.bytes);
+    call.submit(mod.Node.read, .{parameters.range()}, Bridge.bytes);
     return .ok;
 }
 /// Begin replacing an asset's contents, staged until `inferise_storage_save`.
@@ -451,7 +679,7 @@ export fn inferise_storage_open(handle: ?*NodeHandle, request: ?*const WriteRequ
     }
 
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
-    call.submit("open", .{}, Bridge.empty);
+    call.submit(mod.Node.open, .{}, Bridge.empty);
     return .ok;
 }
 
@@ -498,7 +726,7 @@ export fn inferise_storage_write(handle: ?*NodeHandle, request: ?*const WriteReq
         call.abandon();
         return .outOfMemory;
     };
-    call.submit("write", .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
+    call.submit(mod.Node.write, .{ payload, parameters.offset, parameters.writeLength() }, Bridge.empty);
     return .ok;
 }
 
@@ -516,7 +744,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
         call.abandon();
         return .outOfMemory;
     };
-    call.submit("append", .{payload}, Bridge.empty);
+    call.submit(mod.Node.append, .{payload}, Bridge.empty);
     return .ok;
 }
 
@@ -530,7 +758,7 @@ export fn inferise_storage_append(handle: ?*NodeHandle, request: ?*const WriteRe
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
-    call.submit("truncate", .{length}, Bridge.empty);
+    call.submit(mod.Node.truncate, .{length}, Bridge.empty);
     return .ok;
 }
 
@@ -548,7 +776,7 @@ export fn inferise_storage_truncate(handle: ?*NodeHandle, length: u64, options: 
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_save(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
-    call.submit("save", .{}, Bridge.empty);
+    call.submit(mod.Node.save, .{}, Bridge.empty);
     return .ok;
 }
 
@@ -561,7 +789,7 @@ export fn inferise_storage_save(handle: ?*NodeHandle, options: ?*const Options, 
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_remove(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
-    call.submit("remove", .{}, Bridge.empty);
+    call.submit(mod.Node.remove, .{}, Bridge.empty);
     return .ok;
 }
 
@@ -574,7 +802,26 @@ export fn inferise_storage_remove(handle: ?*NodeHandle, options: ?*const Options
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_exists(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
-    call.submit("exists", .{}, Bridge.boolean);
+    call.submit(mod.Node.exists, .{}, Bridge.boolean);
+    return .ok;
+}
+
+/// Report whether the asset is present but holds no bytes.
+///
+/// The question `exists` cannot answer: a zero-length asset exists, so a caller
+/// deciding whether there is anything to read needs this rather than that.
+/// Reports `notFound` when nothing is there, keeping "absent" and "empty"
+/// distinct. Populates the node's attributes on the way, since the size is what
+/// answers the question.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_is_empty(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.Node.isEmpty, .{}, Bridge.boolean);
     return .ok;
 }
 
@@ -587,7 +834,7 @@ export fn inferise_storage_exists(handle: ?*NodeHandle, options: ?*const Options
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_fetch_attributes(handle: ?*NodeHandle, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
-    call.submit("fetchAttributes", .{}, Bridge.empty);
+    call.submit(mod.Node.fetchAttributes, .{}, Bridge.empty);
     return .ok;
 }
 
@@ -612,7 +859,7 @@ export fn inferise_storage_stream(handle: ?*NodeHandle, request: ?*const ReadReq
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
 
     call.context.chunk = sink;
-    call.submit("streamTo", .{ &call.context.writer, parameters.range() }, Bridge.empty);
+    call.submit(mod.Node.streamTo, .{ &call.context.writer, parameters.range() }, Bridge.empty);
     return .ok;
 }
 
@@ -695,6 +942,9 @@ pub const ReadRequest = extern struct {
     options: ?*const Options = null,
 
     /// This request's range, in the byte layer's terms.
+    ///
+    /// C has no optional, so the header spells "to the end" as a flag; this is
+    /// where that convention is translated once rather than at each entry point.
     /// - Returns: The request's range.
     fn range(self: *const ReadRequest) mod.Range {
         return .{
@@ -717,6 +967,10 @@ pub const WriteRequest = extern struct {
     options: ?*const Options = null,
 
     /// The bytes this request carries.
+    ///
+    /// Rebuilds a slice from the pointer-and-length pair C has to pass separately,
+    /// and yields an empty slice for a null pointer so a bodyless call is ordinary
+    /// rather than a special case.
     /// - Returns: The bytes the request carries, empty when it carries none.
     fn slice(self: *const WriteRequest) []const u8 {
         const pointer = self.bytes orelse return &.{};
@@ -724,6 +978,9 @@ pub const WriteRequest = extern struct {
     }
 
     /// Convert this request's cap into the byte layer's terms.
+    ///
+    /// The write counterpart to `range`: an absent cap means "all of the buffer",
+    /// which the byte layer spells as a saturating sentinel rather than a flag.
     /// - Returns: The cap, saturating at `Range.unlimited` when unset.
     fn writeLength(self: *const WriteRequest) u64 {
         return if (self.has_limit) self.limit else mod.Range.unlimited;
@@ -754,10 +1011,10 @@ const Call = struct {
     /// shared for two calls to race over, and an override that persists is what lets
     /// a session span several calls.
     ///
-    /// - `method`: Name of the backend method to invoke.
-    /// - `extra`: Arguments beyond the receiver and the node.
+    /// - `operation`: The library function to invoke, taking the node first.
+    /// - `extra`: Arguments beyond the node.
     /// - `bridge`: Completion bridge matching this operation's result type.
-    fn submit(self: Self, comptime method: []const u8, extra: anytype, comptime bridge: anytype) void {
+    fn submit(self: Self, comptime operation: anytype, extra: anytype, comptime bridge: anytype) void {
         // Released only once the operation is in the group, which is the point from
         // which `node_async.deinit` can wait for it instead.
         defer releaseRuntime();
@@ -767,7 +1024,7 @@ const Call = struct {
         const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".params[1].type.?).error_union.payload;
         const completion: mod.Completion(Payload) = .{ .context = self.context, .function = bridge };
         self.current.node_async.submit(
-            @field(mod.Node, method),
+            operation,
             .{self.node} ++ extra,
             completion,
         );
@@ -817,6 +1074,10 @@ const BeginError = error{
 
 /// The code a C caller sees when a call could not be started.
 ///
+/// Separate from `ErrorCode.from` because these failures happen before an
+/// operation exists: nothing was submitted, so no completion will ever fire and
+/// the caller learns the outcome from the return value alone.
+///
 /// - `err`: Why the call could not be started.
 /// - Returns: The matching code.
 fn beginCode(err: BeginError) ErrorCode {
@@ -837,7 +1098,7 @@ fn beginCode(err: BeginError) ErrorCode {
 /// - `options`: Per-call overrides, or null to leave the backend as it is.
 fn applyOverrides(node: *NodeHandle, options: ?*const Options) mod.StorageError!void {
     const config = options orelse return;
-    const backend = &(node.backend orelse return);
+    const backend = &node.backend;
     switch (backend.*) {
         .container => |*container| {
             if (config.container_root) |root| try container.setRoot(std.mem.span(root));
@@ -863,9 +1124,9 @@ const CallContext = struct {
     /// Where streamed chunks go, when this call is a stream.
     chunk: ?Chunk = null,
     /// Buffer backing `writer`.
-    writer_buffer: [ChunkSink.buffer_size]u8 = undefined,
+    writer_buffer: [ChunkSink.buffer_size]u8,
     /// The sink handed to the byte layer for a streamed read.
-    writer: std.Io.Writer = undefined,
+    writer: std.Io.Writer,
     /// Owned copy of the caller's write payload.
     ///
     /// The operation runs after submission returns, so borrowing the caller's
@@ -874,8 +1135,16 @@ const CallContext = struct {
     /// rather than "valid until the callback", which is the difference between an
     /// API that is easy to use correctly and one that is not.
     payload: ?[]const u8 = null,
+    /// Owned copy of the caller's key, for the partial-document operations.
+    ///
+    /// A second buffer rather than a second use of `payload`: `setKey` carries
+    /// both a key and a value, and both have to outlive the submitting call.
+    key: ?[]const u8 = null,
 
     /// Allocate a context for one operation, or null when allocation fails.
+    ///
+    /// Heap-allocated because it must outlive the submitting call — the callback
+    /// runs later, on another thread, and unwraps this from an opaque pointer.
     ///
     /// - `completion`: Invoked exactly once when the operation finishes.
     /// - `user`: The caller's opaque context.
@@ -884,7 +1153,16 @@ const CallContext = struct {
     fn create(completion: Completion, user: ?*anyopaque, options: ?*const Options) ?*Self {
         const allocator = Runtime.allocator();
         const context = allocator.create(Self) catch return null;
-        context.* = .{ .allocator = allocator, .completion = completion, .user = user };
+        context.* = .{
+            .allocator = allocator,
+            .completion = completion,
+            .user = user,
+            // SAFETY: scratch the sink fills before anything reads it.
+            .writer_buffer = undefined,
+            // SAFETY: rebound on the next line, which is the first point at which
+            // the buffer it must borrow has a stable address.
+            .writer = undefined,
+        };
         context.writer = .{ .vtable = &ChunkSink.vtable, .buffer = &context.writer_buffer };
 
         // Overrides are not held here: `begin` writes them onto the node's own
@@ -895,6 +1173,10 @@ const CallContext = struct {
 
     /// Take an owned copy of the caller's write payload.
     ///
+    /// Copying is what makes the C contract "valid for the call" rather than
+    /// "valid until the callback": a scoped Swift buffer is gone the moment
+    /// submission returns.
+    ///
     /// - `bytes`: The bytes to copy.
     /// - Returns: The owned copy, or null when allocation fails.
     fn adopt(self: *Self, bytes: []const u8) ?[]const u8 {
@@ -903,14 +1185,34 @@ const CallContext = struct {
         return copy;
     }
 
+    /// Take an owned copy of the caller's key, or null when allocation fails.
+    ///
+    /// A second buffer beside `payload` because a partial write carries both a key
+    /// and a value, and both have to outlive the submitting call.
+    ///
+    /// - `text`: The key to copy.
+    /// - Returns: The owned copy, or null when allocation fails.
+    fn adoptKey(self: *Self, text: []const u8) ?[]const u8 {
+        const copy = self.allocator.dupe(u8, text) catch return null;
+        self.key = copy;
+        return copy;
+    }
+
     /// Free the context and everything it owns.
+    ///
+    /// The single release point for a call's allocations, so an operation that is
+    /// abandoned before submission leaks nothing that one which ran would not.
     fn release(self: *Self) void {
         const allocator = self.allocator;
         if (self.payload) |bytes| allocator.free(bytes);
+        if (self.key) |text| allocator.free(text);
         allocator.destroy(self);
     }
 
     /// Deliver `payload` and release the context.
+    ///
+    /// Ends the call in one step so the completion cannot fire twice and the
+    /// context cannot outlive it.
     ///
     /// - `payload`: The result to deliver.
     fn finish(self: *Self, payload: *const Result) void {
@@ -921,6 +1223,9 @@ const CallContext = struct {
     }
 
     /// Recover the context a completion was handed.
+    ///
+    /// The other half of passing this across C as an opaque pointer; keeping the
+    /// cast in one place stops each bridge restating it.
     ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - Returns: The context the completion was handed.
@@ -942,6 +1247,9 @@ const ChunkSink = struct {
     const vtable: std.Io.Writer.VTable = .{ .drain = Self.drain };
 
     /// Hand buffered and pending bytes to the chunk callback.
+    ///
+    /// The `Io.Writer` contract in terms C understands. It exists so the byte
+    /// layer can stream into a callback without knowing one is there.
     ///
     /// - `writer`: Where the bytes are written.
     /// - `data`: Buffers to write, in order.
@@ -982,6 +1290,9 @@ const Bridge = struct {
 
     /// Complete an operation that produced bytes.
     ///
+    /// The bridge for the one result type the caller must release, which is why
+    /// the buffer is handed over rather than copied.
+    ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - `result`: The operation's outcome.
     fn bytes(context: ?*anyopaque, result: mod.StorageError![]u8) void {
@@ -996,6 +1307,9 @@ const Bridge = struct {
     }
 
     /// Complete an operation that produced no value.
+    ///
+    /// Covers every mutation and, because a streamed read reports through it, is
+    /// also where buffered chunks are flushed before success is announced.
     ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - `result`: The operation's outcome.
@@ -1014,7 +1328,32 @@ const Bridge = struct {
         call_context.finish(&payload);
     }
 
+    /// Complete a best-effort operation that produced a document, or nothing.
+    ///
+    /// Absent is not an error here: the format layer resolves a missing, corrupt,
+    /// or unreadable document to null so a caller substitutes its own default.
+    /// The code is therefore always `ok`, and null bytes are the answer.
+    ///
+    /// - `context`: The caller's opaque context, passed back untouched.
+    /// - `result`: The operation's outcome.
+    fn optionalBytes(context: ?*anyopaque, result: mod.StorageError!?[]u8) void {
+        var payload: Result = .{ .code = .ok };
+        if (result) |value| {
+            if (value) |found| {
+                payload.bytes = found.ptr;
+                payload.length = found.len;
+                payload.present = true;
+            }
+        } else |err| {
+            payload.code = ErrorCode.from(err);
+        }
+        CallContext.unwrap(context).finish(&payload);
+    }
+
     /// Complete an operation that answered a question.
+    ///
+    /// Carries its answer in `present` rather than in `bytes`, so a C caller
+    /// never has to release anything to learn a yes or no.
     ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - `result`: The operation's outcome.
@@ -1029,6 +1368,10 @@ const Bridge = struct {
 
 /// Open a walk, honouring any per-call override.
 ///
+/// Split from the exported entry point so the failure paths can release the
+/// runtime exactly once, which an `errdefer` in a function returning a plain code
+/// could not do.
+///
 /// - `node`: The directory whose contents are walked.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - Returns: An open walk; the caller must close it.
@@ -1041,6 +1384,9 @@ fn openWalk(node: *NodeHandle, options: ?*const Options) mod.StorageError!Iterat
 
 /// Copy an optional C string.
 ///
+/// The process defaults have to outlive the `init` call that supplied them, and
+/// a C caller's string need not, so they are copied on the way in.
+///
 /// - `allocator`: Allocator to draw from.
 /// - `text`: The C string to copy, or null.
 /// - Returns: An owned copy, or null when `text` was null.
@@ -1050,6 +1396,9 @@ fn dupeOptional(allocator: std.mem.Allocator, text: ?[*:0]const u8) std.mem.Allo
 }
 
 /// Expose an attribute string to C, borrowed for the node's lifetime.
+///
+/// Attributes are stored as slices but C wants NUL termination; the setters
+/// allocate with a sentinel precisely so this can hand one back without copying.
 ///
 /// - `value`: The value to encode.
 /// - Returns: A NUL-terminated view of the attribute, or null when unset.
