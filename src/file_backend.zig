@@ -84,8 +84,12 @@ pub const FileBackend = struct {
     /// concurrent appends racing `staged.length` — landing on the same offset and
     /// losing an update — or one closing the temp file while the other writes to
     /// its descriptor, which lands in whatever file inherits that number next.
-    /// Serialising them is the semantics, not a workaround. `std.Io.RwLock` yields
-    /// the fiber rather than parking a thread, so a waiter costs nothing.
+    /// Serialising them is the semantics, not a workaround — not a claim that
+    /// waiting is cheap. `std.Io.RwLock` defers to the installed `Io`, and on
+    /// `std.Io.Threaded` a waiter parks a pool thread like any other blocking
+    /// wait. It is the `Io` lock rather than `std.Thread.RwLock` so that a
+    /// fiber- or io_uring-driven `Io` could avoid that, and because it is
+    /// cancellable.
     lock: std.Io.RwLock = .init,
     /// The replacement in progress, or null when no session is open.
     staged: ?StagedWrite = null,

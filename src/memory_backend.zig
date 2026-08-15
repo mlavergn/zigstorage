@@ -80,9 +80,14 @@ pub const MemoryBackend = struct {
     /// construction, which the concurrency contract needs.
     var store_allocator: std.mem.Allocator = std.heap.smp_allocator;
 
-    /// Guards `cache` and every backend's staged session. `std.Io.RwLock`, never
-    /// `std.Thread.RwLock` — the thread lock parks an OS thread and would stall a
-    /// fiber scheduler.
+    /// Guards `cache` and every backend's staged session.
+    ///
+    /// `std.Io.RwLock` rather than `std.Thread.RwLock`: the thread lock hardcodes
+    /// OS-thread parking and is not cancellable, so it would fix this as blocking
+    /// whatever `Io` a host installed. The `Io` lock defers to the implementation
+    /// — on `std.Io.Threaded` a waiter still parks a pool thread, which is what
+    /// makes the process-wide serialisation here a real cost rather than a free
+    /// one.
     var lock: std.Io.RwLock = .init;
 
     /// Stored assets, keyed by the owned canonical URL. Shared by every node in
