@@ -1,18 +1,26 @@
 const std = @import("std");
 const mod = @import("module.zig");
 
-/// The behavioural specification every backend must satisfy, executable.
+/// The behavioural specification the local backends must satisfy, executable.
 ///
 /// Generic over the backend type and run unchanged against each one, so a
 /// behavioural change has to hold everywhere rather than in whichever backend the
-/// author had in mind. This is the Zig counterpart of the Swift package's
-/// `StorageServiceConformance`, and per the port plan it is the *only* place the
-/// behavioural matrix lives — the Swift wrapper's tests cover the FFI boundary,
-/// not these semantics.
+/// author had in mind.
 ///
-/// It asserts only what every backend guarantees. In particular it never asserts
-/// that a write populates the node's attributes: memory does, disk deliberately
-/// does not, and attributes are therefore always checked through
+/// **`http://` is deliberately not enrolled.** A remote endpoint cannot satisfy
+/// this: it has no listing verb, no way to shrink an object to a chosen length,
+/// and its ranged writes depend on server support. Splitting these cases into a
+/// core every backend runs and an extended half only some do was rejected — it
+/// would buy coverage by making the specification conditional, which is the one
+/// thing it exists not to be. That backend gets focused tests of its own instead.
+///
+/// This is the Zig counterpart of the Swift package's `StorageServiceConformance`,
+/// and per the port plan it is the *only* place the behavioural matrix lives — the
+/// Swift wrapper's tests cover the FFI boundary, not these semantics.
+///
+/// It asserts only what every backend it binds guarantees. In particular it never
+/// asserts that a write populates the node's attributes: memory does, disk
+/// deliberately does not, and attributes are therefore always checked through
 /// `fetchAttributes`.
 pub const Conformance = struct {
     const Self = @This();
@@ -20,9 +28,15 @@ pub const Conformance = struct {
     /// Bytes used by the round-trip cases.
     const payload: []const u8 = "0123456789";
 
-    /// Run every case against `backend`. `prefix` is a URL prefix such that
-    /// `prefix ++ "/name"` addresses a writable asset, e.g. `memory://` or
-    /// `file:///tmp/somewhere`.
+    /// Runs every case in the specification against `backend`.
+    ///
+    /// This is the entry point a backend's own test file calls, and the only one: the
+    /// cases run in a fixed order and the first failure ends the run, so a report
+    /// names the earliest broken guarantee rather than all of them. The prefix must
+    /// address a location the backend can write to and that the caller is willing to
+    /// see assets appear beneath — the cases seed and remove their own, but they do
+    /// not clean up a directory they did not create. Fails with whatever the backend
+    /// or an assertion reported.
     ///
     /// - `Backend`: The backend type under test.
     /// - `backend`: The backend under test.
@@ -74,7 +88,11 @@ pub const Conformance = struct {
         try context.directoryAddressIsRejected();
     }
 
-    /// One backend under test, with the plumbing every case needs.
+    /// Binds the whole case set to one backend under test.
+    ///
+    /// Bundles the four things every case needs so a case body is the behaviour it
+    /// asserts and nothing else. Generic over the backend because the point of this
+    /// suite is that one set of cases binds all of them.
     ///
     /// - `Backend`: The backend type under test.
     /// - Returns: The case type bound to that backend.
@@ -87,7 +105,11 @@ pub const Conformance = struct {
             io: std.Io,
             prefix: []const u8,
 
-            /// Address `name` beneath the prefix. The caller deinits.
+            /// Addresses `name` beneath the case's prefix.
+            ///
+            /// Every case addresses an asset beneath a prefix the caller chose, so building
+            /// the address here is what lets the same case text run against a temp directory,
+            /// a memory key, or a bundle.
             ///
             /// - `name`: The asset's name within the case's prefix.
             /// - Returns: A node addressing it; the caller must deinit it.
@@ -97,12 +119,17 @@ pub const Conformance = struct {
                 return mod.Node.init(self.allocator, self.io, .{ .block = .empty }, url);
             }
 
-            /// Create `name` holding `bytes`, ready for a case to operate on.
+            /// Creates `name` holding `bytes`, ready for a case to operate on.
+            ///
+            /// Committed through a session, because that is the only way to store
+            /// something that does not exist yet — so a case asserting on existing
+            /// contents starts from the same path a caller would use. Fails if the
+            /// backend cannot store the asset, which aborts the case before it
+            /// asserts anything.
             ///
             /// - `name`: The asset's name within the case's prefix.
             /// - `bytes`: The contents to store.
-            /// - Returns: A node addressing the stored asset; the caller must
-            ///   deinit it.
+            /// - Returns: A node addressing it; the caller must deinit it.
             fn seed(self: Case, name: []const u8, bytes: []const u8) !mod.Node {
                 var asset = try self.node(name);
                 errdefer asset.deinit();
@@ -112,7 +139,10 @@ pub const Conformance = struct {
                 return asset;
             }
 
-            /// Stage `bytes` into `asset` a few at a time, then commit.
+            /// Stages `bytes` into `asset` a few at a time, then commits.
+            ///
+            /// Chunked deliberately: committing in one call would leave the incremental path
+            /// untested, and building a body a piece at a time is the reason sessions exist.
             ///
             /// - `asset`: The asset to replace.
             /// - `bytes`: The contents to stage.
@@ -132,7 +162,10 @@ pub const Conformance = struct {
                 try self.backend.save(self.io, asset);
             }
 
-            /// Read the whole asset.
+            /// Reads the whole asset.
+            ///
+            /// The unbounded read, named so a case asserting on contents does not have to
+            /// restate the range it does not care about.
             ///
             /// - `asset`: The asset to read.
             /// - Returns: Its bytes, owned by the caller.
@@ -140,7 +173,11 @@ pub const Conformance = struct {
                 return self.backend.read(self.io, asset, .all);
             }
 
-            /// Bytes a session commits come back byte-for-byte from `read`.
+            /// Asserts that bytes a session commits come back byte-for-byte from
+            /// `read`.
+            ///
+            /// The round trip everything else depends on. If a backend cannot return what it
+            /// was given, no other guarantee here means anything.
             fn createAndRead(self: Case) !void {
                 var asset = try self.seed("round-trip.bin", Self.payload);
                 defer asset.deinit();
@@ -150,7 +187,9 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings(Self.payload, bytes);
             }
 
-            /// A session over an existing asset substitutes the new contents.
+            /// Asserts that a session over an existing asset substitutes the new
+            /// contents.
+            ///
             /// There is no non-replacing mode: overwriting is unconditional, and a
             /// caller that must not clobber checks `exists` first.
             fn sessionReplacesExisting(self: Case) !void {
@@ -165,7 +204,10 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("second", bytes);
             }
 
-            /// A session streams: the contents never have to be held whole.
+            /// Asserts that a session can be built a chunk at a time.
+            ///
+            /// An asset larger than memory has to be storable, which is only true if the body
+            /// never has to exist whole on the way in.
             fn sessionStreamsInChunks(self: Case) !void {
                 var asset = try self.node("streamed.bin");
                 defer asset.deinit();
@@ -177,7 +219,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings(Self.payload, bytes);
             }
 
-            /// A streamed session replaces existing contents on the same terms.
+            /// Asserts that a streamed session replaces existing contents on the
+            /// same terms as a single-shot one.
+            ///
+            /// Chunked and single-shot commits have to be indistinguishable to a reader, or
+            /// the choice of how a body was built would leak into what is stored.
             fn streamedSessionReplacesExisting(self: Case) !void {
                 var asset = try self.seed("streamed-existing.bin", "first");
                 defer asset.deinit();
@@ -189,7 +235,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("second", bytes);
             }
 
-            /// Reading an asset that was never stored fails with `NotFound`.
+            /// Asserts that reading an asset that was never stored fails with
+            /// `NotFound`.
+            ///
+            /// Absent has to be distinguishable from empty. Answering with no bytes would
+            /// make a missing asset look like a stored one that happens to hold nothing.
             fn readMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("absent.bin");
                 defer asset.deinit();
@@ -200,8 +250,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// A ranged read hands back a zero-based slice, not one carrying the
-            /// source's indices.
+            /// Asserts that a ranged read hands back a zero-based slice.
+            ///
+            /// A slice is never handed back carrying the source's indices, so a
+            /// caller reading at an offset indexes the result from zero rather than
+            /// having to subtract the offset it asked for.
             fn readSliceIsRebased(self: Case) !void {
                 var asset = try self.seed("slice.bin", Self.payload);
                 defer asset.deinit();
@@ -216,7 +269,12 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("3456", bytes);
             }
 
-            /// A read starting past the end yields no bytes rather than failing.
+            /// Asserts that a read starting past the end yields no bytes rather
+            /// than failing.
+            ///
+            /// Reading beyond the end is a question with an answer — there is nothing there —
+            /// rather than a failure, so a caller walking an asset in slices stops naturally
+            /// instead of having to predict the end.
             fn readPastEndIsEmpty(self: Case) !void {
                 var asset = try self.seed("past-end.bin", Self.payload);
                 defer asset.deinit();
@@ -226,7 +284,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(0, bytes.len);
             }
 
-            /// `streamTo` writes the same bytes a ranged `read` would return.
+            /// Asserts that `streamTo` writes the same bytes a ranged `read` would
+            /// return.
+            ///
+            /// The two reads are one contract with two shapes. A caller choosing the streamed
+            /// one to bound memory must not be choosing different bytes.
             fn streamMatchesRead(self: Case) !void {
                 var asset = try self.seed("stream.bin", Self.payload);
                 defer asset.deinit();
@@ -240,8 +302,12 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("234", sink.written());
             }
 
-            /// Writing to an asset that does not exist fails with `NotFound` — a write
-            /// never creates.
+            /// Asserts that writing to an asset that does not exist fails with
+            /// `NotFound`.
+            ///
+            /// A write never creates. Collapsing the two would let a typo'd address
+            /// quietly become a brand-new asset instead of reporting that the one
+            /// the caller named is not there.
             fn writeRequiresExisting(self: Case) !void {
                 var asset = try self.node("write-missing.bin");
                 defer asset.deinit();
@@ -252,7 +318,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// A write within the asset replaces those bytes and leaves the rest alone.
+            /// Asserts that a write within the asset replaces those bytes and
+            /// leaves the rest alone.
+            ///
+            /// Editing part of a large asset must not rewrite the rest, which is the whole
+            /// reason the in-place mutations exist alongside sessions.
             fn writeOverwritesInPlace(self: Case) !void {
                 var asset = try self.seed("write-inplace.bin", Self.payload);
                 defer asset.deinit();
@@ -263,7 +333,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("0123AB6789", bytes);
             }
 
-            /// A write running past the end extends the asset rather than truncating at it.
+            /// Asserts that a write running past the end extends the asset rather
+            /// than truncating at it.
+            ///
+            /// A write that runs off the end extends rather than clipping, so a caller
+            /// appending at a known offset does not have to size the asset first.
             fn writeExtendsContiguously(self: Case) !void {
                 var asset = try self.seed("write-extend.bin", "0123");
                 defer asset.deinit();
@@ -274,7 +348,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("01ABCD", bytes);
             }
 
-            /// A write starting past the end fails rather than leaving a sparse hole.
+            /// Asserts that a write starting past the end fails rather than
+            /// leaving a sparse hole.
+            ///
+            /// Refusing is what keeps a hole from being created silently: the alternative is
+            /// an asset whose contents nobody wrote and whose size nobody intended.
             fn writeBeyondEndFails(self: Case) !void {
                 var asset = try self.seed("write-hole.bin", "0123");
                 defer asset.deinit();
@@ -286,7 +364,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// A length cap bounds how much of the buffer a write lays down.
+            /// Asserts that a length cap bounds how much of the buffer a write
+            /// lays down.
+            ///
+            /// The cap lets a caller lay down part of a buffer it already holds, without
+            /// slicing it first — so the cap has to bound the write rather than being advice.
             fn writeHonoursLengthCap(self: Case) !void {
                 var asset = try self.seed("write-cap.bin", Self.payload);
                 defer asset.deinit();
@@ -297,7 +379,10 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("AB23456789", bytes);
             }
 
-            /// Nothing a session stages is visible until it commits.
+            /// Asserts that nothing a session stages is visible until it commits.
+            ///
+            /// This is the guarantee that makes a session worth having: a reader sees the old
+            /// contents or the new ones, and a crash mid-build leaves the asset untouched.
             fn stagedContentsAreInvisibleUntilCommit(self: Case) !void {
                 var asset = try self.seed("invisible.bin", "before");
                 defer asset.deinit();
@@ -316,7 +401,10 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("after", after);
             }
 
-            /// Closing a session leaves the asset exactly as it was.
+            /// Asserts that closing a session leaves the asset exactly as it was.
+            ///
+            /// Abandoning a replacement is ordinary rather than exceptional, so the terminator
+            /// that does it must be incapable of touching the asset.
             fn closeDiscardsAStagedWrite(self: Case) !void {
                 var asset = try self.seed("aborted.bin", "kept");
                 defer asset.deinit();
@@ -330,7 +418,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("kept", bytes);
             }
 
-            /// A session starts empty rather than inheriting what is already there.
+            /// Asserts that a session starts empty rather than inheriting what is
+            /// already there.
+            ///
+            /// Inheriting the existing body would make every whole-asset write remember to
+            /// truncate first; editing what is there is what the in-place mutations are for.
             fn aSessionStartsEmpty(self: Case) !void {
                 var asset = try self.seed("fresh.bin", "previous");
                 defer asset.deinit();
@@ -344,7 +436,10 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("new", bytes);
             }
 
-            /// A session can replace an asset that does not exist yet.
+            /// Asserts that a session can replace an asset that does not exist yet.
+            ///
+            /// There is no `create`, so a session is the only way to store something new —
+            /// which means it cannot require the asset to exist already.
             fn aSessionCreatesWhatIsAbsent(self: Case) !void {
                 var asset = try self.node("brand-new.bin");
                 defer asset.deinit();
@@ -357,7 +452,11 @@ pub const Conformance = struct {
                 try std.testing.expect(try self.backend.exists(self.io, &asset));
             }
 
-            /// `isOpen` reports the session, and both terminators end it.
+            /// Asserts that `isOpen` reports the session and that both terminators
+            /// end it.
+            ///
+            /// A caller needs to know whether it opened one, and both terminators have to end
+            /// it — a `close` that left the flag set would wedge the node against reopening.
             fn isOpenTracksTheSession(self: Case) !void {
                 var asset = try self.node("is-open.bin");
                 defer asset.deinit();
@@ -377,7 +476,11 @@ pub const Conformance = struct {
                 try std.testing.expect(!self.backend.isOpen());
             }
 
-            /// Opening a second session fails rather than discarding the first.
+            /// Asserts that opening a second session fails rather than discarding
+            /// the first.
+            ///
+            /// Failing is what protects the first session's staged bytes. Silently replacing
+            /// it would discard work the caller never withdrew.
             fn aSecondSessionIsRejected(self: Case) !void {
                 var asset = try self.seed("double-open.bin", "kept");
                 defer asset.deinit();
@@ -399,10 +502,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("staged", bytes);
             }
 
-            /// A committed session that staged nothing leaves a real, zero-length
-            /// asset — present, readable, and empty.
+            /// Asserts that a committed session that staged nothing leaves a real,
+            /// zero-length asset.
             ///
-            /// What `Node.isEmpty` rests on: absence and emptiness stay distinct,
+            /// The asset is present, readable, and empty — which is what
+            /// `Node.isEmpty` rests on: absence and emptiness stay distinct,
             /// so a caller asking whether there is anything to read gets a different
             /// answer from one asking whether the asset is there at all.
             fn anEmptyAssetIsDistinctFromAMissingOne(self: Case) !void {
@@ -430,7 +534,8 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(0, bytes.len);
             }
 
-            /// In-place mutations compose on top of a committed session.
+            /// Asserts that the in-place mutations compose on top of a committed
+            /// session.
             ///
             /// A session lays down the whole body; `write`, `append`, and `truncate`
             /// then edit what it committed, which is the division of labour between
@@ -452,10 +557,14 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("AB2345", bytes);
             }
 
-            /// A standalone `save` succeeds on every backend and leaves the asset
-            /// byte-for-byte unchanged. It is a durability barrier, not a write:
-            /// `file://` and `container://` flush the target, while `memory://`
-            /// and `bundle://` have nothing to flush and succeed without acting.
+            /// Asserts that a standalone `save` leaves the asset byte-for-byte
+            /// unchanged.
+            ///
+            /// `save` is a durability barrier rather than a write: `file://` and
+            /// `container://` flush the target, while `memory://` and `bundle://`
+            /// have nothing to flush and succeed without acting. It has to succeed
+            /// on all four, so a caller iterating mixed schemes never special-cases
+            /// the two that cannot hold a pending write.
             fn saveLeavesContentsUnchanged(self: Case) !void {
                 var asset = try self.seed("sync-barrier.bin", Self.payload);
                 defer asset.deinit();
@@ -476,7 +585,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings(Self.payload ++ "xy", after);
             }
 
-            /// Appending to an asset that does not exist fails with `NotFound`.
+            /// Asserts that appending to an asset that does not exist fails with
+            /// `NotFound`.
+            ///
+            /// Append extends what is there; it is not a way to create. Collapsing the two
+            /// would hide a typo'd address as a brand-new asset.
             fn appendRequiresExisting(self: Case) !void {
                 var asset = try self.node("append-missing.bin");
                 defer asset.deinit();
@@ -487,7 +600,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// An append adds to the end and preserves what was already there.
+            /// Asserts that an append adds to the end and preserves what was
+            /// already there.
+            ///
+            /// Extending without disturbing what precedes it is the whole contract, and the
+            /// one a caller building a log depends on.
             fn appendExtends(self: Case) !void {
                 var asset = try self.seed("append.bin", "abc");
                 defer asset.deinit();
@@ -498,7 +615,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("abcdef", bytes);
             }
 
-            /// Truncating to a smaller length discards the bytes beyond it.
+            /// Asserts that truncating to a smaller length discards the bytes
+            /// beyond it.
+            ///
+            /// The only way to make an asset smaller without rewriting it, which neither a
+            /// session nor a write can express.
             fn truncateShrinks(self: Case) !void {
                 var asset = try self.seed("truncate.bin", Self.payload);
                 defer asset.deinit();
@@ -509,8 +630,10 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("0123", bytes);
             }
 
-            /// Truncating to a length at or past the size is a no-op, never a
-            /// zero-extension.
+            /// Asserts that truncating to a length at or past the size is a no-op.
+            ///
+            /// Truncation is shrink-only, never a zero-extension, so a caller
+            /// capping an asset it has not measured cannot accidentally grow it.
             fn truncateNeverExtends(self: Case) !void {
                 var asset = try self.seed("truncate-noop.bin", "abc");
                 defer asset.deinit();
@@ -523,7 +646,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqualStrings("abc", bytes);
             }
 
-            /// Truncating an asset that does not exist fails with `NotFound`.
+            /// Asserts that truncating an asset that does not exist fails with
+            /// `NotFound`.
+            ///
+            /// Shrinking something absent is a caller error, not a way to create an empty
+            /// asset — the same reasoning as `append`.
             fn truncateRequiresExisting(self: Case) !void {
                 var asset = try self.node("truncate-missing.bin");
                 defer asset.deinit();
@@ -534,7 +661,10 @@ pub const Conformance = struct {
                 );
             }
 
-            /// A removed asset is no longer readable.
+            /// Asserts that a removed asset is no longer readable.
+            ///
+            /// Deletion has to be observable through the ordinary read path, or a caller
+            /// cannot tell a removal from a failure that quietly did nothing.
             fn removeDeletes(self: Case) !void {
                 var asset = try self.seed("remove.bin", "gone");
                 defer asset.deinit();
@@ -546,7 +676,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// Removing an asset that does not exist fails with `NotFound`.
+            /// Asserts that removing an asset that does not exist fails with
+            /// `NotFound`.
+            ///
+            /// Failing tells a caller deleting something it believed existed that it did not;
+            /// succeeding quietly would hide the disagreement.
             fn removeMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("remove-missing.bin");
                 defer asset.deinit();
@@ -557,7 +691,11 @@ pub const Conformance = struct {
                 );
             }
 
-            /// `exists` distinguishes a stored asset from one that was never stored.
+            /// Asserts that `exists` distinguishes a stored asset from one that
+            /// was never stored.
+            ///
+            /// Presence without moving bytes, so a caller can ask cheaply — and a wrong answer
+            /// here sends it down the wrong branch before any error could surface.
             fn existsReportsPresence(self: Case) !void {
                 var absent = try self.node("exists-absent.bin");
                 defer absent.deinit();
@@ -568,7 +706,11 @@ pub const Conformance = struct {
                 try std.testing.expect(try self.backend.exists(self.io, &present));
             }
 
-            /// `fetchAttributes` fills in the size and modification time in place.
+            /// Asserts that `fetchAttributes` fills in the size and modification
+            /// time in place.
+            ///
+            /// Size and timestamps without reading the body, which is the entire reason to ask
+            /// rather than read.
             fn fetchAttributesPopulatesSize(self: Case) !void {
                 var asset = try self.seed("attrs.bin", Self.payload);
                 defer asset.deinit();
@@ -581,7 +723,11 @@ pub const Conformance = struct {
                 try std.testing.expect(asset.modified != null);
             }
 
-            /// Fetching attributes for an asset that does not exist fails with `NotFound`.
+            /// Asserts that fetching attributes for an absent asset fails with
+            /// `NotFound`.
+            ///
+            /// Attributes for something absent are not empty attributes; reporting zeroes
+            /// would make a missing asset look like an empty one.
             fn fetchAttributesMissingIsNotFound(self: Case) !void {
                 var asset = try self.node("attrs-missing.bin");
                 defer asset.deinit();
@@ -592,7 +738,10 @@ pub const Conformance = struct {
                 );
             }
 
-            /// Enumeration is recursive: it yields nested assets, not just direct children.
+            /// Asserts that enumeration is recursive rather than one level deep.
+            ///
+            /// Directories are a real hierarchy on disk and implicit prefixes in memory, so a
+            /// walk that stopped at direct children would mean different things per backend.
             fn enumerateFindsAssetsUnderPrefix(self: Case) !void {
                 var first = try self.seed("walk/one.bin", "1");
                 defer first.deinit();
@@ -615,8 +764,11 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(2, seen);
             }
 
-            /// Enumeration matches on the path separator, so a sibling sharing a name
-            /// prefix is not treated as being inside the directory.
+            /// Asserts that enumeration matches on the path separator.
+            ///
+            /// A sibling sharing a name prefix with the directory — `pre.bin`
+            /// alongside `pre/` — is not treated as being inside it, so a walk
+            /// cannot yield an address the caller never asked about.
             fn enumerateDoesNotMatchSiblingNamePrefix(self: Case) !void {
                 var inside = try self.seed("pre/inside.bin", "in");
                 defer inside.deinit();
@@ -639,8 +791,13 @@ pub const Conformance = struct {
                 try std.testing.expectEqual(1, seen);
             }
 
-            /// An address ending in a separator names a directory and is rejected by the
+            /// Asserts that an address ending in a separator is rejected by the
             /// asset operations.
+            ///
+            /// A trailing separator names a directory, and a directory holds no
+            /// bytes, so the byte operations report `NotADirectory` rather than
+            /// inventing contents for it. This is the guarantee `isDirectory` is
+            /// load-bearing for on the four local backends.
             fn directoryAddressIsRejected(self: Case) !void {
                 var directory = try self.node("a-directory/");
                 defer directory.deinit();

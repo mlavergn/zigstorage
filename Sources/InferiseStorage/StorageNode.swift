@@ -78,9 +78,15 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         self.absoluteString
     }
 
-    /// Address `url`. Throws when the URL carries a malformed percent escape.
+    /// Addresses `url`, activating the core if it is not already running.
     ///
-    /// The address is canonicalised, so `self.url` may differ from `url`.
+    /// The address is canonicalised rather than kept verbatim, so `self.url` may differ
+    /// from `url` — that canonical spelling, not the caller's, is the one to store and
+    /// pass back. Identity comes from the core rather than from Foundation, so two
+    /// spellings of one address are one node. Throws `.invalidURL` when the URL cannot
+    /// be represented: a malformed percent escape, userinfo, a fragment, or a port or
+    /// query on a local scheme.
+    ///
     /// - Parameter url: The URL to address.
     public init(_ url: URL) throws(StorageError) {
         StorageRuntimeService.activate()
@@ -116,7 +122,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         inferise_storage_node_equals(lhs.handle, rhs.handle)
     }
 
-    /// Hash of the identity, from the core, so it agrees with `==`.
+    /// Hashes the identity through the core, so it agrees with `==`.
     ///
     /// Forwarded rather than computed here, so a `Set` or dictionary key can never
     /// disagree with the library about which addresses are the same.
@@ -125,7 +131,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         hasher.combine(inferise_storage_node_hash(self.handle))
     }
 
-    /// Read up to `length` bytes from `offset` (defaults: the whole asset).
+    /// Reads up to `length` bytes from `offset` (defaults: the whole asset).
     ///
     /// The read that materialises. Use `stream()` for a body you will not hold.
     /// - Parameters:
@@ -136,7 +142,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.read(self, offset: offset, length: length, options: .none)
     }
 
-    /// Stream up to `length` bytes from `offset`.
+    /// Streams up to `length` bytes from `offset`.
     ///
     /// The asset is never held whole. The transfer cannot observe a session commit
     /// half-applied — it yields the contents from before the commit or the ones
@@ -150,7 +156,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         StorageStreamService.stream(self, offset: offset, length: length, options: .none)
     }
 
-    /// Begin replacing this asset's contents, staged until `save()`.
+    /// Begins replacing this asset's contents, staged until `save()`.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there, and the asset need not exist. `write` and `append` build
@@ -165,7 +171,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.open(self, options: .none)
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// The counterpart to `save()`, and not an error path: closing a session a
     /// caller decided not to keep is ordinary. Whatever was staged is discarded —
@@ -185,7 +191,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         StorageOperationService.isOpen(self)
     }
 
-    /// Replace this asset's whole body with `data`, atomically.
+    /// Replaces this asset's whole body with `data`, atomically.
     ///
     /// A reader sees the previous contents or the new ones and never a partial
     /// asset. The asset need not already exist, and is left untouched if the
@@ -203,7 +209,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         }
     }
 
-    /// Replace this asset's whole body with everything `stream` yields, atomically.
+    /// Replaces this asset's whole body with everything `stream` yields, atomically.
     ///
     /// Each chunk is appended as it arrives, so the body is never held whole — an
     /// asset larger than memory can be stored this way. Nothing is visible to a
@@ -226,8 +232,14 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         }
     }
 
-    /// Overwrite up to `length` bytes at `offset`. The asset must exist and
-    /// `offset` must be within it.
+    /// Overwrites up to `length` bytes at `offset`.
+    ///
+    /// The asset must exist and `offset` must be within it: a write never creates, and
+    /// one starting past the end throws rather than leaving a sparse hole. Edits in
+    /// place, so it is neither atomic nor durable on its own — another reader can
+    /// observe it part-way, and `save()` is what makes it survive a crash. Inside a
+    /// session opened with `open()` the same call builds the staged contents instead.
+    ///
     /// - Parameters:
     ///   - data: The bytes to lay down.
     ///   - offset: Byte offset to start at.
@@ -236,7 +248,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.write(self, data: data, offset: offset, length: length, options: .none)
     }
 
-    /// Drain `stream` and overwrite up to `length` bytes at `offset`.
+    /// Drains `stream` and overwrites up to `length` bytes at `offset`.
     ///
     /// Exists because an in-place write needs the bytes in hand; the streamed body
     /// is collected first, so this holds it whole.
@@ -249,7 +261,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.write(self, data: drained, offset: offset, length: length, options: .none)
     }
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// Extends without reading what is already stored, and inside a session it is how
     /// a body is built a piece at a time.
@@ -259,7 +271,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.append(self, data: data, options: .none)
     }
 
-    /// Drain `stream` and append it to an asset that must already exist.
+    /// Drains `stream` and appends it to an asset that must already exist.
     ///
     /// Holds the body whole, unlike `replace(stream:)`, which appends each chunk as
     /// it arrives — prefer that one for a large source.
@@ -270,17 +282,19 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.append(self, data: drained, options: .none)
     }
 
-    /// Shrink the asset to at most `length` bytes. Never extends.
+    /// Shrinks the asset to at most `length` bytes.
     ///
     /// The only way to make an asset smaller without rewriting it, which neither a
-    /// session nor `write` can express.
+    /// session nor `write` can express. Shrink-only: a length at or past the current
+    /// size is a no-op rather than a zero-extension. Throws `.unsupported` on
+    /// `bundle://`, and on `http://` for a non-zero length.
     /// - Parameters:
     ///   - length: The size to shrink to.
     public func truncate(length: Int64) async throws(StorageError) {
         try await StorageOperationService.truncate(self, length: length, options: .none)
     }
 
-    /// Stream every asset under this address, recursively.
+    /// Streams every asset under this address, recursively.
     ///
     /// Pages rather than one array, because a disk walk recurses and the result has
     /// no bound.
@@ -289,7 +303,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         StorageEnumerationService.stream(self, options: .none)
     }
 
-    /// Populate this node's attributes in place.
+    /// Populates this node's attributes in place.
     ///
     /// Size, type, and timestamps without reading the bytes. In place rather than
     /// returning a value, because this type is a reference and callers hold it.
@@ -297,7 +311,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.fetchAttributes(self, options: .none)
     }
 
-    /// Delete the asset, failing if it is not there.
+    /// Deletes the asset, failing if it is not there.
     ///
     /// Failing rather than succeeding silently tells a caller deleting something it
     /// believed existed that it did not.
@@ -305,7 +319,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.remove(self, options: .none)
     }
 
-    /// Commit a staged replacement, or make this asset durable when none is staged.
+    /// Commits a staged replacement, or makes this asset durable when none is staged.
     ///
     /// With a session open this is the commit point: the staged contents are made
     /// durable and swapped in atomically, so a reader sees the previous contents or
@@ -320,7 +334,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.save(self, options: .none)
     }
 
-    /// Whether anything exists at this address.
+    /// Reports whether anything exists at this address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so use `isEmpty()`
     /// to ask whether there is anything to read.
@@ -329,7 +343,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.exists(self, options: .none)
     }
 
-    /// Whether the asset is present but holds no bytes.
+    /// Reports whether the asset is present but holds no bytes.
     ///
     /// The question `exists()` cannot answer: a zero-length asset exists, so a
     /// caller deciding whether there is anything to read needs this rather than
@@ -343,7 +357,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.isEmpty(self, options: .none)
     }
 
-    /// Copy a borrowed string out of the core.
+    /// Copies a borrowed string out of the core.
     ///
     /// Every address accessor returns a pointer into the node, valid until the node
     /// is freed; this copies at each call rather than caching, because a cache is
@@ -362,7 +376,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         return String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
     }
 
-    /// Copy the core's current attribute view onto this instance.
+    /// Copies the core's current attribute view onto this instance.
     ///
     /// The attributes live on the Zig node; this is what makes them visible on the
     /// Swift one after an operation that populates them.

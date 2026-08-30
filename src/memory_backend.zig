@@ -30,7 +30,7 @@ const MemoryEntry = struct {
     /// Last-modified time, Unix seconds.
     modified: i64,
 
-    /// Release the entry's bytes and attribute strings.
+    /// Releases the entry's bytes and attribute strings.
     ///
     /// Takes the allocator rather than holding one: an entry is owned by the map,
     /// so the map is what knows where its memory came from.
@@ -105,7 +105,7 @@ pub const MemoryBackend = struct {
     /// race the buffer's length against its capacity and write past the allocation.
     staged: ?std.ArrayList(u8) = null,
 
-    /// A backend over the shared assets.
+    /// Creates a backend over the process-wide store.
     ///
     /// Takes the node's allocator for results the caller frees; everything the map
     /// keeps comes from the static allocator instead, because it outlives the
@@ -117,7 +117,7 @@ pub const MemoryBackend = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Discard every stored asset.
+    /// Discards every stored asset.
     ///
     /// **For tests**, so a suite can start from a known state; nothing in ordinary
     /// use needs it. The assets are shared by every `memory://` node in the process,
@@ -132,15 +132,19 @@ pub const MemoryBackend = struct {
         Self.clear();
     }
 
-    /// Discard any staged replacement. The stored assets are shared and outlive
-    /// this backend, so nothing else is released here.
+    /// Discards any staged replacement.
+    ///
+    /// The stored assets are shared by every `memory://` node in the process and
+    /// outlive this backend, so nothing else is released here — dropping a backend
+    /// never removes an asset. A staged replacement is discarded rather than
+    /// committed, since it was never promised to anyone.
     pub fn deinit(self: *Self) void {
         // Unlocked, unlike `close`: the backend is being destroyed, so anything
         // still holding a reference is a caller error no lock could rescue.
         self.discard();
     }
 
-    /// Begin a replacement of `node`, staged until `save` commits it.
+    /// Begins a replacement of `node`, staged until `save` commits it.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there. Nothing is visible to a reader until `save` commits it, and
@@ -161,7 +165,7 @@ pub const MemoryBackend = struct {
         self.staged = .empty;
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// Whatever was staged is discarded; nothing here can overwrite the asset. Does
     /// nothing when no session is open, so it is safe to call unconditionally.
@@ -177,7 +181,7 @@ pub const MemoryBackend = struct {
         self.discard();
     }
 
-    /// Whether a replacement is staged and awaiting `save`.
+    /// Reports whether a replacement is staged and awaiting `save`.
     ///
     /// Advisory: unlocked, and stale the moment it returns even if it were not,
     /// since another operation may commit or discard the session immediately after.
@@ -187,8 +191,15 @@ pub const MemoryBackend = struct {
         return self.staged != null;
     }
 
-    /// Read up to `range` bytes. The result is zero-based regardless of `range`,
-    /// and is owned by the caller.
+    /// Reads up to `range` bytes of the stored asset.
+    ///
+    /// The result is zero-based regardless of `range` and is owned by the caller. A
+    /// range running past the end yields what is there rather than failing, and one
+    /// starting at or past the end yields no bytes. While a session is open this still
+    /// returns the previously committed contents. Fails with `NotFound` when nothing
+    /// is stored at the address, and with `NotADirectory` on an address ending in a
+    /// separator. Taken under the store's read lock, so it serialises against every
+    /// `memory://` write in the process.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to read.
@@ -207,7 +218,7 @@ pub const MemoryBackend = struct {
         return self.allocator.dupe(u8, entry.data.items[start..][0..count]);
     }
 
-    /// Write up to `range` bytes into `writer`, without materialising a copy.
+    /// Writes up to `range` bytes into `writer`, without materialising a copy.
     ///
     /// Runs under the read lock for the whole transfer, so unlike the disk
     /// backend nothing can change the asset underneath it.
@@ -235,8 +246,13 @@ pub const MemoryBackend = struct {
         };
     }
 
-    /// Overwrite bytes at `offset`, extending the asset if the write runs past the
-    /// end. The asset must exist, and the offset must be within it.
+    /// Overwrites bytes at `offset`, extending the asset if the write runs past it.
+    ///
+    /// The asset must exist and the offset must be within it: a write never creates,
+    /// and one starting past the end fails rather than leaving a hole. Refreshes the
+    /// stored size, etag, and modification time, and copies them onto the node — which
+    /// `file://` deliberately does not do, so a caller reads attributes through
+    /// `fetchAttributes` rather than relying on either. Takes the store's write lock.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to overwrite.
@@ -282,10 +298,10 @@ pub const MemoryBackend = struct {
             try entry.data.resize(Self.store_allocator, end);
         }
         @memcpy(entry.data.items[start..end], bytes[0..count]);
-        try self.refresh(now, node, entry);
+        try Self.refresh(now, node, entry);
     }
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// Inside a session this is how a body is built without ever holding it whole;
     /// outside one it extends what is stored.
@@ -308,11 +324,16 @@ pub const MemoryBackend = struct {
 
         const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         try entry.data.appendSlice(Self.store_allocator, bytes);
-        try self.refresh(now, node, entry);
+        try Self.refresh(now, node, entry);
     }
 
-    /// Shrink an asset to at most `length` bytes. Never extends: a length at or
-    /// past the current size is a no-op.
+    /// Shrinks an asset to at most `length` bytes.
+    ///
+    /// Truncation is shrink-only: a length at or past the current size is a no-op
+    /// rather than a zero-extension. Fails with `NotFound` when nothing is stored at
+    /// the address, and with `NotADirectory` on an address ending in a separator.
+    /// Takes the store's write lock, so it serialises against every other
+    /// `memory://` operation in the process.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
@@ -334,10 +355,10 @@ pub const MemoryBackend = struct {
         const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
         const target = mod.Range.cap(length, entry.data.items.len);
         entry.data.shrinkRetainingCapacity(target);
-        try self.refresh(now, node, entry);
+        try Self.refresh(now, node, entry);
     }
 
-    /// Commit a staged replacement, or do nothing when none is staged.
+    /// Commits a staged replacement, or does nothing when none is staged.
     ///
     /// With a session open this is the commit point: the staged contents replace the
     /// asset in one step, so a reader sees the previous contents or the new ones and
@@ -373,14 +394,14 @@ pub const MemoryBackend = struct {
             existing.data.deinit(Self.store_allocator);
             existing.data = staged;
             staged = .empty;
-            return self.refresh(now, node, existing);
+            return Self.refresh(now, node, existing);
         }
         const owned = staged;
         staged = .empty;
-        try self.insert(now, node, owned);
+        try Self.insert(now, node, owned);
     }
 
-    /// Open a walk over every asset stored beneath the address.
+    /// Opens a walk over every asset stored beneath the address.
     ///
     /// Snapshots the matching keys under the lock and walks the copy, so a caller
     /// that abandons the walk cannot stall every other writer in the process.
@@ -415,8 +436,13 @@ pub const MemoryBackend = struct {
         } };
     }
 
-    /// Copy the stored attributes onto the node. An implicit directory exists but
-    /// has no attributes of its own.
+    /// Copies the stored attributes onto the node.
+    ///
+    /// Size, type, and timestamps without copying the body. An implicit directory —
+    /// one that exists only as a shared prefix of stored keys — has no attributes of
+    /// its own, so nothing is written for it. Fails with `NotFound` when nothing is
+    /// stored at the address, which keeps absent distinguishable from empty. Any
+    /// previously read attribute string on the node is invalidated.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
@@ -425,7 +451,7 @@ pub const MemoryBackend = struct {
         defer Self.lock.unlockShared(io);
 
         if (Self.cache.getPtr(node.urlString())) |entry| {
-            return self.populate(node, entry);
+            return Self.populate(node, entry);
         }
 
         // Only a miss needs the implicit-directory scan, so neither the allocation
@@ -436,7 +462,7 @@ pub const MemoryBackend = struct {
         return mod.StorageError.NotFound;
     }
 
-    /// Delete an asset, failing if it is not there.
+    /// Deletes an asset, failing if it is not there.
     ///
     /// The only way the store ever shrinks: it never evicts, so a process that
     /// writes without removing grows to exit.
@@ -456,7 +482,7 @@ pub const MemoryBackend = struct {
         entry.deinit(Self.store_allocator);
     }
 
-    /// Whether an asset or an implicit-prefix directory exists at the address.
+    /// Reports whether an asset or an implicit-prefix directory exists at the address.
     ///
     /// Directories are prefixes rather than entries here, so one exists exactly
     /// when something is stored beneath it — which is why the scan is needed at
@@ -478,8 +504,11 @@ pub const MemoryBackend = struct {
         return Self.hasPrefixLocked(prefix);
     }
 
-    /// Release every stored asset. Called with the write lock held, or from a
-    /// teardown where there is nothing left to contend with.
+    /// Releases every stored asset.
+    ///
+    /// Frees both the keys and the entries behind them, so every slice any node read
+    /// out of the store is invalidated. Must be called with the write lock held, or
+    /// from a teardown where there is nothing left to contend with.
     fn clear() void {
         var entries = Self.cache.iterator();
         while (entries.next()) |entry| {
@@ -489,14 +518,17 @@ pub const MemoryBackend = struct {
         Self.cache.clearAndFree(Self.store_allocator);
     }
 
-    /// End any open session, discarding whatever it staged. Called with the write
-    /// lock held, or from `deinit` where there is nothing left to contend with.
+    /// Ends any open session, discarding whatever it staged.
+    ///
+    /// The stored asset is left exactly as it was — nothing here can publish a staged
+    /// replacement. Does nothing when no session is open. Must be called with the
+    /// write lock held, or from `deinit` where there is nothing left to contend with.
     fn discard(self: *Self) void {
         if (self.staged) |*staged| staged.deinit(Self.store_allocator);
         self.staged = null;
     }
 
-    /// Take the write lock, mapping cancellation onto the storage error set.
+    /// Takes the write lock, mapping cancellation onto the storage error set.
     ///
     /// Cancellation is not a storage failure, but every caller in this file
     /// reports the library's error set, so it is translated once here.
@@ -506,7 +538,7 @@ pub const MemoryBackend = struct {
         Self.lock.lock(io) catch return mod.StorageError.Cancelled;
     }
 
-    /// Take the read lock, mapping cancellation onto the storage error set.
+    /// Takes the read lock, mapping cancellation onto the storage error set.
     ///
     /// The shared counterpart to `lockExclusive`, so concurrent readers never
     /// serialise against each other.
@@ -516,16 +548,15 @@ pub const MemoryBackend = struct {
         Self.lock.lockShared(io) catch return mod.StorageError.Cancelled;
     }
 
-    /// Store a new entry, taking ownership of `data`.
+    /// Stores a new entry, taking ownership of `data`.
     ///
     /// Ownership transfers only if this succeeds; on any failure `data` is released
     /// here and nothing reaches the store.
     ///
-    /// - `now`: Wall-clock time in nanoseconds, read before the lock was taken.
-    ///   Stamps the entry and, rendered as decimal, becomes its etag.
+    /// - `now`: Wall-clock nanoseconds; stamps the entry and becomes its etag.
     /// - `node`: The asset being stored, whose attributes are filled in.
     /// - `data`: The contents to take ownership of.
-    fn insert(self: *Self, now: i96, node: *mod.Node, data: std.ArrayList(u8)) mod.StorageError!void {
+    fn insert(now: i96, node: *mod.Node, data: std.ArrayList(u8)) mod.StorageError!void {
         var owned = data;
         errdefer owned.deinit(Self.store_allocator);
 
@@ -553,37 +584,38 @@ pub const MemoryBackend = struct {
         // Filled from the entry before it is stored, so that the insert is the last
         // step that can fail. Populating afterwards would leave a failure unable to
         // unwind: the errdefers above would release memory the store now points at.
-        try self.populate(node, &entry);
+        try Self.populate(node, &entry);
         try Self.cache.put(Self.store_allocator, key, entry);
     }
 
-    /// Refresh size, etag, and modification time after a mutation, then copy the
-    /// attributes onto the node. Called with the write lock held.
+    /// Refreshes an entry's attributes after a mutation and copies them onto the node.
+    ///
+    /// Restamps size, etag, and modification time, so the etag changes on every
+    /// mutation and a caller watching one entry can tell it moved. Must be called with
+    /// the write lock held.
     ///
     /// Takes the time rather than reading it, because the caller holds the lock and
     /// the clock is reached through `Io`.
     ///
-    /// - `now`: Wall-clock time in nanoseconds, read before the lock was taken.
-    ///   Stamps the entry and, rendered as decimal, becomes its etag.
+    /// - `now`: Wall-clock nanoseconds; stamps the entry and becomes its etag.
     /// - `node`: The asset whose attributes are refreshed.
     /// - `entry`: The stored entry to copy from.
-    fn refresh(self: *Self, now: i96, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
+    fn refresh(now: i96, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
         const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
         Self.store_allocator.free(entry.etag);
         entry.etag = etag;
         entry.modified = Self.toSeconds(now);
-        try self.populate(node, entry);
+        try Self.populate(node, entry);
     }
 
-    /// Copy an entry's attributes onto the node, honouring the in-place contract.
+    /// Copies an entry's attributes onto the node, honouring the in-place contract.
     ///
     /// This backend fills attributes on every mutation, unlike the disk one, since
     /// the bytes and their metadata are already in hand under the lock.
     ///
     /// - `node`: The asset the attributes are copied onto.
     /// - `entry`: The stored entry to copy from.
-    fn populate(self: *Self, node: *mod.Node, entry: *const MemoryEntry) mod.StorageError!void {
-        _ = self;
+    fn populate(node: *mod.Node, entry: *const MemoryEntry) mod.StorageError!void {
         node.size = entry.data.items.len;
         node.created = entry.created;
         node.modified = entry.modified;
@@ -591,8 +623,11 @@ pub const MemoryBackend = struct {
         try node.setEtag(entry.etag);
     }
 
-    /// The path prefix matching everything stored *under* the address, and nothing
-    /// merely sharing a name with it.
+    /// Builds the path prefix matching everything stored under the address.
+    ///
+    /// Ends in a separator, which is what keeps a sibling merely sharing a name —
+    /// `pre.bin` alongside `pre/` — from matching. Directories are implicit here, so
+    /// this prefix is the only thing that makes one addressable at all.
     ///
     /// - `node`: The directory address.
     /// - Returns: The prefix, owned by the caller.
@@ -602,7 +637,9 @@ pub const MemoryBackend = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/", .{path});
     }
 
-    /// Whether any stored asset lies under `prefix`. Called with a lock held.
+    /// Reports whether any stored asset lies under `prefix`.
+    ///
+    /// Must be called with a lock held.
     ///
     /// A scan, so it is reached only after a point lookup misses — an implicit
     /// directory is the uncommon answer, and it must not cost the common one.
@@ -617,7 +654,7 @@ pub const MemoryBackend = struct {
         return false;
     }
 
-    /// Read the current wall-clock time, unrounded.
+    /// Reads the current wall-clock time, unrounded.
     ///
     /// Nanoseconds rather than seconds because the etag is the timestamp: a
     /// second-granular value would repeat across every mutation in the same
@@ -629,7 +666,7 @@ pub const MemoryBackend = struct {
         return std.Io.Clock.real.now(io).nanoseconds;
     }
 
-    /// Unix seconds from a nanosecond timestamp, for the stored attributes.
+    /// Converts a nanosecond timestamp into the Unix seconds attributes carry.
     ///
     /// The clock is read at full precision because the etag needs it; attributes
     /// carry seconds, so the truncation happens here rather than at the read.
@@ -710,8 +747,15 @@ test "memory backend serialises concurrent appends into one session" {
 
     try node.open();
 
+    // One competitor in the contended-session case. A named type rather than a
+    // closure because a task's entry point has to be a function the spawn can
+    // name. A plain comment, not a doc comment: Zig has no doc comments on locals.
     const Worker = struct {
-        /// Hammer one session from a task of its own.
+        /// Hammers one session from a task of its own.
+        ///
+        /// Appends are swallowed rather than reported: the point is that concurrent
+        /// appends cannot corrupt the staged buffer, not that any particular one
+        /// succeeds — which of them wins is undefined by the contract.
         ///
         /// - `target`: The node every task appends to.
         fn run(target: *mod.Node) void {

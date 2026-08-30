@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM at `../swiftstorage`: byte storage over scheme-routed backends (memory, file, container, bundle) behind one interface, with a JSON format layer on top. It ships three stacked layers — the Zig library (`src/`), a C-FFI and header (`include/`), and a Swift wrapper (`Sources/InferiseStorage/`) that restores the SPM's `async` API.
+Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM at `../swiftstorage`: byte storage over scheme-routed backends (memory, file, container, bundle, http/https) behind one interface, with a JSON format layer on top. It ships three stacked layers — the Zig library (`src/`), a C-FFI and header (`include/`), and a Swift wrapper (`Sources/InferiseStorage/`) that restores the SPM's `async` API.
 
 **`../swiftstorage` is the behavioural spec.** Read `../swiftstorage/CLAUDE.md` and the relevant `Sources/InferiseStorage/*.swift` before changing semantics — error mapping and edge cases come from there. It is **left untouched** by this work.
 
@@ -16,9 +16,11 @@ Always drive builds through the Makefile — never raw `zig build` or `swift bui
 
 - `make validate` — the gate: clean → format → lint → build → test, across **both** toolchains. Run before considering a change done.
 - `make linux` / `make windows` — cross-compile checks. **Not in `validate`**, so run them by hand at every milestone; they are the only Linux/Windows coverage this repo has.
-- `make demo` — **also not in `validate`**, and `zig build` alone does not compile `cli/`. A break in the demo is invisible to the gate, so build it by hand after touching `cli/`.
+- `make demo` — **serves the web demo** on a random port in the user range, or on `WEB_PORT` when that is set, and runs until interrupted. `make web` builds it without serving; `make run-demo` is the command-line walkthrough, and `make cli-demo` builds that without running it.
+- **Neither demo is in `validate`**, and `zig build` alone compiles neither `cli/` nor `web/`. A break in either is invisible to the gate, so build them by hand after touching either directory — `make linux` and `make windows` do build both, which is the only place a platform mistake in them is caught. Their *tests* do run in `make test-zig`, but a test is not a compile of the executable.
 - `swift build` alone does not work by design. The Swift package finds the static library through a pkg-config file that `zig build` generates into `zig-out/lib/pkgconfig`; the Makefile sets `PKG_CONFIG_PATH`. Nothing is installed outside the build directory.
 - `zlint` and the Swift tools are invoked by absolute path under `/usr/local/inferise/`, not from PATH.
+- **`make test-zig` starts a Python HTTP fixture** (`scripts/http_fixture.py`) and stops it afterwards, because the `http://` tests need a real server to talk to. The ephemeral port it binds reaches the tests through `ZIGSTORAGE_HTTP_FIXTURE_PORT`, so nothing is written into the tree and the tests depend on no working directory. Raw `zig build test` finds the variable unset and fails saying so rather than passing without having tested the request path — one more reason the Makefile is the entry point.
 
 ## Architecture
 
@@ -26,20 +28,92 @@ Always drive builds through the Makefile — never raw `zig build` or `swift bui
 - **Replacing an asset is a session.** `open` stages an empty replacement, `write`/`append` build it, `save` commits it by flushing and renaming in one step, `close` ends it without committing. There is no `create`. Outside a session the same mutators edit in place and `save` is a plain durability barrier — replacement through a session, editing in place.
 - **There is no `Storage` type.** The scheme-to-backend mapping is one private `switch` inside `Node.backendFor`, called once from `Node.init`. A separate type for a single stateless `switch` with one caller was indirection without a subject.
 - **A node owns its backend, but not the assets.** Every scheme's state outlives the node that reached it: `file://`, `container://` and `bundle://` keep theirs in the filesystem, and `memory://` keeps its store in one process-wide static. Two nodes at one address always see the same asset, including across the FFI.
-- **An address is canonicalised at `init`, not kept verbatim.** Every escape is decoded on the way in and re-encoded on the way out by one rule, so `a b.json` and `a%20b.json` are one node. `node.url` is the canonical escaped spelling and the thing to store; `absoluteString()` is the decoded one and is display-only. Scheme and host are never absent — a text naming no routable scheme is `file://`, an empty authority is `localhost` — so construction fails only on a malformed escape.
+- **An address is canonicalised at `init`, not kept verbatim.** Every escape is decoded on the way in and re-encoded on the way out by one rule, so `a b.json` and `a%20b.json` are one node. `node.url` is the canonical escaped spelling and the thing to store; `absoluteString()` is the decoded one and is display-only. Scheme and host are never absent — a text naming no routable scheme is `file://`, an empty authority is `localhost`.
+- **Port and query are carried; userinfo and fragment are refused.** A network address keeps its port and its query, and both are part of the identity — no default port is synthesised, so `https://h/a` and `https://h:443/a` are two nodes over one resource. The **query is the one component never decoded**: folding `%26` into a bare `&` would re-spell one parameter whose value contains an ampersand as two, and only the server can interpret a query, so it is transmitted exactly as written. Userinfo and a fragment are `InvalidUrl` on every scheme — neither is ever transmitted, and silently dropping a credential surfaces later as a rejection the caller cannot explain — while a port or query on a *local* scheme is `InvalidUrl` too, since those resolve through the path and would otherwise let `file:///tmp/a?b=1` and `file:///tmp/a` be two nodes over one file. That last check is the only place the URL layer consults the scheme.
 - **Dispatch is a closed tagged union**, not a vtable — adding a scheme cannot compile until every dispatch site handles it.
-- **`src/conformance.zig` is the executable specification.** Generic over the backend, instantiated once per backend. Behavioural changes belong there and must hold for all four. Swift tests cover the FFI boundary only and must not duplicate it. It is **test-only**: its three callers are all `test` blocks, and because `runAll` is generic nothing is instantiated outside a test build, so none of it reaches the shipped archive. It sits in `src/` and is exported from the barrel only because that is the sole route a sibling test has to it.
+- **`src/conformance.zig` is the executable specification for the four *local* backends.** Generic over the backend, instantiated once per backend. Behavioural changes belong there and must hold for all four. `http://` is deliberately **not** enrolled: `enumerate` is unsupported, a non-zero `truncate` has no verb, and the ranged writes depend on server support, so the suite's assumptions do not hold — it gets focused tests against the Python fixture instead. Splitting the suite into a core and an extended half was rejected: it would buy coverage by making the specification conditional, which is what it exists not to be. Swift tests cover the FFI boundary only and must not duplicate it. It is **test-only**: its three callers are all `test` blocks, and because `runAll` is generic nothing is instantiated outside a test build, so none of it reaches the shipped archive. It sits in `src/` and is exported from the barrel only because that is the sole route a sibling test has to it.
 - **`NodeAsync` is an adapter, not a second implementation.** Every operation forwards to the identical `Node` method.
 - **The format layer sits on top of the byte layer** and must never become a backend.
 
-## The four backends
+## The web demo
 
-Each owns exactly one scheme, and `Scheme` is closed.
+`web/` is a demo server, not a library layer: it exists so the module can be
+exercised by hand, and every route it serves is one call into `Node` or
+`JsonFormat` with nothing of its own in between. `make demo` runs it.
+
+- **It addresses `memory://`**, so a run owns nothing on disk and starts empty.
+  That also makes it a live demonstration of the shared-store rule — every request
+  builds its own `Node` at the same address and they all see one asset.
+- **The page is embedded** with `@embedFile`, so the executable is the whole demo:
+  no working directory, no asset path, nothing to install.
+- **One connection at a time, loopback only, no TLS and no auth.** Serving
+  sequentially keeps the demo's own behaviour out of the way; two tabs writing at
+  once would show the library's concurrency rather than its storage semantics,
+  which the conformance suite already covers.
+- **`Request.head`'s slices die when the body is read.** `readerExpectContinue`
+  reuses the buffer they point into, so the route's key and content type are copied
+  before the body is drained. Getting this wrong produced a garbage key that
+  surfaced as `OutOfMemory`, not as a crash — which is why it is stated here.
+- **The port is random by default**, drawn from the IANA user range (1024–49151),
+  so several demos can run side by side and a port left open by an earlier run is
+  not the one the next one wants. `ZIGSTORAGE_WEB_PORT` pins it. The draw is from
+  `io.random` rather than `randomSecure`: it only has to be unlikely to collide, and
+  nothing about it is a secret. A collision surfaces as a bind failure at startup
+  rather than as anything subtler.
+- **It opens a browser at startup, best effort**, so the operator has no URL to copy
+  out of the terminal. Launched after the banner, so a failure still leaves the
+  address on screen, and a failure is never fatal — a headless host has no browser
+  and the server is fine without one. `ZIGSTORAGE_WEB_OPEN=0` suppresses it, which
+  is what a scripted or headless run wants. The launcher is reaped rather than left
+  as a zombie for the life of the server.
+
+**Disk access is a gate on `Handler`, and confinement itself is the library's.** The
+demo hands each node's own backend a root and lets `FileBackend` enforce it, so
+`web/` chooses the roots and decides when they are open, and nothing in `web/`
+re-implements the containment rule. It had its own type for this once; when the rule
+moved into the library there was nothing left in it but two paths and a bool, so it
+folded into the handler.
+
+- **Off until asked, server-side.** The page's checkbox calls an endpoint; it does
+  not decide for itself. A control in a page is a convenience, never a boundary.
+- **Reads and listing cover the working directory; writes and deletes are confined
+  to `zigstorage-demo/` beneath it.** A demo that could `DELETE` any path under the
+  directory it was launched from could delete the source tree that launched it, and
+  a browser button is far too small a gesture for that.
+- **The addresses it builds are relative**, so the root never appears in the URL and
+  the library refuses an escape before any path is resolved. `Handler.confined` takes
+  the root and the key together, because neither is usable alone: an address handed
+  on without its root would resolve against the whole filesystem.
+- **Two limits worth stating**, and they apply to the library's confinement too. A
+  symlink inside the root that points outside it is followed, because refusing one
+  needs a `realpath` that `std.Io.Dir` does not expose; and any local client that can
+  reach the port can open the gate, so it guards against accident rather than against
+  a hostile local process. Both are acceptable for a loopback demo and would not be
+  for anything else.
+
+## The five backends
+
+`Scheme` is closed, and every scheme has exactly one backend — but not every backend has exactly one scheme: `http` and `https` are two tags over one type.
 
 - **`memory://`** — a hash map under a reader-writer lock. Directories are implicit prefixes, so an empty directory cannot exist; the store never evicts. The map, the lock, and the allocator behind them are container-level statics on `MemoryBackend`; the *session* is an ordinary field, because it belongs to the node that opened it. `MemoryBackend.reset` empties the map and is for tests only.
-- **`file://`** — the real filesystem, addressed directly. No configured root and no sandbox: a node can touch anything the process can. Positional reads, so a slice of a huge file never loads the whole thing. A session stages into a sibling temp file and commits by renaming it.
+- **`file://`** — the real filesystem. **Confinement is optional and opt-in**: an unrooted backend addresses the filesystem directly, and one built with `initRooted` (or narrowed later with `setRoot`) resolves every address *beneath* that root and refuses anything that would climb out. Rooted, `file:///notes.txt` means `<root>/notes.txt`, so the root never appears in the URL — the same arrangement `container://` uses, with the directory named by the caller rather than derived. Positional reads, so a slice of a huge file never loads the whole thing. A session stages into a sibling temp file and commits by renaming it.
 - **`container://`** — resolves this application's own container and forwards to the file backend. The directory is never spelled in the URL: it is the platform's per-user data directory (`~/Library/Application Support`, `$XDG_DATA_HOME`, `%APPDATA%`) plus the application's identifier, so `container:///settings.json` lands in `~/Library/Application Support/com.example.App/settings.json`. The identifier is the main bundle's, falling back to the executable's name when the process has no bundle. **Sandboxing needs no branch** — a sandboxed macOS process is handed a `HOME` already inside `~/Library/Containers/<id>/Data`, so the one expression produces the sandbox path there too.
 - **`bundle://`** — read-only, resolved through CoreFoundation `CFBundle`, so bundle search semantics are real rather than approximated. Every mutation reports `Unsupported`. A nested address falls back to a flat lookup at the resource root, because bundles often flatten resources.
+- **`http://` / `https://`** — a remote endpoint over `std.http.Client`, and the only backend that is not a filesystem. It is closest to an object store: whole-object `PUT`, `Content-Range` partial writes where the server supports them, and no listing at all, so `enumerate` reports `Unsupported` and a non-zero `truncate` has no verb to become. **Two `Scheme` tags share one `HttpBackend`** — the tag is what the canonical address is rebuilt from, so folding them would spell every `https://` address as `http://`; the transport comes from the address, which is why there is no TLS flag anywhere. The client is process-wide and never torn down, on the same terms as `memory://`'s store.
+
+**The session is the whole atomicity story on `http://`, and it costs nothing.** `open` stages an empty body in memory, `write`/`append`/`truncate` build it without touching the network, and `save` sends it as one `PUT` — so that request *is* the commit, a reader sees the previous contents or the new ones, and `close` discards a body that was never sent. The price is that the body is held whole before it goes, exactly as `memory://` does and unlike `file://`: an asset larger than memory cannot be written this way. Outside a session the same mutators act on the resource directly, and `save` succeeds without acting because nothing is pending.
+
+**Joining onto a root confines nothing on its own — `FileBackend.isConfined` is the rule that does.** A path is *not* normalised on the way in: `..` survives canonicalisation, and `%2e%2e` decodes into one, so a root plus a naive join hands the operating system a way straight back out of the subtree. Every rooted scheme therefore runs the same check before it joins — a confined `file://`, `container://` over its derived directory, and `bundle://` for defence in depth — and an address that would escape is `InvalidUrl` rather than a resolved path. It is public on `FileBackend` for the same reason `mapError` is: the siblings that own one need it.
+
+This was a real hole, not a hypothetical: before the check, `container:///../../etc/passwd` under a container of `/tmp/pinned` resolved to `/tmp/pinned/../../etc/passwd`, which the OS reads as `/etc/passwd`. The container did not contain.
+
+**A trailing slash is an ordinary address on `http://`.** `isDirectory` still reports true for one, but this is the one backend that does not refuse the byte operations on it — `GET https://host/docs/` is a real request, and refusing it would block a legitimate URL to preserve a filesystem concept a remote endpoint does not have. `enumerate`, the operation the distinction routes to, is `Unsupported` here regardless, so `isDirectory` is advisory on this backend and load-bearing on the other four (`conformance.zig`'s `directoryAddressIsRejected` binds them).
+
+**Reads follow up to three redirects; the mutations never do** — a request carrying a body is not repeatable, so a `PUT` or `DELETE` reaches the address it names or fails, which is what stops a write landing somewhere the caller did not choose. A redirected read leaves `node.url` alone, so identity and content diverge for that call rather than the address drifting.
+
+**Status mapping is the backend's boundary.** `404`/`410` → `NotFound`, `401`/`403` → `Permission`, `409`/`412` → `AlreadyExists`, `408`/`429`/`502`/`503`/`504` → `Transient`, and everything else `Permanent` — with two deliberate exceptions. `501` is `Unsupported`, because "not implemented" is wholesale what that means, while `405` stays `Permanent`, because refusing a verb on one resource says nothing about the backend. And `416` on a ranged read resolves to an **empty result**, not an error, because reading past the end is empty on every other backend.
+
+**A request is unbounded unless a caller asks otherwise**, via `Options.timeout_ms` or `HttpBackend.timeout_ms`; `0` means no bound and is the default everywhere — so an operation against a server that accepts a connection and then stalls **blocks indefinitely** until someone sets one. That is the caller's choice to make, but it has to be a choice rather than a surprise, which is why it is stated in the header and the README as well as here. The bound covers the whole exchange rather than just the connect, because a server that accepts and then stalls is the failure it is bought for — `std.http.Client` offers no timeout on the path `request()` takes, so it is built from `io.concurrent` plus `Io.Event.waitTimeout`. That costs one unit of concurrency per bounded request, and a request that cannot get one fails `Transient` rather than quietly running unbounded. A deadline that expires mid-`PUT` reports `Transient` for a session commit, which is safe to repeat, and `NotDurable` for an in-place mutation, which is not.
 
 ## The format layer
 
@@ -55,6 +129,8 @@ Each owns exactly one scheme, and `Scheme` is closed.
 - **CoreFoundation bindings are hand-declared.** No standard-library bindings exist, so nothing cross-checks the signatures at compile time — a wrong signature is a runtime crash, not a compile error. Keep the declared set minimal and release every `Create`/`Copy` result exactly once.
 
 ## Deliberately not built
+
+**Proxies are not supported.** `std.http.Client` would honour `http_proxy`/`https_proxy` for nearly free — `connect()` already implements the CONNECT tunnel and the plain-proxy fallback — but the FFI passes an empty `Environ`, for the same reason `container://` resolves from an explicit root, so environment-driven proxies would work for a Zig caller and be inert for every C and Swift one. The cost is worth stating plainly: **on a network that requires a proxy, every `http://` operation fails at connect**, and that maps to `Transient`, inviting a retry that cannot succeed.
 
 `move`, compare-and-swap, explicit directory operations, an S3 backend, and every serialization format except JSON. These are deferred in the Swift package and stay deferred here. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped rather than carried.
 
@@ -79,6 +155,7 @@ The FFI owns its own `std.Io.Threaded` rather than ZIGMIGRATE's `global_single_t
 - **Releasing a handle never depends on the library being initialised.** `inferise_storage_node_free` and `inferise_storage_enumerate_close` work after `inferise_storage_deinit`, because the allocator is process-wide and outlives the runtime. Gating them on it would strand the handle — and, for a disk walk, its open directory handle — rather than protect anything. That is why `Runtime.allocator` takes no receiver.
 - **The `Io` outlives the runtime too, and for the same reason.** Freeing a node runs `Node.deinit` → `close` → the backend's session lock, and `std.Io.RwLock` reaches through the `Io` the node captured at `init`. Shutting the worker pool down in `inferise_storage_deinit` therefore made the one call that must always work into a use-after-free. `Runtime.threaded` is a process-wide static that is started once and never torn down, and `Runtime.io()` takes no receiver — the allocator rule above, applied to the second capability a handle holds.
 - **The runtime is taken by a call, not merely read.** `acquireRuntime`/`releaseRuntime` bracket every entry point that touches it, and `inferise_storage_deinit` clears the pointer under the guard and then waits for the count to drain. The guard alone was not enough: a call read the pointer and kept using it across submission, so `deinit` could destroy the runtime underneath one already in progress. The count covers the submission window only — past that the operation is in the group, and `NodeAsync.deinit` is what waits for it.
+- **`Options` carries `timeout_ms`, and adding it was an ABI change**: the struct is mirrored in `include/inferise_storage.h` and compared field-by-field by `src/header_test.zig`, so the three move together or the test fails. Unlike the two pointer fields, it is applied **unconditionally** — zero is a real value meaning "no bound", so there is no spelling of "leave it alone", and a supplied options struct therefore describes the call in full.
 - Per-call configuration travels in `Options` and is written onto **the node's own backend** by `applyOverrides`. That is safe only because a node owns its backend — there is no shared state left for two calls to race over. The values are copied, because a session spans several calls and the caller's C string does not.
 - **Identity and the address components cross the boundary; Swift rebuilds none of them.** `inferise_storage_node_equals`, `_hash`, `_url`, `_absolute_string`, `_scheme`, `_host`, `_path`, `_is_directory` and `_inferred_content_type` are what `StorageNode` answers from. Comparing a Foundation `URL` in Swift would drift from the core the moment canonicalisation changed; forwarding makes drift impossible rather than unlikely. Each returns a pointer borrowed until the node is freed, and Swift copies at every access — a cache would be exactly the Swift-side state this removes.
 - **The format layer crosses as documents, not typed values.** `JsonFormat.load`/`save`/`getKey`/`setKey` are generic over a Zig type, which has no C spelling, so `inferise_storage_json_*` take and return JSON text instead. A consumer encodes its own values and still reaches this layer's rules — sorted-key output, best-effort reads, and `setKey`'s refusal to write a document it could not read. The `*Data` entries delegate to the same helpers as the typed ones, and a test asserts the two produce byte-identical output; that test is what stops the two from drifting into separate implementations.
@@ -109,6 +186,7 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 
 | Decision | Why |
 | --- | --- |
+| `file://` takes an optional root, and every rooted scheme is confined | Reversed from "no configured root and no sandbox". Confining a subtree is the basis of how a container works, and the library already had the idea — `container://` resolves beneath a derived directory and `ContainerBackend.initRooted` pins an explicit one — so `file://` was the odd one out, and every consumer wanting it had to rebuild it outside the library. It is opt-in, so an unrooted backend behaves exactly as before. The same change closed a real hole: joining onto a root confined nothing, because a path is never normalised on the way in, so `container:///../../etc/passwd` escaped its own container. |
 | No `.shared` singletons anywhere | Zig has no lazy statics without a process-global allocator, and globals fight the ownership rules. Nothing is shared: each node manufactures the backend it needs. |
 | The scheme-to-backend `switch` lives on `Node`, not its own type | It was a `Storage` type holding no state, with one method and one caller — a name to learn for an indirection that bought nothing. As a private `Node.backendFor` it sits beside its only use, and same-file tests still reach it. |
 | Direct-style core, callback adapter over it | Adaptation is cheap one way only: a callback wrapper over direct code is trivial, while a direct call over a callback core needs re-synchronisation. A callback core would also destroy `try` and the typed error set internally. |
@@ -125,7 +203,7 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | `memory://` shares one process-wide store | Reversed from per-node isolation, which was the one place an address alone did not name an asset — two `StorageNode`s at one URL never saw each other, unlike every other scheme and unlike the Swift SPM's `.shared` singleton. The map, lock, and allocator are container-level `var`s on `MemoryBackend` rather than a separate store type: the type existed only to hand tests a private instance, and its cost was a second exported name for state that has exactly one instance in production. |
 | The store's allocator is not the node's | The store outlives every node, so anything it keeps has to. `self.allocator` is for results the caller frees; `self.store.allocator` is for what the store keeps — including a session's staged buffer, so committing can still hand the buffer over rather than copy it. Getting one wrong is a cross-allocator free, which is why this split is the review focus of that file rather than the sharing. |
 | One lock, static, not one per backend | The lock guards the shared map, so it lives beside it; leaving a second lock on each backend for its session would have needed an ordering rule for the one operation that takes both. The cost is that `memory://` now serialises process-wide rather than per node, which is real but bounded — the operations are short. It is not free: on `std.Io.Threaded` every waiter parks a pool thread. Losing the private-store seam also cost the suite its leak checking of map allocations, so a test that empties the map must `reset` *first* to be sure of what it is measuring. |
-| An address is canonicalised at `init` | `memory://` keyed on the raw URL text while every other backend resolved through the decoded path, so `a b.json` and `a%20b.json` were one asset on disk and two in memory. Canonicalising on `Node` fixes it once for all four rather than per backend, and keeps the key a valid URL so `enumerate` can keep yielding stored keys directly. |
+| An address is canonicalised at `init` | `memory://` keyed on the raw URL text while every other backend resolved through the decoded path, so `a b.json` and `a%20b.json` were one asset on disk and two in memory. Canonicalising on `Node` fixes it once for every backend rather than per backend, and keeps the key a valid URL so `enumerate` can keep yielding stored keys directly. |
 | Scheme and host are defaulted, never absent | An address that names neither still names something. The cost is that an unroutable scheme is no longer rejected: `s3://bucket/key` resolves as a `file://` address rather than erroring, so a typo'd scheme reaches the filesystem. Taken deliberately in exchange for `Node.backend` and `Node.scheme()` losing their optionality. |
 | Identity crosses the FFI rather than being rebuilt in Swift | `StorageNode`'s `==` and `hash(into:)` compared a Foundation `URL`, which would drift from the core the moment canonicalisation changed. Forwarding to `inferise_storage_node_equals`/`_hash` makes drift impossible instead of unlikely. The same reasoning took `scheme`, `host`, `path`, `isDirectory` and `inferredContentType` off Foundation — the last of which now answers from Zig's table rather than `UTType`. |
 | `ContainerBackend` and `BundleBackend` own their `FileBackend` by value | With nothing shared to borrow one from, and owning it outright removes the interior pointer entirely — along with the dangling-on-move failure that a borrow taken in `init` produced, and the per-dispatch rebinding that worked around it. A file backend is one allocator field, so a private copy is free. |
@@ -135,15 +213,23 @@ Condensed from the design record. Each was argued once; the rationale is what ma
 | `Node` operations take a pointer to the backend, never a copy | A backend holds live state — `memory://` holds a staged session inline — so `switch (self.backend)` on a copy applies writes to a temporary and loses them. This was caught as a leak; the symptom of getting it wrong is silent data loss, not a compile error. |
 | `build.zig.zon` is the version source of truth | One declaration, read by `build.zig`, the FFI, and `make tag` — nothing can drift. |
 | No install; in-tree pkg-config; git-URL consumption deferred | Nothing is distributed yet, so nothing is installed. Revisit with a committed `.a` or a `.binaryTarget` when an external consumer exists. |
-| The conformance suite is the only home for behavioural tests | Generic over the backend, so a change must hold on all four. Swift tests cover the boundary and must not duplicate it. |
+| The conformance suite is the only home for the local backends' behavioural tests | Generic over the backend, so a change must hold on all four of them. `http://` is excluded rather than the suite being made conditional — see the carve-out above. Swift tests cover the boundary and must not duplicate it. |
 | `enumerate` crosses as an iterator, not an array | Disk walks recursively, so one page can be arbitrarily large. |
 | A disk walk percent-encodes the URLs it yields | A filename is arbitrary bytes and a URL is not. Emitting `entry.path` verbatim meant a file called `a#b.json` was yielded as `file:///dir/a#b.json`, which parses as `/dir/a` plus a fragment — so the enumerated address named a *different* file, and `remove` on it would have deleted that one. `?` and `%` fail the same way. Only the disk walk needs this; the memory snapshot yields the keys a caller supplied, which were URLs already. |
 | One `NodeIterator` with two variants, not three iterator types | The old union was keyed by scheme, so it carried four tags for two behaviours — `container://` and `bundle://` resolve to real paths and were literally the file walk. Collapsing it also let every backend return the same type, which is what lets `Node.enumerate` dispatch with `inline else` like the twelve operations beside it, instead of a hand-written tagged switch. |
 | Every Zig capability is exported, even where C cannot express its shape | The Swift wrapper is a passthrough or it is a second implementation; there is no third option. `isEmpty` and the whole format layer were missing, so Swift had reimplemented both — including `setKey`'s subtle read-failure rule, in two places that nothing compared. Exporting them as documents rather than typed values is what makes one implementation reachable from both sides. |
-| Swift keeps `StorageServiceProtocol` and the four services | Drop-in fidelity for existing callers. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped instead. |
+| Swift keeps `StorageServiceProtocol` and its per-scheme services | Drop-in fidelity for existing callers. `StorageFormat`'s unimplemented cases and the unused `version` attribute were dropped instead. |
 | Linux and Windows are compile-only | Catches the compile-time platform mistakes, which is most of them, at near-zero cost. |
 | The C surface carries `content_type` and a write `limit` | Both existed in the byte layer but were missing from the FFI's request structs, so a caller-set content type was silently dropped and `write(length:)` could not be expressed. |
 | A range length is a plain `u64` saturating at `Range.unlimited` | A tagged `unlimited` reads better in isolation, but both boundaries already spell "to the end" as a sentinel — Swift as `Int64.max`, C as `limit` plus `has_limit` — so the union bought purity only in the middle layer and cost a `switch` at five sites. `@min(length, available)` is the whole of the arithmetic once the sentinel saturates. |
+| Two `Scheme` tags, one `HttpBackend` | `Backend` is `union(Scheme)`, so each scheme needs a variant — and the tag is what `canonicalUrl` writes back, so one shared tag would spell every `https://` address as `http://`. The backend reads its transport from the address, so one type serves both and every `inline else` dispatch site routes them with no edit. |
+| The `http://` session commits in one `PUT` | HTTP has no partial-write verb but does have whole-object `PUT`, which *is* what a commit is. Staging locally and sending once makes atomicity free — nothing is visible until the request lands, and `close` discards a body never sent. The price is holding the body whole, which `memory://` already does. |
+| The HTTP client is process-wide | A connection pool and a certificate bundle that did not outlive one request would be neither. Never torn down, because `Client.deinit` asserts no connection is in use and a backend being dropped says nothing about other nodes — the same reasoning as `Runtime.threaded`. |
+| The timeout is hand-built and covers the whole exchange | `std.http.Client` has no timeout on the path `request()` takes: `RequestOptions` carries none, and `ConnectTcpOptions.timeout` is unreachable from `request`. A connect-only bound would also miss a server that accepts and then stalls, which is the failure a timeout is bought for. `io.concurrent` plus `Io.Event.waitTimeout` costs one unit of concurrency, and only when a bound was actually asked for. |
+| `http://` stores the `ETag` header verbatim | Quotes and any `W/` prefix are part of the entity tag per RFC 9110, and a value stripped of them cannot be handed back to a server in a conditional request. The consequence is that `node.etag` is **not comparable across schemes** — `file://` synthesises one from size and mtime, `memory://` a decimal timestamp — so it answers "has this changed" for one asset, never "are these two the same". |
+| The query is carried verbatim, never decoded | Decoding then re-encoding folds `%26` into `&`, re-spelling one parameter as two — the `%2F` hazard the path already documents, but changing what the server parses rather than which file is named. The library never reads a query, so transmitting it unchanged is the only correct handling. |
+| Userinfo, fragments, and local-scheme ports/queries are refused | Each was silently dropped, which made two addresses name one asset while reading as different nodes. Refusing turns an aliasing bug into an error at the one point it is cheap to catch. It is a **break**: `file:///tmp/a?b=1`, `memory:///a#b.json`, and `file://user@host/p` all resolve today and now fail at `init`. |
+| The HTTP test fixture is Python, out of process | Covering the request path needs a real server, since `std.http.Client` has no seam to intercept — but a storage library is no place to keep an HTTP server, even test-only. `scripts/http_fixture.py` is stdlib-only, binds an ephemeral port, and publishes it for the tests to find. |
 | No durability flag anywhere; `save` is the whole story | The flag was one bit on five signatures that a standalone barrier already expressed. `save` writes nothing and only makes landed writes durable, so a caller batches several mutations behind one device round trip instead of paying per call. `memory://` and `bundle://` return success without acting, since neither can hold a pending write — a caller iterating mixed schemes never special-cases them. |
 | The session terminators are `save` and `close`, not `save` and `abort` | Ending a session a caller decided not to keep is ordinary, not a failure, and `abort` framed it as one. `close` also states the guarantee that matters: it is the one terminator that cannot touch the asset. |
 | No `create`; replacement is `open` → `append` → `save` | `create(bytes)` bundled two things a caller may want separately — supplying a whole body, and replacing atomically — and duplicated `append`'s parameter while doing it. Splitting them puts the commit point in the caller's hands and lets the body be built incrementally, so an asset larger than memory needs no separate streaming entry point. |
@@ -200,9 +286,18 @@ Follow the shared style guides in `styleguide/`:
 
 **One deliberate ZIGSTYLE deviation.** The guide has `init`/`deinit` "typically" emit an `@src()` entry trace; this codebase emits none. `@src().file` and `@src().line` are used heavily, but only on the diagnostic path — where a log line carries information — rather than on entry. Tracing every `init`/`deinit` here would be pure noise (most are a single struct literal) and would force a scoped logger back into the files that omit one precisely because they never log, which is the `unused-decls` conflict below. Keep diagnostics on the failure path.
 
-**Two known `zlint` conflicts**, both resolved in-tree:
+**`_ = self;` on a backend operation is required, not a leftover.** The thirteen
+operations dispatch through `Backend` with `inline else`, so every variant's method
+has to take the same shape whether or not it reads the instance — `BundleBackend.isOpen`,
+`MemoryBackend.streamTo` and `remove`, and `HttpBackend.enumerate` all discard it.
+ZIGSTYLE's "a static method needing no instance still lives inside the struct" applies
+to *helpers*, which is why the ones that could go static did; these cannot, because
+the union call site names them uniformly. Do not "fix" them.
+
+**Three known `zlint` conflicts**, all resolved in-tree:
 
 - `unused-decls` rejects the scoped logger ZIGSTYLE mandates in files that never log, so it is omitted there.
+- The same rule reaches the `std` import ZIGSTYLE puts first in every file: `src/backend.zig` names nothing from `std` — it is one union over types the barrel already re-exports — so the import would be an unused declaration. The file opens on `module.zig` instead. Every other file imports `std` first as the guide has it.
 - `case-convention` rejects `export fn` names the C ABI requires to be snake_case — `src/ffi.zig` carries a file-scoped `// zlint-disable case-convention`.
 
 A third, `useless-error-return`, is gone: it flagged the memory walk's `next`, which cannot fail. Now that the snapshot is a variant of `NodeIterator` rather than its own public type, its `next` returns a plain optional and only the union's `next` carries the error union — the suppression was a symptom of the split, not of the rule.

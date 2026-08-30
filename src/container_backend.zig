@@ -105,7 +105,7 @@ pub const ContainerBackend = struct {
     /// since nothing then depends on it.
     identifier: ?[]const u8 = null,
 
-    /// Create a backend that resolves its base directory from `environ`.
+    /// Creates a backend that resolves its base directory from `environ`.
     ///
     /// Takes the environment as a capability because `std.Io` exposes none, which
     /// is also what lets a test resolve a container without touching the real
@@ -118,7 +118,7 @@ pub const ContainerBackend = struct {
         return .{ .allocator = allocator, .environ = environ, .file = .init(allocator) };
     }
 
-    /// A backend pinned to an explicit base directory, bypassing the environment.
+    /// Creates a backend pinned to an explicit base directory.
     ///
     /// The seam that keeps a test off the developer's real Library: `root`
     /// replaces the whole resolved directory, identifier included, so the path is
@@ -136,7 +136,7 @@ pub const ContainerBackend = struct {
         };
     }
 
-    /// Replace the container directory this backend resolves against.
+    /// Replaces the container directory this backend resolves against.
     ///
     /// `path` becomes the container outright, so no identifier is appended beneath
     /// it. The override lasts until it is replaced again, so it holds across a
@@ -152,8 +152,13 @@ pub const ContainerBackend = struct {
         self.owns_root = true;
     }
 
-    /// Release the backend, the file backend it forwards through, the resolved
+    /// Releases the backend, the file backend it forwards through, the resolved
     /// identifier, and any owned container-directory override.
+    ///
+    /// The container's contents are untouched: they live in the filesystem and outlive
+    /// every backend that reached them. Any path previously handed to `setRoot` is
+    /// invalidated, and the cached application identifier is discarded, so a later
+    /// backend resolves it again.
     pub fn deinit(self: *Self) void {
         if (self.identifier) |old| self.allocator.free(old);
         self.identifier = null;
@@ -163,7 +168,7 @@ pub const ContainerBackend = struct {
         self.file.deinit();
     }
 
-    /// Read up to `range` bytes of the resolved asset.
+    /// Reads up to `range` bytes of the resolved asset.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -179,7 +184,7 @@ pub const ContainerBackend = struct {
         return self.file.read(io, &resolved, range);
     }
 
-    /// Write up to `range` bytes of the resolved asset into `writer`.
+    /// Writes up to `range` bytes of the resolved asset into `writer`.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -195,7 +200,7 @@ pub const ContainerBackend = struct {
         return self.file.streamTo(io, &resolved, writer, range);
     }
 
-    /// Begin a replacement of the resolved asset, staged until `save` commits it.
+    /// Begins a replacement of the resolved asset, staged until `save` commits it.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there. Nothing is visible to a reader until the commit, and the
@@ -213,7 +218,7 @@ pub const ContainerBackend = struct {
         return self.file.open(io, &resolved);
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// Needs no resolution: the session lives in the file backend this one owns,
     /// so there is no address left to translate.
@@ -223,7 +228,7 @@ pub const ContainerBackend = struct {
         self.file.close(io);
     }
 
-    /// Whether a replacement is staged and awaiting `save`.
+    /// Reports whether a replacement is staged and awaiting `save`.
     ///
     /// Answers from the file backend this one owns, so a container node reports
     /// the same session state the file operations act on.
@@ -232,7 +237,7 @@ pub const ContainerBackend = struct {
         return self.file.isOpen();
     }
 
-    /// Overwrite part of the resolved asset, which must already exist.
+    /// Overwrites part of the resolved asset, which must already exist.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -249,7 +254,7 @@ pub const ContainerBackend = struct {
         return self.file.write(io, &resolved, bytes, offset, length);
     }
 
-    /// Append to the resolved asset, which must already exist.
+    /// Appends to the resolved asset, which must already exist.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -264,11 +269,13 @@ pub const ContainerBackend = struct {
         return self.file.append(io, &resolved, bytes);
     }
 
-    /// Shrink the resolved asset. Never extends.
+    /// Shrinks the resolved asset to at most `length` bytes.
     ///
-    /// Resolves the address and hands the work to the file backend, which is the
-    /// whole of what this scheme adds: the directory is derived rather than
-    /// spelled, and everything below it is an ordinary file operation.
+    /// Truncation is shrink-only: a length at or past the current size is a no-op
+    /// rather than a zero-extension. Resolves the address and hands the work to the
+    /// file backend, which is the whole of what this scheme adds: the directory is
+    /// derived rather than spelled, and everything below it is an ordinary file
+    /// operation.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to shrink.
@@ -279,8 +286,15 @@ pub const ContainerBackend = struct {
         return self.file.truncate(io, &resolved, length);
     }
 
-    /// Commit a staged replacement, or make the resolved asset durable when none
+    /// Commits a staged replacement, or makes the resolved asset durable when none
     /// is staged.
+    ///
+    /// Resolves the address and hands the work to the file backend, so the commit is
+    /// the file backend's: the staged contents are flushed and renamed into place as
+    /// one step, and a reader sees the previous contents or the new ones. With nothing
+    /// staged it is a plain durability barrier over the resolved file. A failure to
+    /// flush is `NotDurable`, which says the write may have landed and must not simply
+    /// be repeated.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit or make durable.
@@ -290,7 +304,9 @@ pub const ContainerBackend = struct {
         return self.file.save(io, &resolved);
     }
 
-    /// Walk the resolved directory. Yields `file://` URLs, not `container://` ones.
+    /// Opens a walk over the resolved directory.
+    ///
+    /// The URLs it yields are `file://` ones rather than `container://` ones.
     ///
     /// The walk runs over real paths, so the addresses it yields are the ones that
     /// name those paths — re-deriving container addresses from them would invent a
@@ -305,7 +321,7 @@ pub const ContainerBackend = struct {
         return self.file.enumerate(io, &resolved);
     }
 
-    /// Populate the passed `container://` node from the resolved file.
+    /// Populates the passed `container://` node from the resolved file.
     ///
     /// Copies back onto the caller's node rather than the resolved one, which is
     /// the only node the caller holds.
@@ -326,7 +342,7 @@ pub const ContainerBackend = struct {
         try node.setOwner(resolved.owner);
     }
 
-    /// Delete the resolved asset, failing if it is not there.
+    /// Deletes the resolved asset, failing if it is not there.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -340,7 +356,7 @@ pub const ContainerBackend = struct {
         return self.file.remove(io, &resolved);
     }
 
-    /// Report whether anything exists at the resolved path.
+    /// Reports whether anything exists at the resolved path.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -355,7 +371,7 @@ pub const ContainerBackend = struct {
         return self.file.exists(io, &resolved);
     }
 
-    /// The `file://` node a container address resolves to. The caller deinits.
+    /// Resolves a container address to the `file://` node addressing the same asset.
     ///
     /// A throwaway carrier for the address: the file backend this one owns does
     /// the work, so the backend the carrier builds for itself is never used.
@@ -374,7 +390,7 @@ pub const ContainerBackend = struct {
         return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
     }
 
-    /// Map a container address to a real filesystem path.
+    /// Maps a container address to a real filesystem path.
     ///
     /// The whole of the scheme: everything above is forwarding, and this is where
     /// a spelled-nowhere directory becomes a real one.
@@ -391,17 +407,27 @@ pub const ContainerBackend = struct {
             return mod.StorageError.InvalidUrl;
         }
 
+        // The container is a root, and joining onto a root confines nothing on its
+        // own: a `..` survives canonicalisation, so the join would hand the
+        // operating system a way back out of the container the address names.
+        const path = node.path();
+        if (!mod.FileBackend.isConfined(path)) {
+            log.debug("{s}:{d} :: address escapes the container [{s}]", .{
+                @src().file, @src().line, path,
+            });
+            return mod.StorageError.InvalidUrl;
+        }
+
         const base = try self.containerDirectory(io);
         defer if (self.root == null) self.allocator.free(base);
 
         // The whole path is relative to the container, which names no directory of
         // its own, so an empty path addresses the container itself.
-        const path = node.path();
         if (path.len == 0) return self.allocator.dupe(u8, base);
         return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, path });
     }
 
-    /// The directory this application's container addresses resolve beneath.
+    /// Resolves the directory this application's container addresses sit beneath.
     ///
     /// Derived rather than configured, so one URL resolves correctly on every
     /// platform and two applications can never write the same path.
@@ -443,8 +469,13 @@ pub const ContainerBackend = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/.local/share/{s}", .{ home, name });
     }
 
-    /// The name this application's container directory takes: the main bundle's
-    /// identifier, or the executable's name when the process has no bundle.
+    /// Resolves the name this application's container directory takes.
+    ///
+    /// The main bundle's identifier, or the executable's name when the process has no
+    /// bundle — which is what makes one address resolve somewhere of its own for a CLI
+    /// or a test runner as well as for a shipped application. Resolved once and cached
+    /// for the backend's life, since it cannot change while the process runs. Fails
+    /// with `InvalidUrl` when the process offers neither.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - Returns: The identifier, borrowed for as long as this backend lives.
@@ -462,8 +493,13 @@ pub const ContainerBackend = struct {
         return owned;
     }
 
-    /// The main bundle's identifier, or null when the process has no bundle or the
-    /// bundle declares none.
+    /// Reads the main bundle's identifier into `buffer`.
+    ///
+    /// The preferred name for the container directory, because it is the identity the
+    /// platform already assigns a shipped application. Answers null rather than
+    /// failing whenever there is nothing to read — off Darwin, in a process with no
+    /// bundle, in a bundle declaring no identifier, or when the identifier does not
+    /// fit — so the caller falls through to the executable name.
     ///
     /// - `buffer`: Where the identifier is written.
     /// - Returns: The identifier, written into `buffer`, or null when there is none.
@@ -480,7 +516,7 @@ pub const ContainerBackend = struct {
         return if (text.len == 0) null else text;
     }
 
-    /// The running executable's name, without a Windows extension.
+    /// Reads the running executable's name, without a Windows extension.
     ///
     /// The fallback for a process with no bundle — a CLI or a test runner — so a
     /// container address still resolves somewhere of its own.
@@ -505,7 +541,7 @@ pub const ContainerBackend = struct {
         return name;
     }
 
-    /// An environment value, owned by the caller, or null when unset or empty.
+    /// Reads an environment value, or reports that it is not usefully set.
     ///
     /// Empty and unset are one answer here, because a variable set to nothing
     /// names no directory any more than an absent one does.
@@ -521,16 +557,25 @@ pub const ContainerBackend = struct {
         return value;
     }
 
-    /// Reject an address whose container cannot be located, the environment naming
-    /// no home directory to resolve it against.
+    /// Rejects an address whose container cannot be located.
+    ///
+    /// Reached when the environment names no home directory to resolve the container
+    /// against, which makes the address unresolvable rather than the asset missing —
+    /// so it is `InvalidUrl` rather than `NotFound`. Logs the reason, since the error
+    /// alone cannot say which of the address's parts was at fault.
+    ///
     /// - Returns: Always `InvalidUrl`.
     fn missingHome() mod.StorageError {
         log.debug("{s}:{d} :: no home directory in the environment", .{ @src().file, @src().line });
         return mod.StorageError.InvalidUrl;
     }
 
-    /// Reject an address whose container cannot be named, the process offering
-    /// neither a bundle identifier nor an executable name.
+    /// Rejects an address whose container cannot be named.
+    ///
+    /// Reached when the process offers neither a bundle identifier nor an executable
+    /// name, leaving nothing to name the container directory after. Logs the reason,
+    /// since the error alone cannot say which of the two sources was missing.
+    ///
     /// - Returns: Always `InvalidUrl`.
     fn missingIdentifier() mod.StorageError {
         log.debug("{s}:{d} :: no bundle identifier or executable name", .{ @src().file, @src().line });
@@ -549,7 +594,12 @@ const TempDirectory = struct {
     io: std.Io,
     path: []const u8,
 
-    /// Create a uniquely named throwaway directory.
+    /// Creates a uniquely named throwaway directory.
+    ///
+    /// Randomly named rather than derived from the label alone, because the suite
+    /// runs in parallel: two cases sharing a directory would delete each other's
+    /// assets, and that failure reads as a bug in the backend rather than in the
+    /// fixture.
     ///
     /// - `allocator`: Allocator to draw from.
     /// - `io`: I/O implementation the operation runs under.
@@ -567,7 +617,11 @@ const TempDirectory = struct {
         return .{ .allocator = allocator, .io = io, .path = path };
     }
 
-    /// Remove the directory and everything under it.
+    /// Removes the directory and everything under it.
+    ///
+    /// A failure here is logged rather than raised: the directory is under the
+    /// system temp root, so a leaked one is untidy rather than harmful, and
+    /// failing the teardown would mask whatever the test was actually asserting.
     fn deinit(self: *Self) void {
         std.Io.Dir.cwd().deleteTree(self.io, self.path) catch |err| {
             log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
@@ -576,13 +630,39 @@ const TempDirectory = struct {
     }
 };
 
-/// A stand-in environment, so resolution can be tested without reading the real
-/// one or touching the developer's home directory.
+/// Builds a stand-in environment for the resolution tests.
+///
+/// Lets container resolution be tested without reading the real environment or
+/// touching the developer's home directory, which is what keeps the cases hermetic.
+/// The entries are comptime-known, so the environment borrows them rather than
+/// owning anything.
 ///
 /// - `entries`: Environment entries, NUL-terminated.
 /// - Returns: A stand-in environment.
 fn fakeEnviron(comptime entries: [:null]const ?[*:0]const u8) std.process.Environ {
     return .{ .block = .{ .slice = entries } };
+}
+
+test "a container refuses an address that climbs out of it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp/zigstorage-pinned");
+    defer backend.deinit();
+
+    // Joining onto the container confines nothing on its own: without this rule the
+    // address below resolves to `/tmp/zigstorage-pinned/../../etc/passwd`, which the
+    // operating system reads as `/etc/passwd`.
+    for ([_][]const u8{
+        "container:///../../etc/passwd",
+        "container:///%2e%2e/%2e%2e/etc/passwd",
+        "container:///a/../../../etc/passwd",
+    }) |text| {
+        var node = try mod.Node.init(allocator, io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &node, .all));
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.exists(io, &node));
+    }
 }
 
 test "container backend passes the conformance suite" {

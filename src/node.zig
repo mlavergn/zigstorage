@@ -19,8 +19,14 @@ const mod = @import("module.zig");
 ///
 /// Two defaults make an address complete rather than optional. A text naming no
 /// scheme — or one no backend owns — is a `file://` address; an empty authority
-/// is `localhost`. So `scheme` and `host` are never null, and construction fails
-/// only on a malformed escape.
+/// is `localhost`. So `scheme` and `host` are never null.
+///
+/// What an address may *carry* is narrower than what a URL may spell. A port and
+/// a query are kept for the network schemes and refused for the local ones, which
+/// resolve through the path and cannot see either; userinfo and a fragment are
+/// refused everywhere, since neither is ever transmitted. Each of these was once
+/// dropped in silence, which let two spellings name one asset while reading as
+/// two different nodes — so they are `InvalidUrl` at construction instead.
 ///
 /// The mutable attributes (`size`, `content_type`, `etag`, timestamps, `owner`)
 /// are filled in place by `fetchAttributes` or `enumerate`, matching the Swift
@@ -69,17 +75,17 @@ pub const Node = struct {
     modified: ?i64 = null,
     owner: ?[:0]const u8 = null,
 
-    /// A node addressing `url_text`, owning the backend its scheme names.
+    /// Creates a node addressing `url_text`, owning the backend its scheme names.
     ///
     /// The address is canonicalised rather than kept verbatim: escapes are decoded
     /// and re-encoded by one rule, a text naming no routable scheme becomes a
     /// `file://` address, and an empty authority becomes `localhost`. Fails with
-    /// `InvalidUrl` only on a malformed percent escape.
+    /// `InvalidUrl` on a malformed percent escape, on userinfo or a fragment, and
+    /// on a port or query given to a scheme that cannot carry one.
     ///
     /// - `allocator`: Allocator to draw from.
     /// - `io`: I/O implementation every operation runs under.
-    /// - `environ`: Process environment, which `container://` resolves its base
-    ///   directory from. Ignored by every other scheme.
+    /// - `environ`: Process environment; only `container://` reads it.
     /// - `url_text`: The URL to address.
     /// - Returns: A node owning its own copies of the address and its own backend.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url_text: []const u8) mod.StorageError!Self {
@@ -94,7 +100,7 @@ pub const Node = struct {
         };
     }
 
-    /// Release the backend, the address, and any populated attributes.
+    /// Releases the backend, the address, and any populated attributes.
     ///
     /// Discards an open session rather than committing it: a staged replacement
     /// was never promised to anyone, so dropping a node must not publish one.
@@ -107,76 +113,108 @@ pub const Node = struct {
         self.url.deinit();
     }
 
-    /// The canonical address: decoded, then re-encoded by one rule.
+    /// Reports the canonical address: decoded, then re-encoded by one rule.
     ///
-    /// The spelling to store, hand to another process, or address again. Not
-    /// necessarily the one passed to `init`.
+    /// The spelling to store, hand to another process, or address again — and not
+    /// necessarily the one passed to `init`, since `a b.json` and `a%20b.json`
+    /// canonicalise to one address. Borrowed rather than owned, so a caller keeping it
+    /// past the node's life must copy it.
+    ///
     /// - Returns: The canonical address, borrowed until this node is released.
     pub fn urlString(self: *const Self) []const u8 {
         return self.url.text;
     }
 
-    /// Which backend this address routes to. Never absent: an address naming no
-    /// routable scheme is a `file://` address.
+    /// Reports which backend this address routes to.
+    ///
+    /// Never absent: text naming no routable scheme is read as a `file://` address, so
+    /// every node routes somewhere. The scheme is fixed at `init` and selects the
+    /// backend, so it never changes over a node's life.
+    ///
     /// - Returns: The scheme that owns this address.
     pub fn scheme(self: *const Self) mod.Scheme {
         return self.url.scheme();
     }
 
-    /// The container within the scheme — a bucket, or `localhost` for the local
-    /// backends. Never absent: an empty authority resolves to `localhost`.
-    /// - Returns: The container within the scheme.
+    /// Reports the container within the scheme.
+    ///
+    /// A remote authority for the network schemes, and `localhost` for the local ones.
+    /// Never absent and never empty: an address whose authority is missing or empty
+    /// resolves to `localhost`.
+    ///
+    /// - Returns: The container within the scheme, borrowed until this node is released.
     pub fn host(self: *const Self) []const u8 {
         return self.url.host();
     }
 
-    /// The address with every escape decoded, for display.
+    /// Reports the address with every escape decoded, for display.
     ///
     /// **Not an address to pass back in.** Decoding is lossy for the characters
     /// that delimit a URL: the decoded form of `memory:///a%23b.json` carries a
-    /// literal `#`, which re-parses as a different node. `url` is the spelling to
-    /// store, hand to another process, or feed to `init`.
+    /// literal `#`, which now fails to parse at all rather than quietly naming a
+    /// different node — an improvement, but still not a round trip. `url` is the
+    /// spelling to store, hand to another process, or feed to `init`.
     ///
     /// - Returns: The decoded address, borrowed until this node is released.
     pub fn absoluteString(self: *const Self) []const u8 {
         return self.url.absoluteString();
     }
 
-    /// The key within the container, percent-decoded and without a leading slash.
+    /// Reports the key within the container, decoded and without a leading slash.
     ///
     /// The form every backend resolves against, which is why it is decoded — a
-    /// filesystem path and a map key are bytes, not a URL.
-    /// - Returns: The key within the container, decoded and without a leading slash.
+    /// filesystem path and a map key are bytes rather than a URL. A `container://` or
+    /// `bundle://` key is relative to a root the address never spells, so this is not
+    /// the path the asset occupies on disk.
+    ///
+    /// - Returns: The key within the container, borrowed until this node is released.
     pub fn path(self: *const Self) []const u8 {
         return self.url.path();
     }
 
-    /// Whether this address denotes a directory rather than an asset.
+    /// Reports whether this address denotes a directory rather than an asset.
     ///
-    /// A directory is an address a caller enumerates rather than reads, and the
+    /// A directory is an address a caller enumerates rather than reads, and the local
     /// backends refuse the byte operations on one, so the distinction has to be
-    /// answerable before either is attempted.
+    /// answerable before either is attempted. Answered from the address alone — a
+    /// trailing separator is the only marker — so no backend is consulted and nothing
+    /// is read. `http://` is the exception: a remote endpoint has no directories, so a
+    /// trailing slash is an ordinary address there and this answer is advisory rather
+    /// than binding.
+    ///
     /// - Returns: Whether the address denotes a directory.
     pub fn isDirectory(self: *const Self) bool {
         return self.url.isDirectory();
     }
 
-    /// Infer a content type from the address alone.
-    /// - Returns: The type the path extension implies, or
-    ///   `application/octet-stream` when it implies none.
+    /// Infers a content type from the address alone.
+    ///
+    /// Reads only the path's extension, so it answers without touching the asset and
+    /// says nothing about what is actually stored. The table is deliberately small,
+    /// and an extension it does not carry infers the generic type rather than failing.
+    ///
+    /// - Returns: The type the extension implies, or `application/octet-stream` for none.
     pub fn inferredContentType(self: *const Self) []const u8 {
         return mod.Mime.forPath(self.path());
     }
 
-    /// The caller's content type, falling back to the one implied by the URL. This
-    /// is what a backend records when a session commits.
+    /// Reports the content type a commit will record for this asset.
+    ///
+    /// The caller's own type when `setContentType` supplied one, and otherwise the
+    /// one the URL implies — so a backend committing a session never has to decide
+    /// between them. Borrowed: a caller-supplied type is invalidated by
+    /// `clearAttributes` or by setting another.
+    ///
     /// - Returns: The caller's content type, or the one implied by the URL.
     pub fn effectiveContentType(self: *const Self) []const u8 {
         return self.content_type orelse self.inferredContentType();
     }
 
-    /// Whether two addresses are the same. The decoded address is the whole
-    /// identity, so two spellings of one address compare equal.
+    /// Reports whether two nodes address the same asset.
+    ///
+    /// The decoded address is the whole identity, so two spellings of one address
+    /// compare equal and nothing else about either node is consulted — neither the
+    /// backend nor the attributes each happens to have read.
     ///
     /// - `other`: The address to compare against.
     /// - Returns: Whether both name the same asset.
@@ -184,16 +222,19 @@ pub const Node = struct {
         return self.url.eql(&other.url);
     }
 
-    /// Hash of the identity, for keying a node by address. Agrees with `eql`.
+    /// Hashes the identity, for keying a node by address.
     ///
-    /// Exists so a caller can key a map on a node without rebuilding an identity
-    /// of its own — one that would drift the moment canonicalisation changed.
+    /// Exists so a caller can key a map on a node without rebuilding an identity of
+    /// its own — one that would drift the moment canonicalisation changed. Agrees
+    /// with `eql`, and is stable for a node's whole life since the address is frozen
+    /// at `init`.
+    ///
     /// - Returns: A hash of the decoded address.
     pub fn hash(self: *const Self) u64 {
         return self.url.hash();
     }
 
-    /// Override the content type a commit records for this asset.
+    /// Overrides the content type a commit records for this asset.
     ///
     /// Without one, the type is inferred from the path extension. Setting it is how
     /// a caller stores a body whose type the URL does not state — JSON under a
@@ -204,7 +245,7 @@ pub const Node = struct {
         try self.replaceOwned(&self.content_type, value);
     }
 
-    /// Record the entity tag a backend read for this asset.
+    /// Records the entity tag a backend read for this asset.
     ///
     /// Part of the attribute snapshot rather than a caller-facing knob: backends
     /// call this while populating attributes, and nothing a caller sets here
@@ -215,7 +256,7 @@ pub const Node = struct {
         try self.replaceOwned(&self.etag, value);
     }
 
-    /// Record the owning account a backend read for this asset.
+    /// Records the owning account a backend read for this asset.
     ///
     /// Part of the attribute snapshot rather than a caller-facing knob: backends
     /// call this while populating attributes, and nothing a caller sets here
@@ -226,7 +267,7 @@ pub const Node = struct {
         try self.replaceOwned(&self.owner, value);
     }
 
-    /// Forget everything known about the stored asset, leaving every attribute
+    /// Forgets everything known about the stored asset, leaving every attribute
     /// unset.
     ///
     /// Attributes are a snapshot taken by the last `fetchAttributes` or
@@ -256,8 +297,16 @@ pub const Node = struct {
     // of the sentence, and nothing else appears in it. Each dispatches to the
     // backend the node owns, which its scheme selected at `init`.
 
-    /// Read up to `range` bytes. The result is owned by the caller and freed with
-    /// the allocator this node was built with.
+    /// Reads up to `range` bytes of this asset.
+    ///
+    /// The result is owned by the caller and freed with the allocator this node was
+    /// built with. A range wider than the asset yields what is there rather than
+    /// failing, and one starting at or past the end yields no bytes at all — reading
+    /// beyond the end is a question with an answer, not an error. Fails with
+    /// `NotFound` when nothing is stored, which is what keeps a missing asset
+    /// distinguishable from an empty one, and with `NotADirectory` on an address
+    /// ending in a separator. While a session is open this still returns the
+    /// previously committed contents, never what the session has staged.
     ///
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
@@ -267,7 +316,7 @@ pub const Node = struct {
         };
     }
 
-    /// Stream up to `range` bytes into `writer`, without materialising a copy.
+    /// Streams up to `range` bytes into `writer`, without materialising a copy.
     ///
     /// The read that never holds the asset whole, so one larger than memory can
     /// still be handed out. It also cannot straddle a commit, which repeated
@@ -282,7 +331,7 @@ pub const Node = struct {
         };
     }
 
-    /// Replace this asset's contents with everything `reader` yields, atomically.
+    /// Replaces this asset's contents with everything `reader` yields, atomically.
     ///
     /// The corollary to `streamTo`: that one hands an asset out a chunk at a time,
     /// this one takes one in the same way, so neither ever holds the whole body.
@@ -320,7 +369,7 @@ pub const Node = struct {
         try self.save();
     }
 
-    /// Begin replacing this asset's contents, staged until `save`.
+    /// Begins replacing this asset's contents, staged until `save`.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there, and the asset need not exist. `write`, `append`, and
@@ -329,16 +378,15 @@ pub const Node = struct {
     /// sees the old contents or the new ones and never a partial asset.
     ///
     /// `close` ends the session without committing, as does `deinit`. Opening a
-    /// second session on
-    /// one node fails rather than silently discarding the first. `bundle://` reports
-    /// `Unsupported`, being read-only.
+    /// second session on one node fails rather than silently discarding the first,
+    /// and `bundle://` reports `Unsupported`, being read-only.
     pub fn open(self: *Self) mod.StorageError!void {
         return switch (self.backend) {
             inline else => |*backend| backend.open(self.io, self),
         };
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// The counterpart to `save`, and not an error path: closing a session a caller
     /// decided not to keep is ordinary. Whatever was staged is discarded — nothing
@@ -355,11 +403,12 @@ pub const Node = struct {
         }
     }
 
-    /// Whether a replacement is staged and awaiting `save`.
+    /// Reports whether a replacement is staged and awaiting `save`.
     ///
     /// Advisory only, and deliberately unlocked: another operation may commit or
     /// discard the session the instant this returns, so it answers "did I open
     /// one" rather than gating anything.
+    ///
     /// - Returns: Whether a session is open on this node.
     pub fn isOpen(self: *const Self) bool {
         return switch (self.backend) {
@@ -367,11 +416,18 @@ pub const Node = struct {
         };
     }
 
-    /// Overwrite part of this asset, which must already exist.
+    /// Overwrites part of this asset, which must already exist.
+    ///
+    /// The in-place counterpart to a session: it edits what is stored rather than
+    /// staging a replacement, so editing part of a large asset does not rewrite the
+    /// rest. A write is neither atomic nor durable on its own — a reader on another
+    /// node can see it part-way, and `save` is what makes it survive a crash. Inside
+    /// a session the same call builds the staged contents instead. Fails with
+    /// `NotFound` when the asset does not exist, since a write never creates, and
+    /// with `Permanent` at an offset past the end rather than leaving a sparse hole.
     ///
     /// - `bytes`: The contents to lay down.
-    /// - `offset`: Where the overwrite starts. Must be within the asset —
-    ///   writing past the end fails rather than leaving a hole.
+    /// - `offset`: Where the overwrite starts; must be within the asset.
     /// - `length`: How much of `bytes` to use.
     pub fn write(self: *Self, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
         return switch (self.backend) {
@@ -379,7 +435,7 @@ pub const Node = struct {
         };
     }
 
-    /// Append to this asset, which must already exist.
+    /// Appends to this asset, which must already exist.
     ///
     /// Extends without reading what is already stored, and inside a session it is
     /// how a body is built a piece at a time — which is what lets an asset larger
@@ -392,10 +448,13 @@ pub const Node = struct {
         };
     }
 
-    /// Shrink this asset. Never extends.
+    /// Shrinks this asset to at most `length` bytes.
     ///
-    /// The only way to make an asset smaller in place. Extending is `write` or
-    /// `append`, so a length past the end is a no-op rather than a sparse hole.
+    /// The only way to make an asset smaller in place, and shrink-only: extending is
+    /// `write` or `append`, so a length at or past the end is a no-op rather than a
+    /// zero-extension. Neither atomic nor durable on its own — `save` is what makes it
+    /// survive a crash. Fails with `NotFound` when the asset does not exist, and with
+    /// `Unsupported` on `bundle://`, or on `http://` for a non-zero length.
     ///
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, length: u64) mod.StorageError!void {
@@ -404,7 +463,7 @@ pub const Node = struct {
         };
     }
 
-    /// Commit a staged replacement, or make this asset durable when none is staged.
+    /// Commits a staged replacement, or makes this asset durable when none is staged.
     ///
     /// **With a session open this is the commit point.** The staged contents become
     /// visible and durable together: a reader sees either the previous contents or
@@ -427,17 +486,22 @@ pub const Node = struct {
         };
     }
 
-    /// Open a walk over every asset beneath this address. The caller must `close`
-    /// the returned iterator.
+    /// Opens a walk over every asset beneath this address.
     ///
-    /// - Returns: An open walk; the caller must close it.
+    /// Hands back an iterator rather than an array because a disk walk recurses and
+    /// one page of results can be arbitrarily large. The walk is recursive, yields
+    /// only assets and never the directories between them, and each URL it hands back
+    /// is borrowed until the following `next` or `close`. `http://` reports
+    /// `Unsupported`, having no listing verb at all.
+    ///
+    /// - Returns: An open walk; the caller must close it, even when abandoning it early.
     pub fn enumerate(self: *Self) mod.StorageError!mod.NodeIterator {
         return switch (self.backend) {
             inline else => |*backend| backend.enumerate(self.io, self),
         };
     }
 
-    /// Populate this node's attributes in place.
+    /// Populates this node's attributes in place.
     ///
     /// Size, type, and timestamps without reading the bytes, which is the whole
     /// reason to ask. Populating in place rather than returning a struct matches
@@ -448,7 +512,7 @@ pub const Node = struct {
         };
     }
 
-    /// Delete this asset, failing if it is not there.
+    /// Deletes this asset, failing if it is not there.
     ///
     /// Failing rather than succeeding silently tells a caller deleting something
     /// it believed existed that it did not. Not durable: making an unlink survive
@@ -459,7 +523,7 @@ pub const Node = struct {
         };
     }
 
-    /// Whether anything exists at this address.
+    /// Reports whether anything exists at this address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so a caller
     /// deciding whether there is anything worth reading wants `isEmpty`.
@@ -471,7 +535,7 @@ pub const Node = struct {
         };
     }
 
-    /// Whether the asset is present but holds no bytes.
+    /// Reports whether the asset is present but holds no bytes.
     ///
     /// The question `exists` cannot answer: a zero-length asset exists, so a caller
     /// deciding whether there is anything to read needs this rather than that.
@@ -487,14 +551,13 @@ pub const Node = struct {
         return (self.size orelse 0) == 0;
     }
 
-    /// Build the backend that owns a scheme.
+    /// Builds the backend that owns a scheme.
     ///
     /// The whole of the scheme-to-backend mapping: a scheme cannot be added without
     /// being handled here as well as at every dispatch site.
     ///
     /// - `allocator`: Allocator the backend draws from.
-    /// - `environ`: Process environment, which `container://` resolves its base
-    ///   directory from. Ignored by every other scheme.
+    /// - `environ`: Process environment; only `container://` reads it.
     /// - `owner`: The scheme whose backend is wanted.
     /// - Returns: The backend owning the scheme; the caller must deinit it.
     fn backendFor(allocator: std.mem.Allocator, environ: std.process.Environ, owner: mod.Scheme) mod.Backend {
@@ -505,11 +568,16 @@ pub const Node = struct {
             .memory => .{ .memory = .init(allocator) },
             .container => .{ .container = .init(allocator, environ) },
             .bundle => .{ .bundle = .init(allocator) },
+            .http => .{ .http = .init(allocator) },
+            .https => .{ .https = .init(allocator) },
         };
     }
 
-    /// Replace an owned optional string with a copy of `value`. The previous value
-    /// survives if the copy cannot be made.
+    /// Replaces an owned optional string with a copy of `value`.
+    ///
+    /// The previous value survives when the copy cannot be made, so a failed set
+    /// never leaves an attribute dangling or half-assigned. `value` need not outlive
+    /// the call, and the old text is invalidated once the copy succeeds.
     ///
     /// - `field`: The attribute field to replace.
     /// - `value`: The replacement text, or null to clear.
@@ -586,6 +654,30 @@ test "a node builds the backend its scheme names" {
     var bundle = mod.Node.backendFor(allocator, .{ .block = .empty }, .bundle);
     defer bundle.deinit();
     try std.testing.expect(bundle == .bundle);
+
+    // Two tags over one backend type. The tag has to survive, because it is what
+    // the canonical address is rebuilt from — folding them would spell every
+    // `https://` address as `http://`.
+    var insecure = mod.Node.backendFor(allocator, .{ .block = .empty }, .http);
+    defer insecure.deinit();
+    try std.testing.expect(insecure == .http);
+
+    var secure = mod.Node.backendFor(allocator, .{ .block = .empty }, .https);
+    defer secure.deinit();
+    try std.testing.expect(secure == .https);
+}
+
+test "an https address keeps its scheme through canonicalisation" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "https://example.com/report.bin");
+    defer node.deinit();
+
+    // The consequence of the two tags being distinct, stated where a reader of
+    // `backendFor` will look for it.
+    try std.testing.expectEqual(mod.Scheme.https, node.scheme());
+    try std.testing.expectEqualStrings("https://example.com/report.bin", node.urlString());
+    try std.testing.expect(node.backend == .https);
 }
 
 test "two nodes at one memory address share a store" {

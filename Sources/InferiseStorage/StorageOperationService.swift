@@ -7,7 +7,7 @@ import Foundation
 /// Keeping the C calls here means the four service façades are one-line
 /// delegations rather than four copies of the marshalling.
 enum StorageOperationService {
-    /// Read up to `length` bytes from `offset`.
+    /// Reads up to `length` bytes from `offset`.
     ///
     /// The read that materialises: the bytes arrive as one `Data`, which is what a
     /// caller wants for anything it will hold anyway. Use `stream` when it will not.
@@ -27,7 +27,7 @@ enum StorageOperationService {
         return outcome.data ?? Data()
     }
 
-    /// Begin replacing the asset's contents, recording the node's content type.
+    /// Begins replacing the asset's contents, recording the node's content type.
     ///
     /// The staged contents start empty and are committed by `save`.
     /// - Parameters:
@@ -39,7 +39,7 @@ enum StorageOperationService {
         }
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// The counterpart to `save`, and not an error path: abandoning a replacement is
     /// ordinary. It is the one terminator that cannot touch the asset.
@@ -49,7 +49,7 @@ enum StorageOperationService {
         _ = inferise_storage_close(node.handle)
     }
 
-    /// Whether a replacement is staged and awaiting a commit.
+    /// Reports whether a replacement is staged and awaiting a commit.
     ///
     /// Synchronous and advisory: the answer can be stale the moment it returns, so
     /// it reports what this caller did rather than gating anything.
@@ -60,7 +60,7 @@ enum StorageOperationService {
         inferise_storage_is_open(node.handle)
     }
 
-    /// Overwrite up to `length` bytes at `offset` in an asset that must already exist.
+    /// Overwrites up to `length` bytes at `offset` in an asset that must already exist.
     ///
     /// Edits in place rather than staging a replacement, so changing part of a large
     /// asset does not rewrite the rest.
@@ -76,7 +76,7 @@ enum StorageOperationService {
         }
     }
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// Extends without reading what is already stored, and inside a session it is how
     /// a body is built a piece at a time.
@@ -90,9 +90,10 @@ enum StorageOperationService {
         }
     }
 
-    /// Shrink an asset. Never extends.
+    /// Shrinks an asset to at most `length` bytes.
     ///
-    /// The only way to make an asset smaller without rewriting it.
+    /// The only way to make an asset smaller without rewriting it, and shrink-only: a
+    /// length at or past the current size is a no-op rather than a zero-extension.
     /// - Parameters:
     ///   - node: The asset to shrink.
     ///   - length: The size to shrink to.
@@ -105,7 +106,7 @@ enum StorageOperationService {
         }
     }
 
-    /// Delete an asset, failing if it is not there.
+    /// Deletes an asset, failing if it is not there.
     ///
     /// Failing rather than succeeding silently tells a caller deleting something it
     /// believed existed that it did not.
@@ -120,7 +121,7 @@ enum StorageOperationService {
         }
     }
 
-    /// Commit a staged replacement, or make the asset durable when none is staged.
+    /// Commits a staged replacement, or makes the asset durable when none is staged.
     ///
     /// Two jobs behind one name because they are the same guarantee at different
     /// times: with a session open it is the commit point, and without one it makes
@@ -136,7 +137,7 @@ enum StorageOperationService {
         }
     }
 
-    /// Whether anything exists at the address.
+    /// Reports whether anything exists at the address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so a caller asking
     /// whether there is anything to read wants `isEmpty`.
@@ -153,7 +154,7 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
-    /// Whether the asset is present but holds no bytes.
+    /// Reports whether the asset is present but holds no bytes.
     ///
     /// Distinct from `exists`, which a zero-length asset also satisfies. Throws
     /// `.notFound` when nothing is there, and populates the node's attributes on
@@ -172,7 +173,7 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
-    /// Read the whole JSON document, or nil when there is nothing usable.
+    /// Reads the whole JSON document, or nil when there is nothing usable.
     ///
     /// Best-effort in the core: a missing, corrupt, or unreadable document arrives
     /// as no data rather than an error.
@@ -189,7 +190,7 @@ enum StorageOperationService {
         return outcome.data
     }
 
-    /// Store `data` as the whole JSON document, atomically.
+    /// Stores `data` as the whole JSON document, atomically.
     ///
     /// The core normalises what it is handed, so the bytes that land do not depend
     /// on which encoder produced them.
@@ -209,7 +210,7 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
-    /// Read one top-level key's value, or nil when it is absent.
+    /// Reads one top-level key's value, or nil when it is absent.
     ///
     /// Lets several stores share one file without any of them parsing the siblings.
     /// - Parameters:
@@ -226,7 +227,7 @@ enum StorageOperationService {
         return outcome.data
     }
 
-    /// Merge `data` in under `key`, leaving every sibling key untouched.
+    /// Merges `data` in under `key`, leaving every sibling key untouched.
     ///
     /// The core refuses the write when the document could not be read, which is what
     /// stops a transient failure from dropping keys another store owns.
@@ -247,7 +248,7 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
-    /// Populate the node's attributes in place.
+    /// Populates the node's attributes in place.
     ///
     /// Size, type, and timestamps without reading the bytes, which is the whole reason
     /// to ask. In place rather than returning a value, matching the node's
@@ -264,7 +265,7 @@ enum StorageOperationService {
         node.reloadAttributes()
     }
 
-    /// Build the C read request.
+    /// Builds the C read request.
     ///
     /// C has no optional, so the header spells "to the end" as a flag; the
     /// translation lives here rather than at each call site.
@@ -278,7 +279,7 @@ enum StorageOperationService {
         return inferise_storage_read_request(offset: UInt64(max(0, offset)), length: isBounded ? UInt64(max(0, length)) : 0, has_length: isBounded, options: options)
     }
 
-    /// Shared marshalling for the three write-shaped operations.
+    /// Marshals and submits one of the three write-shaped operations.
     ///
     /// `open`, `write`, and `append` differ only in which export they call, so the
     /// buffer and options handling is written once and cannot drift between them.
@@ -305,7 +306,7 @@ enum StorageOperationService {
         }
     }
 
-    /// Run `body` with a C string for an optional Swift string.
+    /// Runs `body` with a C string for an optional Swift string.
     ///
     /// Keeps the borrowed C string alive for exactly the call that uses it, which a
     /// returned pointer could not promise.

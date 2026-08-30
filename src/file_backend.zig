@@ -52,6 +52,20 @@ const StagedWrite = struct {
     length: u64 = 0,
 };
 
+/// The `file://` backend: the real filesystem, addressed directly or confined.
+///
+/// What a caller reaches for when the asset is an ordinary file and the address is
+/// the path. Reads are positional, so taking a slice of a very large file costs the
+/// slice rather than the file, and a replacement is staged in a sibling temp file
+/// and renamed over the destination — so a reader sees the previous contents or the
+/// new ones and never a half-written asset.
+///
+/// **Confinement is opt-in.** Built with `init` it addresses whatever the process
+/// can, which is what a trusted caller naming its own paths wants. Built with
+/// `initRooted`, or narrowed later with `setRoot`, every address resolves *beneath*
+/// that root and one that would climb out is refused — which is what any caller
+/// taking a path from somewhere it does not control wants instead, and what
+/// `container://` is built on.
 pub const FileBackend = struct {
     const Self = @This();
 
@@ -76,6 +90,11 @@ pub const FileBackend = struct {
     var sequence: std.atomic.Value(u64) = .init(0);
 
     allocator: std.mem.Allocator,
+    /// Directory every address resolves beneath, or null to address the filesystem
+    /// directly. Set to confine this backend to one subtree.
+    root: ?[]const u8 = null,
+    /// Whether `root` was copied here and must be released.
+    owns_root: bool = false,
     /// Guards `staged`, and nothing else — the filesystem arbitrates everything a
     /// session-less operation touches.
     ///
@@ -94,7 +113,7 @@ pub const FileBackend = struct {
     /// The replacement in progress, or null when no session is open.
     staged: ?StagedWrite = null,
 
-    /// Create a backend over the real filesystem.
+    /// Creates a backend over the real filesystem.
     ///
     /// Holds no root and no sandbox: a node can touch anything the process can,
     /// because the address is already an absolute path.
@@ -105,17 +124,54 @@ pub const FileBackend = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Release the backend, discarding any staged replacement.
+    /// Creates a backend confined to `root`.
+    ///
+    /// Every address then resolves *beneath* `root` rather than against the
+    /// filesystem: `file:///notes.txt` is `<root>/notes.txt`, and an address that
+    /// would climb out of the subtree is refused rather than followed. This is the
+    /// same arrangement `container://` uses, with the directory named by the caller
+    /// instead of derived from the platform.
+    ///
+    /// The root is borrowed, not copied, so it must outlive the backend. `setRoot`
+    /// is the copying form.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `root`: Directory every address resolves beneath.
+    /// - Returns: The initialised value.
+    pub fn initRooted(allocator: std.mem.Allocator, root: []const u8) Self {
+        return .{ .allocator = allocator, .root = root };
+    }
+
+    /// Confines this backend to `path`, or releases it back to the whole filesystem.
+    ///
+    /// The confinement lasts until it is replaced, so it holds across a session's
+    /// `open`, appends, and `save`. `path` need not outlive the call. Passing null
+    /// removes the confinement, which is what an unrooted backend already is.
+    ///
+    /// - `path`: Directory every address should resolve beneath, or null for none.
+    pub fn setRoot(self: *Self, path: ?[]const u8) mod.StorageError!void {
+        // Copied so the value outlives the caller's buffer, which for the FFI is a
+        // C string that may be freed the moment the submitting call returns.
+        const copy = if (path) |text| try self.allocator.dupe(u8, text) else null;
+        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.root = copy;
+        self.owns_root = copy != null;
+    }
+
+    /// Releases the backend, discarding any staged replacement and any owned root.
     ///
     /// Dropping a session rather than committing it is the safe default: an
     /// uncommitted replacement was never promised to anyone.
     pub fn deinit(self: *Self) void {
+        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.owns_root = false;
+        self.root = null;
         // Unlocked, unlike `close`: the backend is being destroyed, so anything
         // still holding a reference is a caller error no lock could rescue.
         self.discard();
     }
 
-    /// Begin a replacement of `node`, staged until `save` commits it.
+    /// Begins a replacement of `node`, staged until `save` commits it.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
     /// is already there. Nothing is visible to a reader until `save` commits it, and
@@ -136,7 +192,7 @@ pub const FileBackend = struct {
 
         const path = try self.absolutePath(node);
         errdefer self.allocator.free(path);
-        try self.ensureParent(io, path);
+        try Self.ensureParent(io, path);
 
         // Staged in a sibling temp file, so the destination is untouched for the
         // whole session and the rename that commits it never crosses a filesystem.
@@ -161,7 +217,7 @@ pub const FileBackend = struct {
         }
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// Whatever was staged is discarded; nothing here can overwrite the asset. Does
     /// nothing when no session is open, so it is safe to call unconditionally.
@@ -177,7 +233,7 @@ pub const FileBackend = struct {
         self.discard();
     }
 
-    /// Whether a replacement is staged and awaiting `save`.
+    /// Reports whether a replacement is staged and awaiting `save`.
     ///
     /// Advisory: unlocked, and stale the moment it returns even if it were not,
     /// since another operation may commit or discard the session immediately after.
@@ -187,10 +243,14 @@ pub const FileBackend = struct {
         return self.staged != null;
     }
 
-    /// Read up to `range` bytes. The result is owned by the caller.
+    /// Reads up to `range` bytes of the addressed file.
     ///
-    /// Reads positionally, so a slice of a huge file costs the slice rather than
-    /// the file.
+    /// The result is owned by the caller. Read positionally, so a slice of a huge file
+    /// costs the slice rather than the file, and a range running past the end yields
+    /// what is there rather than failing. Fails with `NotFound` when the file is
+    /// absent, `NotADirectory` on a directory address, and `Permission` when the
+    /// process cannot open it. Nothing prevents another writer reaching the same
+    /// inode mid-read, so a concurrent in-place write can land inside the result.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to read.
@@ -200,7 +260,7 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        var file = try self.openRead(io, node, path);
+        var file = try Self.openRead(io, node, path);
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
@@ -223,7 +283,7 @@ pub const FileBackend = struct {
         return self.allocator.realloc(bytes, read_count);
     }
 
-    /// Write up to `range` bytes into `writer`, without holding the asset in memory.
+    /// Writes up to `range` bytes into `writer`, without holding the asset in memory.
     ///
     /// Holds one descriptor for the whole transfer, which is what stops a commit
     /// splicing the previous contents onto the new ones part-way through.
@@ -236,7 +296,7 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        var file = try self.openRead(io, node, path);
+        var file = try Self.openRead(io, node, path);
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
@@ -260,8 +320,10 @@ pub const FileBackend = struct {
         }
     }
 
-    /// Overwrite bytes at `offset`. The asset must exist and the offset must be
-    /// within it.
+    /// Overwrites bytes at `offset` in an existing file.
+    ///
+    /// The asset must exist and the offset must be within it: a write never creates,
+    /// and one starting past the end fails rather than leaving a sparse hole.
     ///
     /// The bytes are visible to readers on return but need not have reached the
     /// storage medium; `save` is what makes them durable.
@@ -311,7 +373,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// The bytes are visible to readers on return but need not have reached the
     /// storage medium; `save` is what makes them durable.
@@ -340,7 +402,11 @@ pub const FileBackend = struct {
         file.writePositionalAll(io, bytes, stat.size) catch |err| return Self.mapError(err);
     }
 
-    /// Shrink an asset to at most `length` bytes. Never extends.
+    /// Shrinks an asset to at most `length` bytes.
+    ///
+    /// Truncation is shrink-only: a length at or past the current size is a no-op
+    /// rather than a zero-extension, so a caller capping an asset it has not measured
+    /// cannot accidentally grow it.
     ///
     /// The new size is visible to readers on return but need not have reached the
     /// storage medium; `save` is what makes it durable.
@@ -369,7 +435,7 @@ pub const FileBackend = struct {
         file.setLength(io, new_length) catch |err| return Self.mapError(err);
     }
 
-    /// Commit a staged replacement, or flush the asset when none is staged.
+    /// Commits a staged replacement, or flushes the asset when none is staged.
     ///
     /// **With a session open this is the commit point.** The staged contents become
     /// both visible and durable together: a reader sees either the previous contents
@@ -421,7 +487,7 @@ pub const FileBackend = struct {
         return Self.syncFile(io, file);
     }
 
-    /// Open a recursive walk over the regular files beneath the address.
+    /// Opens a recursive walk over the regular files beneath the address.
     ///
     /// Hands back a live walk rather than a list because a directory tree has no
     /// bound: collecting it first would cost the whole tree before the first
@@ -449,7 +515,7 @@ pub const FileBackend = struct {
         } };
     }
 
-    /// Populate the node's attributes from the filesystem.
+    /// Populates the node's attributes from the filesystem.
     ///
     /// Leaves `created` null: the platform stat this reaches carries no creation
     /// time, a documented divergence from the Swift package.
@@ -460,7 +526,7 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        const stat = try self.statPath(io, path) orelse return mod.StorageError.NotFound;
+        const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
         const modified = Self.toSeconds(stat.mtime);
 
         node.size = stat.size;
@@ -480,7 +546,7 @@ pub const FileBackend = struct {
         try node.setEtag(etag);
     }
 
-    /// Delete a regular file, failing if it is not there.
+    /// Deletes a regular file, failing if it is not there.
     ///
     /// Not durable, unlike a write: a crash can resurrect the entry, because
     /// making an unlink survive one needs a directory sync this library does not
@@ -494,13 +560,13 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
-        const stat = try self.statPath(io, path) orelse return mod.StorageError.NotFound;
+        const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
         if (stat.kind == .directory) return mod.StorageError.NotADirectory;
 
         std.Io.Dir.deleteFileAbsolute(io, path) catch |err| return Self.mapError(err);
     }
 
-    /// Whether anything exists at the path, file or directory.
+    /// Reports whether anything exists at the path, file or directory.
     ///
     /// Directories count, unlike in `read`, because the question is presence
     /// rather than readability.
@@ -511,10 +577,41 @@ pub const FileBackend = struct {
     pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
-        return try self.statPath(io, path) != null;
+        return try Self.statPath(io, path) != null;
     }
 
-    /// Translate a native failure into the closest storage error.
+    /// Reports whether a relative address stays inside a root.
+    ///
+    /// **The containment rule every rooted scheme shares.** `container://` and any
+    /// confined `file://` both join a caller-supplied path onto a directory, and
+    /// joining alone confines nothing: the path is not normalised on the way in, so
+    /// a `..` segment survives canonicalisation and the join hands the operating
+    /// system a way back out of the subtree. Percent-encoding does not hide it
+    /// either — `%2e%2e` is decoded before this sees it.
+    ///
+    /// Public because the container backend enforces the same rule over its own
+    /// derived directory, on the same terms as `mapError`.
+    ///
+    /// The root itself is not a parameter: what makes a relative address escape is
+    /// a property of the address, so the same check serves every root.
+    ///
+    /// - `path`: The node's decoded path, relative to the root it is joined onto.
+    /// - Returns: Whether the path stays inside.
+    pub fn isConfined(path: []const u8) bool {
+        // An absolute path is not relative to anything, and a `..` segment is the
+        // whole of how a relative one climbs out. Both are refused; a `.` segment
+        // is harmless but pointless, and is left alone.
+        if (std.mem.startsWith(u8, path, "/")) return false;
+        if (mod.is_windows and std.mem.indexOfScalar(u8, path, ':') != null) return false;
+
+        var walk = std.mem.splitScalar(u8, path, '/');
+        while (walk.next()) |segment| {
+            if (std.mem.eql(u8, segment, "..")) return false;
+        }
+        return true;
+    }
+
+    /// Translates a native failure into the closest storage error.
     ///
     /// Public because the disk walk in `NodeIterator` maps the same failures.
     ///
@@ -546,7 +643,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Open for reading, rejecting directories and mapping absence to `NotFound`.
+    /// Opens for reading, rejecting directories and mapping absence to `NotFound`.
     ///
     /// The one place a read-shaped operation turns a platform error into the
     /// library's, so `read` and `streamTo` cannot classify the same failure
@@ -556,15 +653,14 @@ pub const FileBackend = struct {
     /// - `node`: The asset being opened.
     /// - `path`: The resolved filesystem path.
     /// - Returns: An open file; the caller must close it.
-    fn openRead(self: *Self, io: std.Io, node: *mod.Node, path: []const u8) mod.StorageError!std.Io.File {
-        _ = self;
+    fn openRead(io: std.Io, node: *mod.Node, path: []const u8) mod.StorageError!std.Io.File {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
         return std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only }) catch |err| {
             return Self.mapError(err);
         };
     }
 
-    /// Open an existing regular file for in-place mutation.
+    /// Opens an existing regular file for in-place mutation.
     ///
     /// Never creates: an in-place mutation edits what is already stored, and
     /// creating here would silently turn a mistaken address into a new file.
@@ -583,7 +679,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Push a file's contents to the storage medium.
+    /// Pushes a file's contents to the storage medium.
     ///
     /// Any failure reports `NotDurable`, never an ordinary write error.
     ///
@@ -603,7 +699,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Stat a path, or null when nothing is there.
+    /// Stats a path, or null when nothing is there.
     ///
     /// Absence is an answer rather than an error, so the callers that ask "is
     /// anything there" need no error handling at all.
@@ -611,8 +707,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The filesystem path to stat.
     /// - Returns: The file's metadata, or null when nothing is there.
-    fn statPath(self: *Self, io: std.Io, path: []const u8) mod.StorageError!?std.Io.File.Stat {
-        _ = self;
+    fn statPath(io: std.Io, path: []const u8) mod.StorageError!?std.Io.File.Stat {
         var file = std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only }) catch |err| {
             return switch (err) {
                 error.FileNotFound => null,
@@ -636,15 +731,14 @@ pub const FileBackend = struct {
         return file.stat(io) catch |err| Self.mapError(err);
     }
 
-    /// Create the parent directory chain for `path`.
+    /// Creates the parent directory chain for `path`.
     ///
     /// Storing an asset should not require the caller to build the tree above it
     /// first, which is what every other backend already implies.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: Path whose parent directories are created.
-    fn ensureParent(self: *Self, io: std.Io, path: []const u8) mod.StorageError!void {
-        _ = self;
+    fn ensureParent(io: std.Io, path: []const u8) mod.StorageError!void {
         const parent = std.fs.path.dirname(path) orelse return;
         std.Io.Dir.cwd().createDirPath(io, parent) catch |err| {
             log.debug("{s}:{d} :: cannot create parent [{s}] [{t}]", .{
@@ -654,7 +748,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Take the session lock, mapping cancellation onto the storage error set.
+    /// Takes the session lock, mapping cancellation onto the storage error set.
     ///
     /// Serialises a node's session so two operations cannot race its staged state
     /// — losing a length update, or closing a temp file another is still writing
@@ -665,7 +759,7 @@ pub const FileBackend = struct {
         self.lock.lock(io) catch return mod.StorageError.Cancelled;
     }
 
-    /// Make a staged replacement durable and swap it in, closing the staged file
+    /// Makes a staged replacement durable and swaps it in, closing the staged file
     /// either way.
     ///
     /// Either the new contents land whole or the previous ones survive untouched;
@@ -696,8 +790,12 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Remove a temp file that will never be committed. The staged file must
-    /// already be closed.
+    /// Removes a temp file that will never be committed.
+    ///
+    /// The staged file must already be closed, because Windows refuses to delete a
+    /// file that is still open. Cannot fail: a temp file that will not go away is
+    /// logged and left behind rather than turned into an error on a path that is
+    /// already abandoning the write.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The temp file to remove.
@@ -709,8 +807,12 @@ pub const FileBackend = struct {
         };
     }
 
-    /// End any open session, discarding whatever it staged. Called with the session
-    /// lock held, or from `deinit` where there is nothing left to contend with.
+    /// Ends any open session, discarding whatever it staged.
+    ///
+    /// The destination is left exactly as it was — nothing here can publish a staged
+    /// replacement. Does nothing when no session is open, so it is safe on an
+    /// unwinding path. Must be called with the session lock held, or from `deinit`
+    /// where there is nothing left to contend with.
     fn discard(self: *Self) void {
         const staged = self.staged orelse return;
         self.staged = null;
@@ -722,9 +824,13 @@ pub const FileBackend = struct {
         self.allocator.free(staged.dest_path);
     }
 
-    /// A sibling path for a session's temp file, unpredictable to anyone but this
-    /// process. A sibling, not a temp dir, so the rename never crosses a filesystem
-    /// boundary.
+    /// Builds a sibling path for a session's temp file.
+    ///
+    /// A sibling rather than a path in a temp directory, so the commit's rename never
+    /// crosses a filesystem boundary. The name is unpredictable to anyone but this
+    /// process, which is what stops whoever can write to that directory from
+    /// pre-creating it as a symlink the staging open would follow. Fails only when the
+    /// path cannot be allocated.
     ///
     /// - `io`: I/O implementation the randomness is drawn from.
     /// - `path`: The destination the temp file sits beside.
@@ -741,7 +847,7 @@ pub const FileBackend = struct {
         });
     }
 
-    /// The real filesystem path a `file://` node addresses.
+    /// Converts a `file://` address into the filesystem path it names.
     ///
     /// The single translation from address to path, so the platform difference in
     /// how a path is rooted is decided once rather than at each operation.
@@ -750,13 +856,29 @@ pub const FileBackend = struct {
     /// - Returns: The filesystem path, owned by the caller.
     fn absolutePath(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
         const path = node.path();
+
+        // Confined: the address names a place *inside* the root, so the two are
+        // joined and the result has to still be inside it.
+        if (self.root) |root| {
+            if (!Self.isConfined(path)) {
+                log.debug("{s}:{d} :: address escapes the root [{s}] [{s}]", .{
+                    @src().file, @src().line, root, path,
+                });
+                return mod.StorageError.InvalidUrl;
+            }
+            const joined = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ root, path }) catch {
+                return mod.StorageError.OutOfMemory;
+            };
+            return joined;
+        }
+
         // `Node.path` strips the leading separator; on POSIX the resource is
         // rooted, while a Windows URL already carries its drive letter.
         if (mod.is_windows) return self.allocator.dupe(u8, path);
         return std.fmt.allocPrint(self.allocator, "/{s}", .{path});
     }
 
-    /// Unix seconds from an `Io.Timestamp`.
+    /// Converts an `Io.Timestamp` into Unix seconds.
     ///
     /// Attributes carry seconds because that is the resolution every backend can
     /// agree on, so the finer value is truncated once, here.
@@ -779,7 +901,12 @@ const TempDirectory = struct {
     io: std.Io,
     path: []const u8,
 
-    /// Create a uniquely named throwaway directory.
+    /// Creates a uniquely named throwaway directory.
+    ///
+    /// Randomly named rather than derived from the label alone, because the suite
+    /// runs in parallel: two cases sharing a directory would delete each other's
+    /// assets, and that failure reads as a bug in the backend rather than in the
+    /// fixture.
     ///
     /// - `allocator`: Allocator to draw from.
     /// - `io`: I/O implementation the operation runs under.
@@ -797,7 +924,11 @@ const TempDirectory = struct {
         return .{ .allocator = allocator, .io = io, .path = path };
     }
 
-    /// Remove the directory and everything under it.
+    /// Removes the directory and everything under it.
+    ///
+    /// A failure here is logged rather than raised: the directory is under the
+    /// system temp root, so a leaked one is untidy rather than harmful, and
+    /// failing the teardown would mask whatever the test was actually asserting.
     fn deinit(self: *Self) void {
         std.Io.Dir.cwd().deleteTree(self.io, self.path) catch |err| {
             log.warn("{s}:{d} :: leaked temp dir [{s}] [{t}]", .{ @src().file, @src().line, self.path, err });
@@ -805,7 +936,11 @@ const TempDirectory = struct {
         self.allocator.free(self.path);
     }
 
-    /// The `file://` URL prefix addressing this directory.
+    /// Reports the `file://` URL prefix addressing this directory.
+    ///
+    /// The conformance suite is generic over the backend and addresses assets by
+    /// prefix, so this is what binds those shared cases to this fixture's
+    /// directory.
     ///
     /// - `buffer`: Where the URL is written.
     /// - Returns: The URL prefix, written into `buffer`.
@@ -813,6 +948,102 @@ const TempDirectory = struct {
         return std.fmt.bufPrint(buffer, "file://{s}", .{self.path});
     }
 };
+
+test "a confined backend resolves beneath its root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var directory = try TempDirectory.init(allocator, io, "rooted");
+    defer directory.deinit();
+
+    var backend = mod.FileBackend.initRooted(allocator, directory.path);
+    defer backend.deinit();
+
+    // The address names a place inside the root, so it is joined onto it rather
+    // than addressing the filesystem directly.
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///notes.txt");
+    defer node.deinit();
+
+    try backend.open(io, &node);
+    try backend.append(io, &node, "confined");
+    try backend.save(io, &node);
+
+    const bytes = try backend.read(io, &node, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("confined", bytes);
+}
+
+test "a confined backend refuses an address that climbs out" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var directory = try TempDirectory.init(allocator, io, "escape");
+    defer directory.deinit();
+
+    var backend = mod.FileBackend.initRooted(allocator, directory.path);
+    defer backend.deinit();
+
+    // Every spelling of the climb, including the one the URL layer decodes into a
+    // `..` that a check on the caller's text would never have seen.
+    for ([_][]const u8{
+        "file:///../outside.txt",
+        "file:///a/../../outside.txt",
+        "file:///%2e%2e/outside.txt",
+    }) |text| {
+        var node = try mod.Node.init(allocator, io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &node, .all));
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.open(io, &node));
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.remove(io, &node));
+    }
+}
+
+test "an unrooted backend still addresses the filesystem directly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var directory = try TempDirectory.init(allocator, io, "unrooted");
+    defer directory.deinit();
+
+    var backend = mod.FileBackend.init(allocator);
+    defer backend.deinit();
+
+    var buffer: [512]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buffer, "file://{s}/plain.txt", .{directory.path});
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+    defer node.deinit();
+
+    // Confinement is opt-in: without a root the absolute address is honoured, which
+    // is what every existing caller depends on.
+    try backend.open(io, &node);
+    try backend.append(io, &node, "direct");
+    try backend.save(io, &node);
+    try std.testing.expect(try backend.exists(io, &node));
+}
+
+test "confinement survives being replaced" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var directory = try TempDirectory.init(allocator, io, "setroot");
+    defer directory.deinit();
+
+    var backend = mod.FileBackend.init(allocator);
+    defer backend.deinit();
+
+    // Copied rather than borrowed, so a caller's buffer need not outlive the call.
+    var scratch: [512]u8 = undefined;
+    const copy = try std.fmt.bufPrint(&scratch, "{s}", .{directory.path});
+    try backend.setRoot(copy);
+    @memset(&scratch, 0);
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///kept.txt");
+    defer node.deinit();
+    try backend.open(io, &node);
+    try backend.append(io, &node, "kept");
+    try backend.save(io, &node);
+    try std.testing.expect(try backend.exists(io, &node));
+}
 
 test "file backend passes the conformance suite" {
     const allocator = std.testing.allocator;

@@ -42,12 +42,15 @@ public enum StorageError: Error, Sendable, Equatable {
     /// `append` that already landed would append twice.
     case notDurable
 
-    /// Rebuild the typed case from the code the C boundary reports.
-    /// - Parameter code: The code the C boundary reported.
-    /// Exists so the wrapper reconstructs its own typed error rather than
-    /// inspecting strings: the C boundary is the one place the error set degrades
-    /// to integers, and this is where it comes back.
+    /// Rebuilds the typed case from the code the C boundary reports.
     ///
+    /// Exists so the wrapper reconstructs its own typed error rather than inspecting
+    /// strings: the C boundary is the one place the error set degrades to integers, and
+    /// this is where it comes back. A code this wrapper does not recognise — one added
+    /// to the core but not yet mirrored here — maps to `.permanent`, so an unknown
+    /// failure is never silently read as success.
+    ///
+    /// - Parameter code: The code the C boundary reported.
     /// - Returns: The matching typed error.
     static func from(_ code: inferise_storage_error) -> Self {
         switch code {

@@ -17,7 +17,7 @@ const DecodedComponent = struct {
     /// The decoded text, a prefix of `buffer`.
     text: []const u8,
 
-    /// Decode `component`, allocating exactly once.
+    /// Decodes `component`, allocating exactly once.
     ///
     /// One allocation for both the buffer and the text so the slices `NodeUrl`
     /// hands out can never be moved by a later resize.
@@ -37,7 +37,7 @@ const DecodedComponent = struct {
         return .{ .buffer = buffer, .text = text };
     }
 
-    /// Release the decoded component.
+    /// Releases the decoded component.
     ///
     /// Frees the buffer rather than the text, which is a subslice of it — the
     /// reason both are kept.
@@ -46,6 +46,24 @@ const DecodedComponent = struct {
     fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         allocator.free(self.buffer);
     }
+};
+
+/// The parts every spelling of an address is assembled from.
+///
+/// Bundled because the two assemblers take the same five values and differ only
+/// in how they write them, so passing them separately would be two
+/// five-parameter signatures that have to be kept in step by hand.
+const AddressParts = struct {
+    /// The scheme the address routes to.
+    owner: mod.Scheme,
+    /// The decoded authority.
+    host_text: []const u8,
+    /// The decoded path, without its leading slash.
+    path_text: []const u8,
+    /// The port from the authority, or null when the address named none.
+    port_value: ?u16,
+    /// The verbatim query, or null when the address carried none.
+    query_text: ?[]const u8,
 };
 
 /// An address, canonicalised: the whole of what a `Node` knows about where it
@@ -58,9 +76,12 @@ const DecodedComponent = struct {
 /// `absolute` is the decoded one, for display.
 ///
 /// Two defaults make an address complete rather than optional: a text naming no
-/// routable scheme is a `file://` address, and an empty authority is `localhost`.
-/// So `scheme` and `host` are never absent, and construction fails only on a
-/// malformed escape.
+/// routable scheme is a `file://` address, and an empty authority is `localhost`,
+/// so `scheme` and `host` are never absent.
+///
+/// What an address may carry is narrower than what a URL may spell. Construction
+/// fails on a malformed escape, on userinfo or a fragment, and on a port or query
+/// given to a scheme that resolves through the path and so cannot see one.
 ///
 /// Split out of `Node` because it is a subject in its own right — parsing,
 /// encoding, and identity have nothing to do with reading or writing bytes, and
@@ -89,8 +110,19 @@ pub const NodeUrl = struct {
     host_component: DecodedComponent,
     /// Percent-decoded path, without its leading slash.
     path_component: DecodedComponent,
+    /// The port from the authority, or null when the address named none.
+    ///
+    /// Never defaulted, unlike the scheme and the host: synthesising `:443` for
+    /// an `https://` address would need a scheme-to-default-port table, which is
+    /// per-scheme URL knowledge this type exists to avoid. The consequence is
+    /// that an explicit `:443` and an absent port are distinct addresses.
+    port_value: ?u16,
+    /// The query, **carried verbatim** rather than decoded, or null when the
+    /// address carried none. See `query` for why it is the one component that
+    /// does not decode.
+    query_text: ?[]const u8,
 
-    /// Parse and canonicalise `url_text`.
+    /// Parses and canonicalises `url_text`.
     ///
     /// The single point at which an address becomes canonical, so every backend
     /// keys on one spelling and no two of them can disagree about what an address
@@ -115,19 +147,40 @@ pub const NodeUrl = struct {
         else
             Self.default_scheme;
 
+        // Before anything is allocated, so a refused address costs nothing.
+        try Self.rejectUnrepresentable(parsed, routed, url_text);
+
         var host_component = try Self.decodeHost(allocator, parsed);
         errdefer host_component.deinit(allocator);
 
         var path_component = try Self.decodePath(allocator, parsed, url_text);
         errdefer path_component.deinit(allocator);
 
-        const text = Self.canonicalUrl(allocator, routed, host_component.text, path_component.text) catch {
+        const port_value: ?u16 = if (parsed) |found| found.port else null;
+
+        const query_text: ?[]const u8 = if (Self.queryOf(parsed)) |raw|
+            try allocator.dupe(u8, raw)
+        else
+            null;
+        errdefer if (query_text) |value| allocator.free(value);
+
+        const text = Self.canonicalUrl(allocator, .{
+            .owner = routed,
+            .host_text = host_component.text,
+            .path_text = path_component.text,
+            .port_value = port_value,
+            .query_text = query_text,
+        }) catch {
             return mod.StorageError.OutOfMemory;
         };
         errdefer allocator.free(text);
 
-        const absolute = try std.fmt.allocPrint(allocator, "{s}://{s}/{s}", .{
-            routed.toString(), host_component.text, path_component.text,
+        const absolute = try Self.decodedUrl(allocator, .{
+            .owner = routed,
+            .host_text = host_component.text,
+            .path_text = path_component.text,
+            .port_value = port_value,
+            .query_text = query_text,
         });
 
         return .{
@@ -137,56 +190,106 @@ pub const NodeUrl = struct {
             .absolute = absolute,
             .host_component = host_component,
             .path_component = path_component,
+            .port_value = port_value,
+            .query_text = query_text,
         };
     }
 
-    /// Release both spellings and the decoded components.
+    /// Releases both spellings and the decoded components.
     ///
     /// An address owns every string it hands out, so nothing it returned outlives
     /// this call.
     pub fn deinit(self: *Self) void {
+        if (self.query_text) |value| self.allocator.free(value);
         self.path_component.deinit(self.allocator);
         self.host_component.deinit(self.allocator);
         self.allocator.free(self.absolute);
         self.allocator.free(self.text);
     }
 
-    /// Which backend this address routes to. Never absent: an address naming no
-    /// routable scheme is a `file://` address.
+    /// Reports which backend this address routes to.
+    ///
+    /// Never absent: text naming no routable scheme is read as a `file://` address,
+    /// so every address routes somewhere. The cost is that an unroutable scheme is
+    /// not rejected — `s3://bucket/key` resolves against the filesystem — which is
+    /// the price of the scheme never being optional.
+    ///
     /// - Returns: The scheme that owns this address.
     pub fn scheme(self: *const Self) mod.Scheme {
         return self.scheme_value;
     }
 
-    /// The container within the scheme — a bucket, or `localhost` for the local
-    /// backends. Never absent: an empty authority resolves to `localhost`.
-    /// - Returns: The container within the scheme.
+    /// Reports the container within the scheme.
+    ///
+    /// A remote authority for the network schemes, and `localhost` for the local
+    /// ones. Never absent and never empty: an address whose authority is missing or
+    /// empty resolves to `localhost`, so no caller has to decide what an absent one
+    /// meant.
+    ///
+    /// - Returns: The container within the scheme, borrowed until this value is released.
     pub fn host(self: *const Self) []const u8 {
         return self.host_component.text;
     }
 
-    /// The key within the container, percent-decoded and without a leading slash.
+    /// Reports the key within the container, decoded and without a leading slash.
     ///
-    /// The form a backend resolves against: a filesystem path and a map key are
-    /// bytes, not a URL.
-    /// - Returns: The key within the container.
+    /// The form a backend resolves against, since a filesystem path and a map key are
+    /// bytes rather than a URL. The leading slash is stripped once here, so a backend
+    /// can join the key onto its own root without deciding whether it is rooted.
+    /// Because `%2F` decodes to a separator, it does not survive a round trip back
+    /// into the canonical spelling.
+    ///
+    /// - Returns: The key within the container, borrowed until this value is released.
     pub fn path(self: *const Self) []const u8 {
         return self.path_component.text;
     }
 
-    /// The address with every escape decoded, for display.
+    /// Reports the port the address named.
+    ///
+    /// Answers "which port did the caller ask for", never "which port will be used":
+    /// a scheme's default is not synthesised, so a backend that needs one supplies
+    /// its own, and `https://h/a` and `https://h:443/a` are two addresses over one
+    /// resource. Only the network schemes can carry a port at all — a local address
+    /// naming one is refused at `init`.
+    ///
+    /// - Returns: The port from the authority, or null when the address named none.
+    pub fn port(self: *const Self) ?u16 {
+        return self.port_value;
+    }
+
+    /// Reports the query, without its leading `?`.
+    ///
+    /// **The one component that is never decoded**, and deliberately. Decoding
+    /// and re-encoding a query changes what it means: `?a=x%26y` is one parameter
+    /// whose value contains an ampersand, and folding that escape the way the path
+    /// folds `%2F` would re-spell it as two parameters. The library never reads a
+    /// query — it routes on the path — so the only correct thing to do with one is
+    /// transmit exactly what the caller wrote. The cost is that two spellings of
+    /// one query are two identities, which is right for a component only the
+    /// server can interpret.
+    ///
+    /// - Returns: The verbatim query, borrowed until this value is released.
+    pub fn query(self: *const Self) ?[]const u8 {
+        return self.query_text;
+    }
+
+    /// Reports the address with every escape decoded, for display.
     ///
     /// **Not an address to pass back in.** Decoding is lossy for the characters
     /// that delimit a URL: the decoded form of `memory:///a%23b.json` carries a
-    /// literal `#`, which re-parses as a different address. `text` is the spelling
-    /// to store, hand to another process, or parse again.
+    /// literal `#`, which no longer re-parses as a different address — it is now
+    /// refused outright — but is still not the address that was passed in. `text`
+    /// is the spelling to store, hand to another process, or parse again.
+    ///
+    /// The query is the exception in the other direction: it appears here exactly
+    /// as it appears in `text`, because it is never decoded. See `query`.
     ///
     /// - Returns: The decoded address, borrowed until this value is released.
     pub fn absoluteString(self: *const Self) []const u8 {
         return self.absolute;
     }
 
-    /// Whether this address denotes a directory rather than an asset.
+    /// Reports whether this address denotes a directory rather than an asset.
     ///
     /// A trailing slash is the only thing that marks one, since no backend is
     /// consulted — the answer has to come from the address alone.
@@ -195,8 +298,12 @@ pub const NodeUrl = struct {
         return std.mem.endsWith(u8, self.path(), "/");
     }
 
-    /// Whether two addresses are the same. The decoded spelling is the whole
-    /// identity, so two spellings of one address compare equal.
+    /// Reports whether two addresses name the same asset.
+    ///
+    /// The decoded spelling is the whole identity, so two spellings of one address —
+    /// `a b.json` and `a%20b.json` — compare equal, and nothing else about the value
+    /// is consulted. Agrees with `hash` by construction, since both read the same
+    /// field.
     ///
     /// - `other`: The address to compare against.
     /// - Returns: Whether both name the same asset.
@@ -204,16 +311,18 @@ pub const NodeUrl = struct {
         return std.mem.eql(u8, self.absolute, other.absolute);
     }
 
-    /// Hash of the identity, for keying by address. Agrees with `eql`.
+    /// Hashes the identity, for keying by address.
     ///
     /// Hashed on the decoded spelling so two spellings of one address land in the
-    /// same bucket, which is what makes them one key rather than two.
+    /// same bucket, which is what makes them one key rather than two. Agrees with
+    /// `eql`, so a map keyed on this never sees one asset as two entries.
+    ///
     /// - Returns: A hash of the decoded address.
     pub fn hash(self: *const Self) u64 {
         return std.hash.Wyhash.hash(0, self.absolute);
     }
 
-    /// Percent-encode `text` into `writer`, leaving only the characters a path may
+    /// Percent-encodes `text` into `writer`, leaving only the characters a path may
     /// carry unescaped.
     ///
     /// The one encoding rule, shared with the disk walk so a yielded URL and the
@@ -227,7 +336,7 @@ pub const NodeUrl = struct {
         try std.Uri.Component.percentEncode(writer, text, Self.isPathSafe);
     }
 
-    /// Whether `char` may appear in a path unescaped.
+    /// Reports whether `char` may appear in a path unescaped.
     ///
     /// The whole encoding rule in one predicate, so the address and the disk walk
     /// cannot drift apart on what needs escaping. `std.Uri` keeps its equivalent
@@ -245,7 +354,7 @@ pub const NodeUrl = struct {
         };
     }
 
-    /// Whether every `%` in `text` introduces a two-digit hex escape.
+    /// Reports whether every `%` in `text` introduces a two-digit hex escape.
     ///
     /// Exists because decoding passes a malformed escape through untouched: a bad
     /// one would otherwise survive into the canonical form and be stored as if it
@@ -263,7 +372,7 @@ pub const NodeUrl = struct {
         return true;
     }
 
-    /// The decoded authority, defaulted when the address carries none.
+    /// Decodes the authority, defaulting it when the address carries none.
     ///
     /// Defaulting here rather than at each use is what makes `host` non-optional,
     /// so no caller has to decide what an absent authority means.
@@ -284,7 +393,7 @@ pub const NodeUrl = struct {
         return DecodedComponent.init(allocator, .{ .raw = Self.default_host });
     }
 
-    /// The decoded path, without its leading slash.
+    /// Decodes the path and strips its leading slash.
     ///
     /// Strips the slash once, here, so every backend can join the path onto its
     /// own root without first deciding whether it is rooted.
@@ -301,28 +410,123 @@ pub const NodeUrl = struct {
         return decoded;
     }
 
-    /// Assemble the canonical address from its decoded parts.
+    /// Reports whether `owner` addresses a remote authority.
+    ///
+    /// A remote scheme can carry a port and a query; a local one resolves through the
+    /// path and can carry neither. This is the one place the URL rules consult the
+    /// scheme at all.
+    ///
+    /// The one place the URL rules consult the scheme. Exhaustive rather than an
+    /// `else`, so a scheme added later cannot compile until someone decides which
+    /// side of this line it falls on.
+    ///
+    /// - `owner`: The scheme the address routes to.
+    /// - Returns: Whether the scheme addresses a remote authority.
+    fn isRemote(owner: mod.Scheme) bool {
+        return switch (owner) {
+            .http, .https => true,
+            .file, .memory, .container, .bundle => false,
+        };
+    }
+
+    /// Refuses the components this library cannot represent.
+    ///
+    /// Exists because silently dropping one makes two addresses name a single
+    /// asset while reading as different nodes — `memory:///a#b.json` resolved to
+    /// `a`, exactly as `memory:///a` did. Userinfo and a fragment are refused for
+    /// every scheme: neither is ever transmitted, so carrying one would buy a
+    /// distinction no request can express, and quietly stripping a credential
+    /// surfaces later as an unexplainable rejection by the server. A port and a
+    /// query are refused for the local schemes only, which resolve through the
+    /// path and so can see neither.
+    ///
+    /// - `parsed`: The parsed address, or null when the text is not a URL.
+    /// - `owner`: The scheme the address routes to.
+    /// - `url_text`: The original text, for the diagnostic.
+    fn rejectUnrepresentable(parsed: ?std.Uri, owner: mod.Scheme, url_text: []const u8) mod.StorageError!void {
+        // Nothing parsed means the text is a bare path, which has no components
+        // to refuse — a `?` in it is a character in a filename, not a delimiter.
+        const found = parsed orelse return;
+
+        if (found.user != null or found.password != null) {
+            log.debug("{s}:{d} :: address carries userinfo [{s}]", .{ @src().file, @src().line, url_text });
+            return mod.StorageError.InvalidUrl;
+        }
+        if (found.fragment != null) {
+            log.debug("{s}:{d} :: address carries a fragment [{s}]", .{ @src().file, @src().line, url_text });
+            return mod.StorageError.InvalidUrl;
+        }
+        if (Self.isRemote(owner)) return;
+
+        if (found.port != null) {
+            log.debug("{s}:{d} :: local scheme cannot carry a port [{s}]", .{ @src().file, @src().line, url_text });
+            return mod.StorageError.InvalidUrl;
+        }
+        if (found.query != null) {
+            log.debug("{s}:{d} :: local scheme cannot carry a query [{s}]", .{ @src().file, @src().line, url_text });
+            return mod.StorageError.InvalidUrl;
+        }
+    }
+
+    /// Reports the query exactly as the caller spelled it.
+    ///
+    /// Reaches past `std.Uri.Component` to the raw text rather than decoding,
+    /// which is the whole point — see `query`.
+    ///
+    /// - `parsed`: The parsed address, or null when the text is not a URL.
+    /// - Returns: The verbatim query, borrowed from the caller's text.
+    fn queryOf(parsed: ?std.Uri) ?[]const u8 {
+        const found = parsed orelse return null;
+        const component = found.query orelse return null;
+        return switch (component) {
+            .raw, .percent_encoded => |string| string,
+        };
+    }
+
+    /// Assembles the canonical address from its parts.
     ///
     /// The writer is backed by `allocator`, so the only way any of this fails is
     /// the allocation — which is why the caller can map the whole run onto one
     /// storage error rather than distinguishing the steps.
     ///
     /// - `allocator`: Allocator to draw from.
-    /// - `owner`: The scheme the address routes to.
-    /// - `host_text`: The decoded authority.
-    /// - `path_text`: The decoded path, without its leading slash.
+    /// - `parts`: The components to assemble.
     /// - Returns: The canonical address, owned by the caller.
-    fn canonicalUrl(allocator: std.mem.Allocator, owner: mod.Scheme, host_text: []const u8, path_text: []const u8) ![]const u8 {
+    fn canonicalUrl(allocator: std.mem.Allocator, parts: AddressParts) ![]const u8 {
         var buffer: std.Io.Writer.Allocating = .init(allocator);
         errdefer buffer.deinit();
 
         const writer = &buffer.writer;
-        try writer.writeAll(owner.toString());
+        try writer.writeAll(parts.owner.toString());
         try writer.writeAll("://");
-        try Self.encodePath(writer, host_text);
+        try Self.encodePath(writer, parts.host_text);
+        if (parts.port_value) |value| try writer.print(":{d}", .{value});
         try writer.writeByte('/');
-        try Self.encodePath(writer, path_text);
+        try Self.encodePath(writer, parts.path_text);
+        // Verbatim, and so the one part of the address that is byte-identical in
+        // both spellings.
+        if (parts.query_text) |value| try writer.print("?{s}", .{value});
         return buffer.toOwnedSlice();
+    }
+
+    /// Assembles the decoded address from its parts.
+    ///
+    /// The display spelling: the same components as `canonicalUrl` with nothing
+    /// re-escaped on the way out.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `parts`: The components to assemble.
+    /// - Returns: The decoded address, owned by the caller.
+    fn decodedUrl(allocator: std.mem.Allocator, parts: AddressParts) mod.StorageError![]const u8 {
+        var buffer: std.Io.Writer.Allocating = .init(allocator);
+        errdefer buffer.deinit();
+
+        const writer = &buffer.writer;
+        writer.print("{s}://{s}", .{ parts.owner.toString(), parts.host_text }) catch return mod.StorageError.OutOfMemory;
+        if (parts.port_value) |value| writer.print(":{d}", .{value}) catch return mod.StorageError.OutOfMemory;
+        writer.print("/{s}", .{parts.path_text}) catch return mod.StorageError.OutOfMemory;
+        if (parts.query_text) |value| writer.print("?{s}", .{value}) catch return mod.StorageError.OutOfMemory;
+        return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 };
 
@@ -436,6 +640,108 @@ test "node url rejects a malformed percent escape" {
             mod.NodeUrl.init(allocator, text),
         );
     }
+}
+
+test "node url carries a port and a query for a network scheme" {
+    const allocator = std.testing.allocator;
+    var node = try mod.NodeUrl.init(allocator, "https://example.com:8443/files/report.bin?v=2");
+    defer node.deinit();
+
+    try std.testing.expectEqual(mod.Scheme.https, node.scheme());
+    try std.testing.expectEqualStrings("example.com", node.host());
+    try std.testing.expectEqual(@as(?u16, 8443), node.port().?);
+    try std.testing.expectEqualStrings("files/report.bin", node.path());
+    try std.testing.expectEqualStrings("v=2", node.query().?);
+    try std.testing.expectEqualStrings("https://example.com:8443/files/report.bin?v=2", node.text);
+    try std.testing.expectEqualStrings("https://example.com:8443/files/report.bin?v=2", node.absoluteString());
+}
+
+test "node url leaves a default port unsynthesised" {
+    const allocator = std.testing.allocator;
+
+    var implicit = try mod.NodeUrl.init(allocator, "https://example.com/a");
+    defer implicit.deinit();
+    var explicit = try mod.NodeUrl.init(allocator, "https://example.com:443/a");
+    defer explicit.deinit();
+
+    // Normalising these together would need a scheme-to-default-port table, which
+    // is per-scheme URL knowledge this type exists to avoid. The cost is that they
+    // are two nodes over one resource.
+    try std.testing.expectEqual(@as(?u16, null), implicit.port());
+    try std.testing.expectEqual(@as(?u16, 443), explicit.port().?);
+    try std.testing.expect(!implicit.eql(&explicit));
+}
+
+test "node url never decodes a query" {
+    const allocator = std.testing.allocator;
+    var node = try mod.NodeUrl.init(allocator, "http://example.com/a?k=x%26y");
+    defer node.deinit();
+
+    // Decoding and re-encoding would fold `%26` into a bare `&`, re-spelling one
+    // parameter whose value contains an ampersand as two parameters. Only the
+    // server can interpret a query, so it is transmitted exactly as written.
+    try std.testing.expectEqualStrings("k=x%26y", node.query().?);
+    try std.testing.expectEqualStrings("http://example.com/a?k=x%26y", node.text);
+    try std.testing.expectEqualStrings("http://example.com/a?k=x%26y", node.absoluteString());
+}
+
+test "node url rejects a port or a query on a local scheme" {
+    const allocator = std.testing.allocator;
+
+    // These succeed today with the component silently dropped, so both spellings
+    // resolve to one asset while reading as two addresses. Refusing them turns a
+    // silent aliasing bug into an error at the one point it is cheap to catch.
+    for ([_][]const u8{
+        "file:///tmp/a?b=1",
+        "memory:///k?x=1",
+        "file://host:8080/tmp/a",
+        "container://localhost:99/app.json",
+        "bundle:///Reference.json?v=2",
+    }) |text| {
+        try std.testing.expectError(mod.StorageError.InvalidUrl, mod.NodeUrl.init(allocator, text));
+    }
+}
+
+test "node url rejects userinfo and a fragment on every scheme" {
+    const allocator = std.testing.allocator;
+
+    // Userinfo: carrying it would put a credential in the stored address, and
+    // stripping it would send an unauthenticated request that fails later as a
+    // rejection the caller cannot explain. Fragment: never transmitted at all, so
+    // carrying one would buy a distinction no request can express.
+    for ([_][]const u8{
+        "https://user:pw@example.com/a",
+        "https://user@example.com/a",
+        "file://user@host/tmp/a",
+        "memory:///a#b.json",
+        "https://example.com/a#section",
+    }) |text| {
+        try std.testing.expectError(mod.StorageError.InvalidUrl, mod.NodeUrl.init(allocator, text));
+    }
+}
+
+test "node url still accepts an escaped delimiter as a path character" {
+    const allocator = std.testing.allocator;
+
+    // The rejections above are about real delimiters. An escaped one is a
+    // character in a key and has to keep working, or a file named `a?b.json`
+    // becomes unaddressable.
+    var node = try mod.NodeUrl.init(allocator, "memory:///a%23b%3Fc.json");
+    defer node.deinit();
+    try std.testing.expectEqualStrings("a#b?c.json", node.path());
+    try std.testing.expectEqual(@as(?[]const u8, null), node.query());
+}
+
+test "node url treats a bare path as a path, delimiters and all" {
+    const allocator = std.testing.allocator;
+
+    // Nothing parsed, so there are no components to refuse: a `?` here is a
+    // character in a filename rather than a delimiter, which is the behaviour a
+    // caller passing a filesystem path expects.
+    var node = try mod.NodeUrl.init(allocator, "/tmp/a?b=1");
+    defer node.deinit();
+    try std.testing.expectEqual(mod.Scheme.file, node.scheme());
+    try std.testing.expectEqualStrings("tmp/a?b=1", node.path());
 }
 
 test "node url characterisation: percent-encoded space decodes" {

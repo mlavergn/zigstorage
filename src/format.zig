@@ -12,7 +12,7 @@ pub const Format = enum {
     /// JSON — implemented by `JsonFormat`.
     json,
 
-    /// Name the file extension this format conventionally uses.
+    /// Names the file extension this format conventionally uses.
     ///
     /// The single place the convention is written down, so naming a file and
     /// recognising one cannot disagree.
@@ -21,10 +21,12 @@ pub const Format = enum {
         return @tagName(self);
     }
 
-    /// The format a path's extension implies, or null when it names none.
+    /// Reports the format a path's extension implies.
     ///
     /// The inverse of `extension`, for deciding how to read an asset whose format
-    /// the caller did not state.
+    /// the caller did not state. A dot inside a directory component does not count,
+    /// and a leading-dot filename such as `.json` is a name rather than an
+    /// extension, so neither is mistaken for a format.
     ///
     /// - `path`: The path whose extension is inspected.
     /// - Returns: The format, or null when the extension names none.

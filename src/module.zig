@@ -38,6 +38,7 @@ pub const ContainerBackend = @import("container_backend.zig").ContainerBackend;
 pub const ffi = @import("ffi.zig");
 pub const FileBackend = @import("file_backend.zig").FileBackend;
 pub const Format = @import("format.zig").Format;
+pub const HttpBackend = @import("http_backend.zig").HttpBackend;
 pub const JsonFormat = @import("json_format.zig").JsonFormat;
 pub const LogCallback = @import("logger.zig").LogCallback;
 pub const Logger = @import("logger.zig").Logger;

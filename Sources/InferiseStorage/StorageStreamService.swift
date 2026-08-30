@@ -19,7 +19,7 @@ final class StorageStreamBox: @unchecked Sendable {
     /// `@unchecked Sendable`.
     var isTerminated: Bool = false
 
-    /// Wrap a continuation for the trip through C.
+    /// Wraps a continuation for the trip through C.
     ///
     /// C carries no closures, so the continuation is boxed and passed as an opaque
     /// pointer the chunk and completion callbacks cast back.
@@ -76,7 +76,7 @@ private let storageStreamCompletion: inferise_storage_completion = { context, re
 /// here owns a `Task` to cancel, and the transfer cannot be stopped part-way. What
 /// abandonment does buy is that chunks stop being copied — see the chunk callback.
 enum StorageStreamService {
-    /// Stream up to `length` bytes from `offset`.
+    /// Streams up to `length` bytes from `offset`.
     ///
     /// Buffers `.unbounded`, which is the only correct policy here: a bounded one
     /// would drop chunks and hand back a corrupt body rather than a slow one, and

@@ -96,7 +96,19 @@ typedef struct {
     bool present;
 } inferise_storage_result;
 
-/* Invoked exactly once per submitted operation. See Threading above. */
+/*
+ * Delivers the outcome of one submitted operation.
+ *
+ * Invoked exactly once for every operation that was accepted, and never for one
+ * that was not — a non-OK return from the submitting call means nothing will
+ * arrive. May run on any thread, and may run before the submitting call returns
+ * when the runtime cannot spawn, so an implementation must tolerate both
+ * orderings. The result is borrowed for the duration of the call; the bytes it
+ * carries are not, and must be released with inferise_storage_free.
+ *
+ * - `context`: The opaque context handed to the submitting call, untouched.
+ * - `result`: The outcome, borrowed for the duration of this call.
+ */
 typedef void (*inferise_storage_completion)(void *context,
                                             const inferise_storage_result *result);
 
@@ -112,6 +124,15 @@ typedef struct {
     const char *container_root;
     /* Bundle directory used for bundle:// with an empty or localhost host. */
     const char *bundle_path;
+    /*
+     * How long one http:// or https:// request may take, in milliseconds; 0
+     * means no bound. Per request, not per session: an open and a save under a
+     * five-second timeout get five seconds each, not five between them.
+     *
+     * Left at 0 an http:// operation can block indefinitely on a server that
+     * accepts a connection and then stalls. Ignored by every other scheme.
+     */
+    uint64_t timeout_ms;
 } inferise_storage_options;
 
 /*
@@ -158,9 +179,15 @@ typedef struct {
 /*
  * Receives one chunk of a streamed read.
  *
- * Bytes are borrowed for the duration of the call and must be copied, never
- * retained. Called on the thread running the operation, before that operation's
- * completion fires.
+ * Called once per run of bytes as the transfer produces it, always on the thread
+ * running the operation and always before that operation's completion fires. The
+ * bytes are borrowed for the duration of the call and must be copied rather than
+ * retained. There is no way to pause or refuse a chunk, so a consumer slower than
+ * the backend has to absorb the difference itself.
+ *
+ * - `context`: The opaque context handed to inferise_storage_stream, untouched.
+ * - `bytes`: The chunk, borrowed for the duration of this call.
+ * - `length`: How many bytes the chunk holds.
  */
 typedef void (*inferise_storage_chunk)(void *context, const uint8_t *bytes, size_t length);
 
@@ -173,8 +200,17 @@ typedef enum {
 } inferise_storage_log_level;
 
 /*
- * Diagnostics sink. `scope` and `message` are borrowed for the duration of the
- * call only and must be copied, never retained.
+ * Receives one diagnostic record.
+ *
+ * Called for every record at or above the configured level, on whichever thread
+ * produced it, so an implementation must be reentrancy-safe. `scope` and `message`
+ * are borrowed for the duration of the call only and must be copied rather than
+ * retained. An overlong message arrives truncated rather than split, because
+ * logging must never fail or allocate.
+ *
+ * - `level`: Severity of the record.
+ * - `scope`: The library scope it came from, borrowed for this call.
+ * - `message`: The rendered text, borrowed for this call.
  */
 typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
                                               const char *scope,
@@ -183,95 +219,242 @@ typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
 /* -------------------------------------------------------------------------- */
 /* Lifecycle                                                                   */
 
-/* Initialise the library. Idempotent. `options` may be null. */
+/*
+ * Initialises the library.
+ *
+ * Must be called before any operation is submitted. Idempotent: a second call
+ * while the library is running reports OK without disturbing anything, so several
+ * components of one process can each initialise defensively. The options become
+ * process-wide defaults that every node created afterwards starts from, and a
+ * per-call options struct overrides them for one operation.
+ *
+ * - `options`: Process-wide defaults, or null to take the built-in ones.
+ * - Returns: OK on success or when already initialised, OUT_OF_MEMORY otherwise.
+ */
 inferise_storage_error inferise_storage_init(const inferise_storage_options *options);
 
 /*
- * Wait for in-flight operations, then release the library's state.
+ * Waits for in-flight operations, then releases the library's state.
  *
  * Safe to call while other threads are calling in: a call that has already been
  * accepted completes, and one arriving afterwards reports
  * INFERISE_STORAGE_INVALID_STATE rather than touching released memory. The worker
  * pool is deliberately kept alive, because node and iterator handles may outlive
- * this call and releasing one runs through it.
+ * this call and releasing one runs through it. Cannot fail, and does nothing when
+ * the library was never initialised.
  */
 void inferise_storage_deinit(void);
 
-/* The package version, a static NUL-terminated string. */
+/*
+ * Reports the package version.
+ *
+ * A static string compiled into the library, so it needs no initialisation, cannot
+ * fail, and must not be freed.
+ *
+ * - Returns: The version text, NUL-terminated and valid for the life of the
+ *   process.
+ */
 const char *inferise_storage_version(void);
 
-/* Release bytes delivered by a read callback. */
+/*
+ * Releases bytes delivered by a read callback.
+ *
+ * The only correct way to release them: they come from the library's allocator
+ * rather than the host's, so free() on them is undefined. Every read completion
+ * hands out a buffer the caller then owns, and nothing else does. A null pointer
+ * is accepted and does nothing, and the call works after
+ * inferise_storage_deinit.
+ *
+ * - `bytes`: The buffer a completion delivered, or null to do nothing.
+ * - `length`: How many bytes it holds, exactly as the completion reported.
+ */
 void inferise_storage_free(const uint8_t *bytes, size_t length);
 
 /* -------------------------------------------------------------------------- */
 /* Diagnostics                                                                 */
 
-/* Install a diagnostics sink, or pass null to return to stderr. */
+/*
+ * Installs a diagnostics sink, or restores stderr when passed null.
+ *
+ * How diagnostics reach a host's own logging rather than stderr, which for a
+ * library embedded in an application is usually the only place they are visible at
+ * all. Applies process wide and takes effect for records emitted after it returns;
+ * one already being delivered is unaffected.
+ *
+ * - `callback`: The sink diagnostics are delivered to, or null for stderr.
+ */
 void inferise_storage_set_log_callback(inferise_storage_log_callback callback);
 
-/* Drop diagnostics below `level`. Defaults to debug in debug builds. */
+/*
+ * Sets the minimum severity that is still delivered.
+ *
+ * Records below the level are dropped before they are formatted, so a suppressed
+ * one costs nothing but the comparison. Defaults to debug in debug builds and warn
+ * otherwise, and applies process wide.
+ *
+ * - `level`: The lowest severity that is still delivered.
+ */
 void inferise_storage_set_log_level(inferise_storage_log_level level);
 
 /* -------------------------------------------------------------------------- */
 /* Nodes                                                                       */
 
 /*
- * Address `url`. Returns null only when the URL carries a malformed percent
- * escape.
+ * Addresses `url`, handing back a node handle.
  *
- * The address is canonicalised rather than kept verbatim: escapes are decoded and
- * re-encoded by one rule, a text naming no routable scheme becomes a file://
- * address, and an empty authority becomes localhost. So the string handed back by
- * inferise_storage_node_url may differ from the one passed in, and two spellings
- * of one address produce equal nodes.
+ * The handle every operation starts from: it carries the canonicalised address and
+ * the backend its scheme selected, and stays valid until it is freed. The address
+ * is canonicalised rather than kept verbatim — escapes are decoded and re-encoded
+ * by one rule, a text naming no routable scheme becomes a file:// address, and an
+ * empty authority becomes localhost — so the string handed back by
+ * inferise_storage_node_url may differ from the one passed in, and two spellings of
+ * one address produce equal nodes.
+ *
+ * - `url`: The URL to address, NUL-terminated.
+ * - Returns: A handle the caller must release with inferise_storage_node_free, or
+ *   null when the URL cannot be represented, the library is not initialised, or
+ *   memory ran out.
  */
 inferise_storage_node *inferise_storage_node_create(const char *url);
 
+/*
+ * Releases a node handle.
+ *
+ * Discards any session open on it rather than committing, since staged contents
+ * were never promised to anyone, and invalidates every string previously borrowed
+ * from the handle. A null pointer is accepted and does nothing, and the call works
+ * after inferise_storage_deinit — a handle that outlives the library must still be
+ * releasable, or it is stranded for the life of the process.
+ *
+ * - `node`: The handle to release, or null to do nothing.
+ */
 void inferise_storage_node_free(inferise_storage_node *node);
 
 /*
- * The node's canonical URL, borrowed for the node's lifetime. `length` may be
- * null. This is the spelling to store or hand back to node_create.
+ * Reports the node's canonical URL.
+ *
+ * The spelling to store or hand back to node_create, and not necessarily the one
+ * passed in. The bytes are borrowed for the node's lifetime and are not
+ * NUL-terminated, so a caller wanting a C string copies them.
+ *
+ * - `node`: The handle whose URL is wanted.
+ * - `length`: Set to the URL's byte count, or null when the caller does not want
+ *   it.
+ * - Returns: The URL bytes, or null when `node` is null.
  */
 const uint8_t *inferise_storage_node_url(inferise_storage_node *node, size_t *length);
 
 /*
- * The node's decoded address, borrowed for the node's lifetime. For display only:
- * decoding is lossy for the characters that delimit a URL, so this must not be
- * handed back to node_create.
+ * Reports the node's decoded address.
+ *
+ * For display only. Decoding is lossy for the characters that delimit a URL, so
+ * this must not be handed back to node_create — use inferise_storage_node_url for
+ * that. Borrowed for the node's lifetime and not NUL-terminated.
+ *
+ * - `node`: The handle whose address is wanted.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The decoded address, or null when `node` is null.
  */
 const uint8_t *inferise_storage_node_absolute_string(inferise_storage_node *node, size_t *length);
 
-/* The node's scheme, borrowed for the node's lifetime. Never empty. */
+/*
+ * Reports the node's scheme.
+ *
+ * Never empty: an address naming no routable scheme is read as a file:// one, so
+ * there is always a scheme to report. Borrowed for the node's lifetime and not
+ * NUL-terminated.
+ *
+ * - `node`: The handle whose scheme is wanted.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The scheme text, or null when `node` is null.
+ */
 const uint8_t *inferise_storage_node_scheme(inferise_storage_node *node, size_t *length);
 
-/* The node's authority, borrowed for the node's lifetime. Never empty. */
+/*
+ * Reports the node's authority.
+ *
+ * Never empty: an address carrying no authority, or an empty one, takes the default
+ * of localhost. Borrowed for the node's lifetime and not NUL-terminated.
+ *
+ * - `node`: The handle whose host is wanted.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The host text, or null when `node` is null.
+ */
 const uint8_t *inferise_storage_node_host(inferise_storage_node *node, size_t *length);
 
-/* The node's key within its container, decoded and without a leading slash. */
+/*
+ * Reports the node's key within its container.
+ *
+ * Decoded and without a leading slash, which is the form a backend resolves
+ * against. For container:// and bundle:// the key is relative to a root the address
+ * never spells, so it is not the path the asset occupies on disk. Borrowed for the
+ * node's lifetime and not NUL-terminated.
+ *
+ * - `node`: The handle whose path is wanted.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The path text, or null when `node` is null.
+ */
 const uint8_t *inferise_storage_node_path(inferise_storage_node *node, size_t *length);
 
-/* Whether the address denotes a directory rather than an asset. */
+/*
+ * Reports whether the address denotes a directory rather than an asset.
+ *
+ * Answered from the address alone — a trailing separator is the only marker — so no
+ * backend is consulted and nothing is read. Binding on the four local backends,
+ * which refuse the byte operations on such an address, and advisory on http://,
+ * where a trailing slash is an ordinary URL.
+ *
+ * - `node`: The handle to inspect.
+ * - Returns: Whether the address denotes a directory; false when `node` is null.
+ */
 bool inferise_storage_node_is_directory(inferise_storage_node *node);
 
-/* The content type the address implies, borrowed for the node's lifetime. */
+/*
+ * Reports the content type the address implies.
+ *
+ * Read from the path's extension alone, so it says nothing about what is actually
+ * stored, and an unrecognised extension implies application/octet-stream rather
+ * than nothing. Borrowed for the node's lifetime and not NUL-terminated.
+ *
+ * - `node`: The handle to inspect.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The inferred type, or null when `node` is null.
+ */
 const uint8_t *inferise_storage_node_inferred_content_type(inferise_storage_node *node, size_t *length);
 
 /*
- * Whether two handles address the same asset. Two spellings of one address are
- * equal here even though their texts differ.
+ * Reports whether two handles address the same asset.
+ *
+ * The comparison is the library's, not the caller's: two spellings of one address
+ * are equal here even though their texts differ. Nothing else about either handle
+ * is consulted — neither the backend nor the attributes each has read.
+ *
+ * - `left`: The first handle.
+ * - `right`: The second handle.
+ * - Returns: Whether both name the same asset; false when either is null.
  */
 bool inferise_storage_node_equals(inferise_storage_node *left, inferise_storage_node *right);
 
-/* A hash of the address, agreeing with inferise_storage_node_equals. */
+/*
+ * Hashes the node's address.
+ *
+ * Agrees with inferise_storage_node_equals, so a host keying a table on this never
+ * sees one asset as two entries, and is stable for the handle's whole life. Not a
+ * cryptographic hash, and not stable across builds.
+ *
+ * - `node`: The handle to hash.
+ * - Returns: The hash, or zero when `node` is null.
+ */
 uint64_t inferise_storage_node_hash(inferise_storage_node *node);
 
 /*
- * Discard every asset held by the process-wide memory:// store.
+ * Discards every asset held by the process-wide memory:// store.
  *
- * For tests, so a suite can start from a known state. Does not touch sessions
- * staged on live nodes, so a node with one open will revive its key when it
- * commits — call this with no live nodes.
+ * For tests, so a suite can start from a known state; nothing in ordinary use needs
+ * it. Destructive to every live memory:// node in the process, and it does not
+ * touch sessions staged on them, so a node with one open will revive its key when
+ * it commits — call this with no live nodes. Cannot fail, and works whether or not
+ * the library is initialised.
  */
 void inferise_storage_memory_reset(void);
 
@@ -288,8 +471,19 @@ void inferise_storage_memory_reset(void);
 /* error code.                                                                  */
 
 /*
- * Read the whole document. On completion `bytes` is null when there is no
- * usable document; release it with inferise_storage_free.
+ * Reads the whole document.
+ *
+ * Best-effort, unlike the byte operations: an absent, corrupt, or unreadable
+ * document completes OK with a null `bytes` pointer rather than an error, so a
+ * caller substitutes its own default instead of branching on failure. Nothing is
+ * written, so collapsing a read failure into a miss costs nothing.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `bytes` is null when there is no usable
+ *   document, and must otherwise be released with inferise_storage_free.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_json_load(inferise_storage_node *node,
                                                   const inferise_storage_options *options,
@@ -297,9 +491,22 @@ inferise_storage_error inferise_storage_json_load(inferise_storage_node *node,
                                                   inferise_storage_completion completion);
 
 /*
- * Store `json` as the whole document, atomically. The text is normalised before
- * it lands, so the bytes match what the Zig entries would have written. On
- * completion `present` reports whether it was stored.
+ * Stores `json` as the whole document, atomically.
+ *
+ * Replaces the document outright, so any key it previously held is gone —
+ * inferise_storage_json_set_key is what preserves siblings. The text is normalised
+ * before it lands, with sorted keys, so a document written here is byte-identical to
+ * one the Zig entries wrote, whatever encoder produced it. Committed through a
+ * session and flushed, because configuration is precisely what must not be
+ * half-written after a crash.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `json`: The document to store; needs only to survive this call.
+ * - `length`: Byte count of `json`.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `present` reports whether it was stored.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_json_save(inferise_storage_node *node,
                                                   const uint8_t *json,
@@ -309,8 +516,20 @@ inferise_storage_error inferise_storage_json_save(inferise_storage_node *node,
                                                   inferise_storage_completion completion);
 
 /*
- * Read one top-level key's value. On completion `bytes` is null when the key is
- * absent; release it with inferise_storage_free.
+ * Reads one top-level key's value.
+ *
+ * The read half of letting several stores share one document, each owning one
+ * top-level key, so a caller never parses the siblings. Best-effort like
+ * inferise_storage_json_load: an absent asset, a document that is not an object, and
+ * an absent key all complete OK with a null `bytes` pointer.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `key`: The top-level key to read; needs only to survive this call.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `bytes` is null when the key is absent, and
+ *   must otherwise be released with inferise_storage_free.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_json_get_key(inferise_storage_node *node,
                                                       const char *key,
@@ -319,10 +538,23 @@ inferise_storage_error inferise_storage_json_get_key(inferise_storage_node *node
                                                       inferise_storage_completion completion);
 
 /*
- * Merge `json` in under `key`, leaving every sibling key untouched. Refuses to
- * write when the document could not be read: an absent or non-object asset
- * resets, while a permission or resource failure reports `present` false and
- * leaves the asset alone. On completion `present` reports whether it was written.
+ * Merges `json` in under `key`, leaving every sibling key untouched.
+ *
+ * What lets several stores share one document. Refuses to write when the document
+ * could not be read: an absent or non-object asset resets, while a permission or
+ * resource failure reports `present` false and leaves the asset alone — collapsing
+ * the two would drop every sibling key on a failure that says nothing about them.
+ * Last-write-wins, and there is no locking here, so two callers merging into one
+ * document concurrently is the caller's problem to order.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `key`: The top-level key to write; needs only to survive this call.
+ * - `json`: The key's new value; needs only to survive this call.
+ * - `length`: Byte count of `json`.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `present` reports whether it was written.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_json_set_key(inferise_storage_node *node,
                                                         const char *key,
@@ -332,7 +564,20 @@ inferise_storage_error inferise_storage_json_set_key(inferise_storage_node *node
                                                         void *context,
                                                         inferise_storage_completion completion);
 
-/* Copy the node's currently-known attributes into `out`. */
+/*
+ * Copies the node's currently-known attributes into `out`.
+ *
+ * Synchronous and reads nothing: it reports the snapshot the last
+ * inferise_storage_fetch_attributes or walk left on the node, so a caller wanting
+ * current values fetches first. Anything the node does not know is reported through
+ * the matching has_ flag rather than a sentinel, and a string field is null when
+ * unset. The strings borrow from the node and stay valid until it is freed or its
+ * attributes are refetched.
+ *
+ * - `node`: The handle whose attributes are wanted.
+ * - `out`: Where the attributes are written, overwritten in full.
+ * - Returns: OK, or INVALID_STATE when either argument is null.
+ */
 inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *node,
                                                         inferise_storage_attributes *out);
 
@@ -342,20 +587,44 @@ inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *n
 /* Each submits and returns immediately. A non-OK return means nothing was      */
 /* submitted and the callback will NOT run; OK means it will run exactly once.  */
 
+/*
+ * Reads an asset, delivering its bytes to the completion.
+ *
+ * The bytes arrive as one buffer the caller then owns and must release with
+ * inferise_storage_free; use inferise_storage_stream when the asset should never be
+ * held whole. A range running past the end delivers what is there, and one starting
+ * at or past it delivers no bytes rather than failing. Reports NOT_FOUND when
+ * nothing is stored, which keeps absent distinguishable from empty. While a session
+ * is open on the node this still reads the previously committed contents.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `request`: The byte range to read, and any per-call overrides.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_read(inferise_storage_node *node,
                                              const inferise_storage_read_request *request,
                                              void *context,
                                              inferise_storage_completion completion);
 
 /*
- * Stream a read into `chunk` rather than materialising it.
+ * Streams a read into `chunk` rather than materialising it.
  *
- * Unlike read, the backend holds its lock or file handle for the whole transfer,
- * so the result can never straddle a session commit: it is the contents from
- * before the commit or the ones from after it. On disk that does not exclude the
- * in-place mutations, which write through their own descriptor and can land
- * partway through a transfer. `context` is passed to both the chunk callback and
- * the completion.
+ * The read for an asset larger than memory: no call ever sees the whole body. The
+ * backend holds its lock or file handle for the whole transfer, so the result can
+ * never straddle a session commit — it is the contents from before the commit or the
+ * ones from after it. On disk that does not exclude the in-place mutations, which
+ * write through their own descriptor and can land partway through a transfer. The
+ * chunk callback cannot pause the transfer, so a consumer slower than the backend
+ * absorbs the difference itself.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `request`: The byte range to stream, and any per-call overrides.
+ * - `chunk`: Invoked for each run of bytes as it is produced.
+ * - `context`: Passed to both the chunk callback and the completion, untouched.
+ * - `completion`: Invoked exactly once when the transfer finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
                                                const inferise_storage_read_request *request,
@@ -364,14 +633,23 @@ inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
                                                inferise_storage_completion completion);
 
 /*
- * Begin replacing a node's contents, staged until inferise_storage_save.
+ * Begins replacing a node's contents, staged until inferise_storage_save.
  *
- * The staged contents start empty. Build them with inferise_storage_write and
- * inferise_storage_append, then commit with inferise_storage_save — which swaps
- * them in atomically, so a reader sees the previous contents or the new ones and
- * never a partial asset. inferise_storage_close discards the session, as does
- * freeing the node. Only the request's content_type and options are read; the byte
- * fields are ignored, because this call writes nothing.
+ * The staged contents start empty — this is a replacement rather than an edit of
+ * what is there, and the asset need not exist. Build them with inferise_storage_write
+ * and inferise_storage_append, then commit with inferise_storage_save, which swaps
+ * them in atomically so a reader sees the previous contents or the new ones and never
+ * a partial asset. inferise_storage_close discards the session, as does freeing the
+ * node. The three calls only mean what they say in sequence, so each must be
+ * submitted from the previous one's completion. Opening a second session on one node
+ * fails rather than discarding the first. Only the request's content_type and options
+ * are read; the byte fields are ignored, because this call writes nothing.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `request`: The content type to record, and any per-call overrides.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_open(inferise_storage_node *node,
                                              const inferise_storage_write_request *request,
@@ -379,29 +657,93 @@ inferise_storage_error inferise_storage_open(inferise_storage_node *node,
                                              inferise_storage_completion completion);
 
 /*
- * End a write session without committing it, leaving the node untouched. The
- * counterpart to inferise_storage_save, not an error path. Synchronous, and safe
- * to call with no session open.
+ * Ends a write session without committing it, leaving the node untouched.
  *
- * Blocks until any operation still running on this node finishes, so that it
- * cannot discard the staged contents from under one — which makes it as slow as
- * whatever it waits for.
+ * The counterpart to inferise_storage_save, and not an error path: abandoning a
+ * replacement a caller decided not to keep is ordinary. Whatever was staged is
+ * discarded, and nothing here can overwrite the asset. Synchronous, and safe to call
+ * with no session open. Blocks until any operation still running on this node
+ * finishes, so that it cannot discard the staged contents from under one — which
+ * makes it as slow as whatever it waits for.
+ *
+ * - `node`: The handle whose session is ended.
+ * - Returns: OK, or INVALID_STATE when the library is not initialised or `node` is
+ *   null.
  */
 inferise_storage_error inferise_storage_close(inferise_storage_node *node);
 
-/* Whether a replacement is staged and awaiting a commit. */
+/*
+ * Reports whether a replacement is staged and awaiting a commit.
+ *
+ * Synchronous and advisory: another call may commit or discard the session the
+ * instant this returns, so it answers "did I open one" rather than gating anything.
+ *
+ * - `node`: The handle to test.
+ * - Returns: Whether a session is open; false when `node` is null or the library is
+ *   not initialised, which is indistinguishable from there being no session.
+ */
 bool inferise_storage_is_open(inferise_storage_node *node);
 
+/*
+ * Overwrites part of an asset that must already exist.
+ *
+ * Edits in place rather than staging a replacement, so it is neither atomic nor
+ * durable on its own: another reader can observe it part-way, and
+ * inferise_storage_save is what makes it survive a crash. Inside a session the same
+ * call builds the staged contents instead. Reports NOT_FOUND when the asset does not
+ * exist, since a write never creates, and fails rather than leaving a sparse hole at
+ * an offset past the end. The payload is copied, so it need only survive this call.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `request`: The bytes to lay down, where to start, how much of them to use, and
+ *   any per-call overrides.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_write(inferise_storage_node *node,
                                               const inferise_storage_write_request *request,
                                               void *context,
                                               inferise_storage_completion completion);
 
+/*
+ * Appends to an asset that must already exist.
+ *
+ * Extends without reading what is already stored, and inside a session it is how a
+ * body is built a piece at a time — which is what lets an asset larger than memory be
+ * stored across this surface. Reports NOT_FOUND when the asset does not exist.
+ * Neither atomic nor durable on its own, and the payload is copied, so it need only
+ * survive this call. Two appends submitted back to back may run in either order, so a
+ * caller building a body chains each from the previous one's completion.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `request`: The bytes to append, and any per-call overrides. The offset and limit
+ *   fields are ignored.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_append(inferise_storage_node *node,
                                                const inferise_storage_write_request *request,
                                                void *context,
                                                inferise_storage_completion completion);
 
+/*
+ * Shrinks an asset to at most `length` bytes.
+ *
+ * Truncation is shrink-only: a length at or past the current size is a no-op rather
+ * than a zero-extension, so a caller capping an asset it has not measured cannot
+ * accidentally grow it. Reports NOT_FOUND when the asset does not exist, and
+ * UNSUPPORTED on bundle://, which is read-only, and on http:// for any non-zero
+ * length — HTTP has no verb for shrinking an object to a chosen size.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `length`: The size to shrink to.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
                                                  uint64_t length,
                                                  const inferise_storage_options *options,
@@ -409,35 +751,103 @@ inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
                                                  inferise_storage_completion completion);
 
 /*
- * Flush an asset's contents to the storage medium. Writes nothing; makes writes
- * that already landed durable. memory:// and bundle:// succeed without acting.
+ * Commits a staged replacement, or flushes the asset when none is staged.
+ *
+ * With a session open this is the commit point: the staged contents are made durable
+ * and swapped in as one step, so a reader sees the previous contents or the new ones
+ * and never a partial asset, and the session ends whether it succeeds or fails. With
+ * no session open it writes nothing and only makes writes that already landed
+ * durable, which is the one way write, append, and truncate survive a crash —
+ * batching several under one call pays a single device round trip. memory:// and
+ * bundle:// succeed without acting, since neither can hold a pending write. A failure
+ * to flush reports NOT_DURABLE, which says the write may have landed and must not
+ * simply be repeated.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_save(inferise_storage_node *node,
                                              const inferise_storage_options *options,
                                              void *context,
                                              inferise_storage_completion completion);
 
+/*
+ * Deletes an asset, failing if it is not there.
+ *
+ * Reports NOT_FOUND rather than succeeding quietly, so a caller deleting something it
+ * believed existed learns that it did not. Not durable: making an unlink survive a
+ * crash needs a directory sync this library does not perform. bundle:// reports
+ * UNSUPPORTED, being read-only.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
                                                const inferise_storage_options *options,
                                                void *context,
                                                inferise_storage_completion completion);
 
+/*
+ * Reports whether anything exists at the address.
+ *
+ * Answers presence without moving bytes. A zero-length asset exists, so a caller
+ * deciding whether there is anything worth reading wants inferise_storage_is_empty
+ * instead. A directory address answers true on the local backends, which is what
+ * makes it usable before a walk.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `present` carries the answer.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
                                                const inferise_storage_options *options,
                                                void *context,
                                                inferise_storage_completion completion);
 
 /*
- * Whether the asset is present but holds no bytes — the question exists cannot
- * answer, since a zero-length asset exists. Reports NOT_FOUND when nothing is
- * there, keeping "absent" and "empty" distinct. Populates the node's attributes
- * on the way. On completion `present` carries the answer.
+ * Reports whether the asset is present but holds no bytes.
+ *
+ * The question exists cannot answer, since a zero-length asset exists. Reports
+ * NOT_FOUND when nothing is there, keeping "absent" and "empty" distinct instead of
+ * collapsing both to true. Populates the node's attributes on the way, since the size
+ * is what answers the question, so any attribute string previously borrowed from the
+ * node is invalidated.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `present` carries the answer.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
 inferise_storage_error inferise_storage_is_empty(inferise_storage_node *node,
                                                  const inferise_storage_options *options,
                                                  void *context,
                                                  inferise_storage_completion completion);
 
+/*
+ * Populates the node's attributes in place.
+ *
+ * Size, type, and timestamps without moving the body, which is the whole reason to
+ * ask rather than read; the values are then read back with
+ * inferise_storage_node_attributes. Reports NOT_FOUND when nothing is there, so
+ * absent attributes are never reported as zeroes. `created` is always absent for
+ * file:// and http://, neither of which carries a creation time. Invalidates any
+ * attribute string previously borrowed from the node.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
 inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *node,
                                                          const inferise_storage_options *options,
                                                          void *context,
@@ -450,19 +860,53 @@ inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *
 /* disk-backed walks, so drive it from a task rather than a latency-sensitive   */
 /* thread.                                                                     */
 
+/*
+ * Opens a walk over every asset beneath the address.
+ *
+ * Pull-based rather than completion-based, because a disk walk recurses and one page
+ * of results can be arbitrarily large: the consumer decides when to advance. The walk
+ * is recursive, yields only assets and never the directories between them, and must be
+ * released with inferise_storage_enumerate_close even when abandoned part-way. A
+ * memory:// walk reflects the store as it stood when it opened, while a disk walk is
+ * live, so an entry created or removed mid-walk may or may not appear. http:// reports
+ * UNSUPPORTED, having no listing verb at all.
+ *
+ * - `node`: The directory whose contents are walked.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `out`: Where the open walk is written; untouched on failure.
+ * - Returns: OK, or the code for why the walk could not be opened.
+ */
 inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *node,
                                                        const inferise_storage_options *options,
                                                        inferise_storage_iterator **out);
 
 /*
- * Advance the walk. Sets *url to null and *length to 0 when exhausted.
- * The URL is borrowed until the next call to next or close.
+ * Advances the walk by one asset.
+ *
+ * Exhaustion is reported as success with a null *url and a *length of 0 rather than as
+ * an error, so a caller loops until one of them says stop. The URL is borrowed until
+ * the following call or the close, so a caller keeping it must copy it. Performs I/O on
+ * disk-backed walks, so it belongs on a task rather than a latency-sensitive thread.
+ *
+ * - `iterator`: The walk to advance.
+ * - `url`: Where the next URL's bytes are written, or null once exhausted.
+ * - `length`: Where that URL's byte count is written, or 0 once exhausted.
+ * - Returns: OK, or the code for why the walk could not advance.
  */
 inferise_storage_error inferise_storage_enumerate_next(inferise_storage_iterator *iterator,
                                                        const uint8_t **url,
                                                        size_t *length);
 
-/* Release the walk. Required even when abandoned: a disk walk holds a handle. */
+/*
+ * Releases the walk and everything it holds.
+ *
+ * Required even on a walk abandoned part-way, because a disk walk holds an open
+ * directory handle that nothing else will close. Every URL previously yielded is
+ * invalid afterwards. A null pointer is accepted and does nothing, and the call works
+ * after inferise_storage_deinit.
+ *
+ * - `iterator`: The walk to release, or null to do nothing.
+ */
 void inferise_storage_enumerate_close(inferise_storage_iterator *iterator);
 
 #ifdef __cplusplus

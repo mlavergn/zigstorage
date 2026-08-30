@@ -32,7 +32,7 @@ public enum StorageRuntimeService {
     /// Whether the core has been brought up.
     nonisolated(unsafe) private static var isActive: Bool = false
 
-    /// Initialise the Zig core if it is not already running.
+    /// Initialises the Zig core if it is not already running.
     ///
     /// Called from every entry point that could be the first one a caller touches,
     /// so no explicit setup step is ever required of them.
@@ -50,8 +50,13 @@ public enum StorageRuntimeService {
         Self.isActive = true
     }
 
-    /// Wait for in-flight work and release the core. Intended for tests and
-    /// deliberate shutdown, not ordinary use.
+    /// Waits for in-flight work, then releases the core.
+    ///
+    /// Intended for tests and deliberate shutdown rather than ordinary use: the core is
+    /// activated on demand and needs no teardown in a normal process. Idempotent, and
+    /// does nothing when the core was never activated. Node handles stay releasable
+    /// afterwards, so a `StorageNode` outliving this call is still safe to drop, but
+    /// any new operation submitted against one fails until the core is activated again.
     public static func shutDown() {
         self.activation.lock()
         defer { Self.activation.unlock() }

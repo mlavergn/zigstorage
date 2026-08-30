@@ -1,0 +1,238 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Zig Storage demo</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in oklab, currentColor 18%, transparent); }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 2rem 1.25rem 4rem; max-width: 60rem;
+         font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1rem; margin: 2rem 0 .6rem; }
+  p.lede { margin: 0 0 1.5rem; opacity: .75; }
+  code, pre, input, textarea, button { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; margin-bottom: .6rem; }
+  input, textarea { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 6px;
+                    background: transparent; color: inherit; font-size: 13px; }
+  input { flex: 1 1 12rem; min-width: 8rem; }
+  textarea { width: 100%; min-height: 5.5rem; resize: vertical; }
+  button { padding: .45rem .8rem; border: 1px solid var(--line); border-radius: 6px;
+           background: transparent; color: inherit; cursor: pointer; font-size: 13px; }
+  button:hover { background: color-mix(in oklab, currentColor 8%, transparent); }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; opacity: .7; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  pre { padding: .7rem .8rem; border: 1px solid var(--line); border-radius: 6px;
+        overflow-x: auto; font-size: 12.5px; margin: 0; }
+  .empty { opacity: .6; font-style: italic; }
+  #log { margin-top: .5rem; font-size: 12.5px; min-height: 1.2em; }
+  .warn { border: 1px solid color-mix(in oklab, currentColor 30%, orange);
+          background: color-mix(in oklab, orange 8%, transparent);
+          border-radius: 6px; padding: .7rem .85rem; font-size: 13px; margin: .6rem 0 .9rem; }
+  .warn b { display: block; margin-bottom: .25rem; }
+  .warn ul { margin: .4rem 0 0; padding-left: 1.1rem; }
+  .gate { display: flex; gap: .5rem; align-items: center; margin-bottom: .5rem; font-size: 13px; }
+  .gate input { flex: 0 0 auto; }
+  .paths { font-size: 12px; opacity: .75; margin: 0 0 .8rem; word-break: break-all; }
+  fieldset:disabled { opacity: .45; }
+  fieldset { border: 0; padding: 0; margin: 0; }
+  .ok { color: color-mix(in oklab, currentColor 55%, green); }
+  .bad { color: color-mix(in oklab, currentColor 45%, red); }
+</style>
+
+<h1>Zig Storage demo</h1>
+<p class="lede">
+  Every button below is one call into the library. Assets live in the process-wide
+  <code>memory://</code> store, so this page starts empty and leaves nothing behind.
+</p>
+
+<h2>Assets — create, read, update, delete, list</h2>
+<div class="row">
+  <input id="key" placeholder="key, e.g. notes.txt" value="notes.txt">
+  <button onclick="save()">Save</button>
+  <button onclick="load()">Read</button>
+  <button onclick="remove()">Delete</button>
+  <button onclick="list()">Refresh list</button>
+</div>
+<textarea id="body" placeholder="asset contents">hello from the demo</textarea>
+<div id="log"></div>
+
+<table>
+  <thead><tr><th>Key</th><th>Content type</th><th class="num">Size</th></tr></thead>
+  <tbody id="rows"><tr><td colspan="3" class="empty">nothing stored yet</td></tr></tbody>
+</table>
+
+<h2>JSON store — one document, one key per store</h2>
+<p class="lede" style="margin-bottom:.8rem">
+  Writing a key preserves its siblings, which is what the format layer is for.
+</p>
+<div class="row">
+  <input id="skey" placeholder="top-level key" value="editor">
+  <input id="svalue" placeholder="JSON value" value='{"theme":"dark","scale":2}'>
+  <button onclick="storeSet()">Write key</button>
+  <button onclick="storeLoad()">Reload</button>
+</div>
+<pre id="store">{}</pre>
+
+<h2>Disk — <code>file://</code> under the working directory</h2>
+
+<div class="warn">
+  <b>This reaches the real filesystem.</b>
+  Off until you turn it on, and the switch is enforced by the server rather than by
+  this page.
+  <ul>
+    <li><b>Reads and listing</b> cover everything under the directory the demo was
+        launched from.</li>
+    <li><b>Writes and deletes</b> are confined to the <code>zigstorage-demo/</code>
+        subdirectory, so the demo cannot delete the tree it was launched from.</li>
+    <li>Anything that can reach this port can turn this on. It guards against
+        accident, not against a hostile local process.</li>
+  </ul>
+</div>
+
+<div class="gate">
+  <input type="checkbox" id="diskOn" onchange="diskToggle()">
+  <label for="diskOn">Enable disk access</label>
+</div>
+<p class="paths" id="diskPaths">reading paths…</p>
+
+<fieldset id="diskPanel" disabled>
+  <div class="row">
+    <input id="dkey" placeholder="path, e.g. README.md — writes go under zigstorage-demo/">
+    <button onclick="diskRead()">Read</button>
+    <button onclick="diskSave()">Write</button>
+    <button onclick="diskRemove()">Delete</button>
+    <button onclick="diskList()">Refresh list</button>
+  </div>
+  <textarea id="dbody" placeholder="file contents"></textarea>
+  <table>
+    <thead><tr><th>Path</th><th>Content type</th><th class="num">Size</th></tr></thead>
+    <tbody id="drows"><tr><td colspan="3" class="empty">disk access is off</td></tr></tbody>
+  </table>
+</fieldset>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (text, ok = true) => {
+  $("log").textContent = text;
+  $("log").className = ok ? "ok" : "bad";
+};
+
+async function call(method, url, body, type) {
+  const options = { method };
+  if (body !== undefined) {
+    options.body = body;
+    options.headers = { "content-type": type || "text/plain" };
+  }
+  const response = await fetch(url, options);
+  const text = await response.text();
+  if (!response.ok) {
+    let reason = text;
+    try { reason = JSON.parse(text).error ?? text; } catch {}
+    throw new Error(`${response.status} — ${reason}`);
+  }
+  return text;
+}
+
+const keyOf = (id) => {
+  const value = $(id).value.trim();
+  if (!value) throw new Error("a key is required");
+  return encodeURIComponent(value);
+};
+
+async function guard(work, done) {
+  try { say(done(await work()), true); }
+  catch (error) { say(String(error.message ?? error), false); }
+}
+
+const save = () => guard(
+  () => call("PUT", `/api/assets/${keyOf("key")}`, $("body").value, "text/plain"),
+  () => { list(); return `saved ${$("key").value}`; });
+
+const load = () => guard(
+  () => call("GET", `/api/assets/${keyOf("key")}`),
+  (text) => { $("body").value = text; return `read ${$("key").value}`; });
+
+const remove = () => guard(
+  () => call("DELETE", `/api/assets/${keyOf("key")}`),
+  () => { list(); return `deleted ${$("key").value}`; });
+
+const storeSet = () => guard(
+  () => call("PUT", `/api/store/${keyOf("skey")}`, $("svalue").value, "application/json"),
+  (text) => { $("store").textContent = text; return `wrote ${$("skey").value}`; });
+
+const storeLoad = () => guard(
+  () => call("GET", "/api/store"),
+  (text) => { $("store").textContent = text; return "store reloaded"; });
+
+async function list() {
+  const rows = $("rows");
+  try {
+    const entries = JSON.parse(await call("GET", "/api/assets"));
+    rows.innerHTML = entries.length
+      ? entries.map((e) => `<tr><td>${escape(e.key)}</td><td>${escape(e.contentType)}</td>` +
+                           `<td class="num">${e.size ?? "—"}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="empty">nothing stored yet</td></tr>`;
+  } catch (error) {
+    rows.innerHTML = `<tr><td colspan="3" class="bad">${escape(String(error.message))}</td></tr>`;
+  }
+}
+
+const escape = (text) => String(text).replace(/[&<>"]/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+const diskKey = () => {
+  const value = $("dkey").value.trim();
+  if (!value) throw new Error("a path is required");
+  // Encoded whole: a path carries separators the route would otherwise swallow.
+  return encodeURIComponent(value);
+};
+
+function diskApply(status) {
+  $("diskOn").checked = status.enabled;
+  $("diskPanel").disabled = !status.enabled;
+  $("diskPaths").textContent =
+    `read under ${status.root} — write under ${status.writableRoot}`;
+  if (status.enabled) diskList();
+  else $("drows").innerHTML = `<tr><td colspan="3" class="empty">disk access is off</td></tr>`;
+}
+
+const diskToggle = () => guard(
+  () => call("PUT", "/api/disk", JSON.stringify({ enabled: $("diskOn").checked }), "application/json"),
+  (text) => { const s = JSON.parse(text); diskApply(s);
+              return s.enabled ? "disk access enabled" : "disk access disabled"; });
+
+const diskRead = () => guard(
+  () => call("GET", `/api/disk/files/${diskKey()}`),
+  (text) => { $("dbody").value = text; return `read ${$("dkey").value}`; });
+
+const diskSave = () => guard(
+  () => call("PUT", `/api/disk/files/${diskKey()}`, $("dbody").value, "text/plain"),
+  () => { diskList(); return `wrote ${$("dkey").value}`; });
+
+const diskRemove = () => guard(
+  () => call("DELETE", `/api/disk/files/${diskKey()}`),
+  () => { diskList(); return `deleted ${$("dkey").value}`; });
+
+async function diskList() {
+  const rows = $("drows");
+  try {
+    const entries = JSON.parse(await call("GET", "/api/disk/files"));
+    rows.innerHTML = entries.length
+      ? entries.map((e) => `<tr><td>${escape(e.key)}</td><td>${escape(e.contentType)}</td>` +
+                           `<td class="num">${e.size ?? "\u2014"}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="empty">nothing under the working directory</td></tr>`;
+  } catch (error) {
+    rows.innerHTML = `<tr><td colspan="3" class="bad">${escape(String(error.message))}</td></tr>`;
+  }
+}
+
+async function diskStatus() {
+  try { diskApply(JSON.parse(await call("GET", "/api/disk"))); }
+  catch { $("diskPaths").textContent = "disk status unavailable"; }
+}
+
+list();
+storeLoad();
+diskStatus();
+</script>

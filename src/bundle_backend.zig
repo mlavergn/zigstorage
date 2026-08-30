@@ -40,7 +40,7 @@ const ResourceKey = struct {
     /// The leading path components, or null when the resource sits at the root.
     subdirectory: ?[]const u8,
 
-    /// Split a decoded path into its lookup parts.
+    /// Splits a decoded path into its lookup parts.
     ///
     /// `CFBundleCopyResourceURL` takes a name, an extension, and a subdirectory
     /// separately rather than a path, so an address has to be taken apart before
@@ -109,7 +109,7 @@ pub const BundleBackend = struct {
     /// Whether `default_bundle_path` was allocated here and must be freed.
     owns_bundle_path: bool = false,
 
-    /// Create a backend that resolves against the process's main bundle.
+    /// Creates a backend that resolves against the process's main bundle.
     ///
     /// The main bundle is what a shipped application reads its own resources
     /// from, so it is the default an address with no host means.
@@ -120,7 +120,7 @@ pub const BundleBackend = struct {
         return .{ .allocator = allocator, .file = .init(allocator) };
     }
 
-    /// A backend whose default bundle is the one at `path`.
+    /// Creates a backend whose default bundle is the one at `path`.
     ///
     /// The test seam: a fixture bundle can be addressed without the test process
     /// itself being a bundled application.
@@ -132,7 +132,7 @@ pub const BundleBackend = struct {
         return .{ .allocator = allocator, .file = .init(allocator), .default_bundle_path = path };
     }
 
-    /// Replace the bundle an empty or `localhost` host resolves against.
+    /// Replaces the bundle an empty or `localhost` host resolves against.
     ///
     /// The override lasts until it is replaced again, and `path` need not outlive
     /// the call.
@@ -147,8 +147,12 @@ pub const BundleBackend = struct {
         self.owns_bundle_path = true;
     }
 
-    /// Release the backend, the file backend it forwards through, and any owned
+    /// Releases the backend, the file backend it forwards through, and any owned
     /// bundle override.
+    ///
+    /// The bundle's resources are not affected: they belong to the application on
+    /// disk and outlive every backend that read them. Any path previously handed to
+    /// `setDefaultBundlePath` is invalidated.
     pub fn deinit(self: *Self) void {
         if (self.owns_bundle_path) if (self.default_bundle_path) |old| self.allocator.free(old);
         self.owns_bundle_path = false;
@@ -156,7 +160,7 @@ pub const BundleBackend = struct {
         self.file.deinit();
     }
 
-    /// Read up to `range` bytes of the bundled resource.
+    /// Reads up to `range` bytes of the bundled resource.
     ///
     /// Resolves through bundle search and then hands the work to the file backend,
     /// so a bundled resource reads exactly like any other file once found.
@@ -171,7 +175,7 @@ pub const BundleBackend = struct {
         return self.file.read(io, &resolved, range);
     }
 
-    /// Write up to `range` bytes of the bundled resource into `writer`.
+    /// Writes up to `range` bytes of the bundled resource into `writer`.
     ///
     /// Streams for the same reason as every other backend: a bundled asset can be
     /// large, and nothing should have to hold it whole to hand it out.
@@ -186,7 +190,7 @@ pub const BundleBackend = struct {
         return self.file.streamTo(io, &resolved, writer, range);
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
+    /// Refuses to begin a replacement, which a bundle can never satisfy.
     ///
     /// A bundle is shipped inside the application and read-only at runtime, so
     /// there is nothing a mutation could mean here. It reports rather than
@@ -219,7 +223,7 @@ pub const BundleBackend = struct {
         return false;
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
+    /// Refuses to overwrite bytes, which a bundle can never satisfy.
     ///
     /// A bundle is shipped inside the application and read-only at runtime, so
     /// there is nothing a mutation could mean here. It reports rather than
@@ -236,7 +240,7 @@ pub const BundleBackend = struct {
         return Self.readOnly("write");
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
+    /// Refuses to extend an asset, which a bundle can never satisfy.
     ///
     /// A bundle is shipped inside the application and read-only at runtime, so
     /// there is nothing a mutation could mean here. It reports rather than
@@ -251,7 +255,7 @@ pub const BundleBackend = struct {
         return Self.readOnly("append");
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
+    /// Refuses to shrink an asset, which a bundle can never satisfy.
     ///
     /// A bundle is shipped inside the application and read-only at runtime, so
     /// there is nothing a mutation could mean here. It reports rather than
@@ -266,7 +270,7 @@ pub const BundleBackend = struct {
         return Self.readOnly("truncate");
     }
 
-    /// Unsupported: a bundle is immutable at runtime.
+    /// Refuses to delete a resource, which a bundle can never satisfy.
     ///
     /// A bundle is shipped inside the application and read-only at runtime, so
     /// there is nothing a mutation could mean here. It reports rather than
@@ -293,7 +297,7 @@ pub const BundleBackend = struct {
         _ = .{ self, io, node };
     }
 
-    /// Walk a bundle subdirectory, yielding `file://` URLs.
+    /// Walks a bundle subdirectory, yielding `file://` URLs.
     ///
     /// The walk runs over the real directory the bundle resolved to, so the
     /// addresses it yields are the ones that name those files.
@@ -307,7 +311,7 @@ pub const BundleBackend = struct {
         return self.file.enumerate(io, &resolved);
     }
 
-    /// Populate the passed `bundle://` node from the resolved resource.
+    /// Populates the passed `bundle://` node from the resolved resource.
     ///
     /// Copies back onto the caller's node rather than the resolved one, which is
     /// the only node the caller holds.
@@ -327,10 +331,13 @@ pub const BundleBackend = struct {
         try node.setOwner(resolved.owner);
     }
 
-    /// Whether the resource is bundled. A miss is `false`, not an error.
+    /// Reports whether the resource is bundled.
     ///
-    /// Bundle search fails rather than returning nothing when a resource is
-    /// absent, so that failure is turned back into the answer the question wants.
+    /// Bundle search fails rather than returning nothing when a resource is absent, so
+    /// that failure is turned back into the answer the question wants: a miss is
+    /// `false` rather than an error. Every other failure — an unloadable bundle, an
+    /// unreadable resource — is still reported, and off Darwin the whole scheme is
+    /// `Unsupported`.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset or directory to test for.
@@ -344,7 +351,7 @@ pub const BundleBackend = struct {
         return self.file.exists(io, &resolved);
     }
 
-    /// The `file://` node a bundle address resolves to. The caller deinits.
+    /// Resolves a bundle address to the `file://` node addressing the same resource.
     ///
     /// A throwaway carrier for the resolved path: the file backend this one owns
     /// does the work, so the backend the carrier builds for itself is never used.
@@ -365,7 +372,7 @@ pub const BundleBackend = struct {
         return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
     }
 
-    /// Resolve a bundle address to a filesystem path written into `buffer`.
+    /// Resolves a bundle address to a filesystem path written into `buffer`.
     ///
     /// Goes through `CFBundle` rather than scanning a directory so bundle search
     /// is the real thing — localisation, platform variants, and the flattening
@@ -375,6 +382,16 @@ pub const BundleBackend = struct {
     /// - `buffer`: Where the resolved path is written.
     /// - Returns: The resolved path, written into `buffer`.
     fn resolve(self: *Self, node: *mod.Node, buffer: []u8) mod.StorageError![]const u8 {
+        // Uniform with the other rooted schemes. CoreFoundation resolves the lookup
+        // rather than a join, so this is defence in depth rather than the only
+        // guard — but a read-only escape is still an escape.
+        if (!mod.FileBackend.isConfined(node.path())) {
+            log.debug("{s}:{d} :: address escapes the bundle [{s}]", .{
+                @src().file, @src().line, node.path(),
+            });
+            return mod.StorageError.InvalidUrl;
+        }
+
         const key = try ResourceKey.parse(node.path());
 
         const bundle = try self.resolveBundle(node);
@@ -416,13 +433,19 @@ pub const BundleBackend = struct {
         return std.mem.sliceTo(buffer, 0);
     }
 
-    /// The bundle an address selects: the default for an empty or `localhost`
-    /// host, otherwise the loaded bundle with that identifier.
+    /// Selects the bundle an address names.
+    ///
+    /// An empty or `localhost` host selects the default bundle — the override when one
+    /// was set, otherwise the process's main bundle — and any other host is read as a
+    /// bundle identifier and looked up among the loaded bundles. An identifier no
+    /// loaded bundle carries is `InvalidUrl`, as is a default path that does not name
+    /// a bundle, since neither can be resolved against. Ownership of the result
+    /// differs by which route it took, which is what `ownsBundle` answers.
     ///
     /// - `node`: The address whose host selects the bundle.
     /// - Returns: The selected bundle; release it only when `ownsBundle` reports true.
     fn resolveBundle(self: *Self, node: *mod.Node) mod.StorageError!CoreFoundation.Ref {
-        if (self.identifierHost(node)) |identifier| {
+        if (Self.identifierHost(node)) |identifier| {
             const text = try Self.string(identifier);
             defer CoreFoundation.CFRelease(text);
             return CoreFoundation.CFBundleGetBundleWithIdentifier(text) orelse {
@@ -445,21 +468,20 @@ pub const BundleBackend = struct {
         return CoreFoundation.CFBundleGetMainBundle() orelse mod.StorageError.InvalidUrl;
     }
 
-    /// The host when it names a bundle identifier rather than the default bundle.
+    /// Reports the host when it names a bundle identifier rather than the default.
     ///
     /// The authority is how one address reaches a framework's bundle instead of
     /// the application's, so `localhost` and an empty host have to mean "mine".
     ///
     /// - `node`: The address whose host is inspected.
     /// - Returns: The host when it names a bundle identifier, else null.
-    fn identifierHost(self: *Self, node: *mod.Node) ?[]const u8 {
-        _ = self;
+    fn identifierHost(node: *mod.Node) ?[]const u8 {
         const host = node.host();
         if (std.ascii.eqlIgnoreCase(host, "localhost")) return null;
         return host;
     }
 
-    /// Whether `resolveBundle` returned a bundle this call must release.
+    /// Reports whether `resolveBundle` returned a bundle this call must release.
     ///
     /// `CFBundleCreate` follows the Create Rule and hands back an owned reference;
     /// `CFBundleGetMainBundle` and `CFBundleGetBundleWithIdentifier` follow the Get
@@ -468,10 +490,10 @@ pub const BundleBackend = struct {
     /// - `node`: The address whose bundle was resolved.
     /// - Returns: Whether the resolved bundle carries an owned reference.
     fn ownsBundle(self: *Self, node: *mod.Node) bool {
-        return self.identifierHost(node) == null and self.default_bundle_path != null;
+        return Self.identifierHost(node) == null and self.default_bundle_path != null;
     }
 
-    /// A CoreFoundation string from UTF-8 bytes. The caller releases it.
+    /// Builds a CoreFoundation string from UTF-8 bytes.
     ///
     /// Every CoreFoundation call here takes strings rather than slices, so the
     /// conversion and its Create Rule obligation live in one place.
@@ -482,7 +504,7 @@ pub const BundleBackend = struct {
         return CoreFoundation.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), CoreFoundation.utf8, false) orelse mod.StorageError.OutOfMemory;
     }
 
-    /// Refuse a mutation, which a bundle can never satisfy.
+    /// Refuses a mutation, which a bundle can never satisfy.
     ///
     /// One refusal for all five mutations, so they cannot drift into reporting
     /// different errors for the same reason.
@@ -494,7 +516,7 @@ pub const BundleBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
-    /// Refuse an operation on a platform with no `CFBundle` to resolve against.
+    /// Refuses an operation on a platform with no `CFBundle` to resolve against.
     ///
     /// Keeps the type its shape off Darwin so `Scheme.bundle` stays routable and
     /// the dispatch union stays exhaustive, rather than failing to link.
@@ -508,8 +530,11 @@ pub const BundleBackend = struct {
 // -----------------------------------------------------------------------------
 // Unit Tests
 
-/// The committed fixture bundle, addressed absolutely so the tests do not depend
-/// on the working directory the test runner happens to use.
+/// Locates the committed fixture bundle the bundle tests read from.
+///
+/// Addressed absolutely, from the source root the build passes in, so the tests do
+/// not depend on the working directory the test runner happens to use. Fails only
+/// when the path cannot be allocated.
 ///
 /// - `allocator`: Allocator the path is taken from.
 /// - Returns: The fixture bundle's path, owned by the caller.

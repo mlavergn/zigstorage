@@ -28,7 +28,7 @@ pub const JsonFormat = struct {
     /// Byte-stable output settings.
     const stringify_options: std.json.Stringify.Options = .{ .whitespace = .indent_2 };
 
-    /// Decode the whole asset as `T`, or null when it is absent, unreadable, or
+    /// Decodes the whole asset as `T`, or null when it is absent, unreadable, or
     /// does not decode.
     ///
     /// The result owns an arena and **must** be `deinit`ed. This is the one place
@@ -37,8 +37,7 @@ pub const JsonFormat = struct {
     ///
     /// - `node`: The asset to decode.
     /// - `T`: The type to decode into.
-    /// - Returns: The decoded value and the arena owning it, or null when the
-    ///   asset is absent, unreadable, or not valid `T`.
+    /// - Returns: The value and the arena owning it, or null when it cannot be read.
     pub fn load(node: *mod.Node, comptime T: type) ?std.json.Parsed(T) {
         const data = node.read(.all) catch |err| {
             log.debug("{s}:{d} :: load read [{s}] [{t}]", .{
@@ -58,11 +57,15 @@ pub const JsonFormat = struct {
         };
     }
 
-    /// Encode `value` as the asset's whole body. Returns whether it landed.
+    /// Encodes `value` as the asset's whole body.
     ///
-    /// The write is always fsynced: a JSON asset is configuration a caller expects
-    /// to survive a crash, and there is no opt-out because a half-written config
-    /// file is exactly the failure this layer exists to prevent.
+    /// Replaces the document outright, so any key it previously held is gone —
+    /// `setKey` is what preserves siblings. Reports whether the write landed rather
+    /// than failing, matching the rest of this layer, so a caller branches on a bool
+    /// instead of handling a typed error. The write is always fsynced: a JSON asset
+    /// is configuration a caller expects to survive a crash, and there is no opt-out
+    /// because a half-written config file is exactly the failure this layer exists to
+    /// prevent.
     ///
     /// - `node`: The asset to write.
     /// - `value`: The value to encode.
@@ -85,14 +88,20 @@ pub const JsonFormat = struct {
         return true;
     }
 
-    /// Decode the value stored under top-level `key`, or null when the asset, the
-    /// key, or the decode is missing.
+    /// Decodes the value stored under top-level `key`.
+    ///
+    /// The read half of letting several stores share one file, each owning one
+    /// top-level key: a caller gets back only its own and never parses the siblings.
+    /// Best-effort throughout — an absent asset, an unreadable one, a document that is
+    /// not an object, a missing key, and a value that will not decode as `T` all
+    /// resolve to null, so a caller substitutes its own default rather than handling
+    /// errors. Writes nothing, so a read failure costs nothing to collapse into a
+    /// miss. The result owns its own arena, which the caller must release.
     ///
     /// - `node`: The asset to decode from.
     /// - `key`: The top-level key whose value is decoded.
     /// - `T`: The type to decode into.
-    /// - Returns: The decoded value and the arena owning it, or null when the
-    ///   asset, the key, or the decode is missing.
+    /// - Returns: The value and the arena owning it, or null when the key cannot be read.
     pub fn getKey(node: *mod.Node, key: []const u8, comptime T: type) ?std.json.Parsed(T) {
         // A read failure is indistinguishable from a miss to this caller: nothing
         // is written either way, so both resolve to null.
@@ -110,8 +119,10 @@ pub const JsonFormat = struct {
         };
     }
 
-    /// Set top-level `key` to `value`, preserving every sibling key, and write the
-    /// object back. Returns whether it landed.
+    /// Sets top-level `key` to `value`, preserving every sibling key.
+    ///
+    /// Reports whether the write landed rather than failing, matching the rest of this
+    /// layer.
     ///
     /// Lets several stores share one file, each owning one top-level key.
     /// Last-write-wins: atomicity and durability both belong to the backend, and
@@ -190,7 +201,7 @@ pub const JsonFormat = struct {
     // document could not be read. Every one of them delegates to the same
     // helpers the typed entries use, so the two can never disagree.
 
-    /// The stored document, or null when there is nothing usable to hand back.
+    /// Reads the stored document as JSON text.
     ///
     /// Best-effort, exactly like `load`: absent, unreadable, and malformed all
     /// resolve to null, so a caller substitutes its own default rather than
@@ -220,7 +231,7 @@ pub const JsonFormat = struct {
         return data;
     }
 
-    /// Store `data` as the whole document, atomically.
+    /// Stores `data` as the whole document, atomically.
     ///
     /// The text is normalised before it lands — parsed and rewritten with sorted
     /// keys and two-space indentation — so a document written through here is
@@ -255,7 +266,7 @@ pub const JsonFormat = struct {
         return true;
     }
 
-    /// One top-level key's value, serialised, or null when it is not there.
+    /// Reads one top-level key's value as JSON text.
     ///
     /// The read half of letting several stores share one file: a caller gets back
     /// only the key it owns, and never has to parse the siblings.
@@ -278,7 +289,7 @@ pub const JsonFormat = struct {
         };
     }
 
-    /// Merge `data` in under `key`, leaving every sibling key untouched.
+    /// Merges `data` in under `key`, leaving every sibling key untouched.
     ///
     /// Refuses to write when the document could not be read, on the same terms as
     /// `setKey`: an absent or non-object asset resets, while a permission or
@@ -341,7 +352,7 @@ pub const JsonFormat = struct {
         return true;
     }
 
-    /// Replace the asset's whole body with `data`, atomically.
+    /// Replaces the asset's whole body with `data`, atomically.
     ///
     /// A reader sees the previous document or the new one and never a partial —
     /// a half-written configuration file is the failure this layer exists to
@@ -356,7 +367,7 @@ pub const JsonFormat = struct {
         try node.save();
     }
 
-    /// Read the asset as a JSON object.
+    /// Reads the asset as a JSON object.
     ///
     /// Null means "no document to build on": the asset is absent, or holds
     /// something that is not a JSON object. Both are ordinary empty-store cases.
@@ -367,8 +378,7 @@ pub const JsonFormat = struct {
     /// an empty document silently discards it.
     ///
     /// - `node`: The asset to read.
-    /// - Returns: The parsed object and the arena owning it, or null when the
-    ///   asset is absent or does not hold a JSON object.
+    /// - Returns: The object and the arena owning it, or null when there is none.
     fn readObject(node: *mod.Node) mod.StorageError!?std.json.Parsed(std.json.Value) {
         const data = node.read(.all) catch |err| switch (err) {
             mod.StorageError.NotFound => return null,
@@ -391,7 +401,7 @@ pub const JsonFormat = struct {
         return parsed;
     }
 
-    /// Encode any value to byte-stable JSON, sorted keys included.
+    /// Encodes any value to byte-stable JSON, sorted keys included.
     ///
     /// The one encoder, so a value written through any entry point produces the
     /// same bytes and re-saving an unchanged value churns no diff.
@@ -405,7 +415,7 @@ pub const JsonFormat = struct {
         return Self.encodeValue(allocator, try Self.toValue(arena.allocator(), value));
     }
 
-    /// The dynamic tree a value encodes to, which is what the sorted emitter walks.
+    /// Converts a value into the dynamic tree the sorted emitter walks.
     ///
     /// A value that is *already* a tree is handed straight back, so nothing is
     /// copied for the common case. Allocates into `allocator` without freeing, so
@@ -430,7 +440,7 @@ pub const JsonFormat = struct {
         });
     }
 
-    /// Serialize a dynamic value with sorted keys and two-space indentation.
+    /// Serializes a dynamic value with sorted keys and two-space indentation.
     ///
     /// The counterpart to `encode` for a document already parsed into a tree,
     /// which is what a partial write rebuilds.
@@ -450,7 +460,7 @@ pub const JsonFormat = struct {
         return output.toOwnedSlice();
     }
 
-    /// Emit a value, writing object keys in sorted order.
+    /// Emits a value, writing object keys in sorted order.
     ///
     /// Exists because `std.json.Stringify` has no sorted-keys option and the value
     /// map preserves insertion order — without this every partial write would
@@ -483,7 +493,7 @@ pub const JsonFormat = struct {
         }
     }
 
-    /// Deep-copy a dynamic value into `allocator`, so it can outlive its parse.
+    /// Deep-copies a dynamic value into `allocator`, so it can outlive its parse.
     ///
     /// A partial write reads the document, then edits it; the parse that produced
     /// it is released in between, so the tree has to be moved somewhere that
@@ -517,7 +527,7 @@ pub const JsonFormat = struct {
         };
     }
 
-    /// Lexicographic key order.
+    /// Orders two object keys lexicographically.
     ///
     /// Byte order rather than locale order, because the guarantee is that the same
     /// values reproduce the same bytes anywhere.
@@ -533,6 +543,10 @@ pub const JsonFormat = struct {
 // -----------------------------------------------------------------------------
 // Unit Tests
 
+/// A small `Codable`-shaped value, for exercising the typed entries.
+///
+/// Two fields of different types, which is the least that shows a round trip
+/// preserving both rather than stringifying everything.
 const Settings = struct {
     theme: []const u8,
     scale: u32,

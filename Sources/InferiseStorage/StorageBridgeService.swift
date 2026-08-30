@@ -19,7 +19,7 @@ final class StorageCompletionBox: @unchecked Sendable {
     /// Delivers the outcome to the suspended caller.
     let resume: (Result<StorageOutcomeModel, StorageError>) -> Void
 
-    /// Wrap a resume handler for the trip through C.
+    /// Wraps a resume handler for the trip through C.
     ///
     /// C carries no closures, so the continuation is boxed and passed as an opaque
     /// pointer the completion casts back.
@@ -65,7 +65,7 @@ private let storageCompletion: inferise_storage_completion = { context, result i
 /// A non-OK submission return means the callback will never fire, so the
 /// continuation is resumed here instead and the retained box released.
 enum StorageBridgeService {
-    /// Submit an operation and await its completion.
+    /// Submits an operation and await its completion.
     ///
     /// The single bridge from the core's callback surface to Swift concurrency, so
     /// the rule that a completion runs exactly once has one enforcement point

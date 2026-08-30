@@ -44,13 +44,19 @@ pub const StorageError = error{
     /// Allocation failed.
     OutOfMemory,
 
-    /// The contents could not be flushed to the storage medium.
+    /// The operation's effect on the asset is unknown.
+    ///
+    /// Two situations reach this, and they share the property that matters: the
+    /// library cannot tell whether the bytes landed. On disk it is a flush that
+    /// failed — the contents never reached the storage medium. Over `http://` it is
+    /// a deadline that expired mid-request, where the server may have applied the
+    /// body before the connection was cut and there is no way from here to find out.
     ///
     /// Whether the asset changed depends on which operation returned this.
     /// Committing a session leaves the destination untouched, so a retry is safe.
-    /// Making in-place mutations durable means they have already landed and are
-    /// visible to readers, so only their durability is unknown — retrying the
-    /// `append` behind it would append twice.
+    /// An in-place mutation may already have landed and be visible to readers, so
+    /// only its durability is unknown — retrying the `append` behind it would
+    /// append twice.
     ///
     /// Deliberately off the `Transient` / `Permanent` axis: it is not a retry
     /// hint, and treating it as one is how a caller corrupts an asset that was

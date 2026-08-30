@@ -4,7 +4,7 @@
 
 ## Overview
 
-Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM. **A `Node` is the whole API**: a URL you operate on directly. Every operation is a method on it, the scheme in the URL selects the backend, and a caller never dispatches by hand. Four backends sit behind that one interface — an in-memory store, the real filesystem, the local application container, and read-only bundled resources — with a typed-object format layer on top of the bytes.
+Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM. **A `Node` is the whole API**: a URL you operate on directly. Every operation is a method on it, the scheme in the URL selects the backend, and a caller never dispatches by hand. Five backends sit behind that one interface — an in-memory store, the real filesystem, the local application container, read-only bundled resources, and remote endpoints over HTTP — with a typed-object format layer on top of the bytes.
 
 It suits application settings and cached assets: address a resource once and the same code works over any backend. The Zig core is async and cancelable, and a Swift wrapper restores the SPM's `async` API so existing callers need no changes.
 
@@ -14,6 +14,7 @@ It suits application settings and cached assets: address a resource once and the
 - Swift 6.x, plus SwiftFormat and SwiftLint — for the wrapper only
 - `zlint` for Zig linting
 - Target platforms: macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only
+- `make test` needs `python3` on PATH: the `http://` tests talk to a small fixture under `scripts/`, started and stopped by the Makefile
 - `styleguide/` is a separately cloned repo and is gitignored; clone it before building
 
 ## Setup
@@ -31,17 +32,35 @@ make validate    # clean, format, lint, build, test — both toolchains
 make test        # zig build test, then swift test
 make linux       # cross-compile check
 make windows     # cross-compile check
-make run-demo    # build and run the walkthrough
+make demo        # serve the web demo on a random loopback port
+make run-demo    # build and run the command-line walkthrough
 ```
+
+`make demo` starts a small web server that exercises the library by hand: create,
+read, update, delete and list byte assets, plus a JSON store where each top-level
+key belongs to a different caller. It stores everything in `memory://`, so a run
+leaves nothing on disk. It binds a random port in the user range so several can run
+side by side, prints the address, and opens a browser at it — pin the port with
+`make demo WEB_PORT=9000`, and set `ZIGSTORAGE_WEB_OPEN=0` if you would rather it
+did not open a browser for you.
+
+It can also reach the real filesystem, to exercise `file://`. That is **off until
+you turn it on**, and the switch is enforced by the server rather than by the page:
+reads and listing then cover the directory the demo was launched from, while writes
+and deletes stay inside a `zigstorage-demo/` subdirectory of it. The server binds
+loopback only and has no authentication, so treat the gate as a guard against
+accident rather than against anything hostile that can already reach the port.
 
 Nothing is installed and no binaries are distributed; every artifact stays under the build directory.
 
 ## Configuration
 
-The library reads no configuration files and no environment variables of its own — everything arrives as an argument.
+The library reads no configuration files and no environment variables of its own — everything arrives as an argument. The demos are not the library: the web demo reads `ZIGSTORAGE_WEB_PORT`, and the walkthrough reads `TMPDIR`.
 
 - **`environ`** — handed to `Node.init` as a capability, because `std.Io` exposes no environment access. `container://` resolves its directory through it, from `HOME`, `XDG_DATA_HOME`, or `APPDATA`. Pass `.{ .block = .empty }` when no container addresses are used.
 - **Per-call overrides** — `container://`'s directory and `bundle://`'s bundle are overridable per instance: `StorageContainerService(applicationSupport:)` and `StorageBundleService(bundle:)` in Swift, `container_root` and `bundle_path` on the C `Options` struct. A container override replaces the whole directory, application identifier included.
+- **`file://` confinement** — a file backend addresses the whole filesystem by default, and one built with `FileBackend.initRooted` (or narrowed later with `setRoot`) resolves every address beneath that root and refuses anything that would climb out of it. Opt in when the path comes from somewhere you do not control; leave it off when your own code names the paths.
+- **Request timeout** — `http://` and `https://` requests are unbounded unless a caller asks otherwise: `StorageHttpService(timeout:)` in Swift, `timeout_ms` on the C `Options` struct, `HttpBackend.timeout_ms` in Zig. Zero means no bound and is the default, so a server that accepts a connection and then stalls will block indefinitely until you say otherwise. The bound is per request, not per session.
 - **Diagnostics** — `inferise_storage_set_log_level` and `inferise_storage_set_log_callback` redirect the scoped logger, which otherwise writes to stderr.
 - **`DOCS_PORT`** — the port `make docs` serves on, 8080 by default.
 
@@ -75,7 +94,8 @@ let bytes: Data = try await node.read()
 
 ```
 src/         the Zig library — one primary type per file, barrel imports via module.zig
-cli/         the Zig demo executable
+cli/         the Zig command-line walkthrough
+web/         the web demo — a server exercising the library over HTTP
 include/     C-FFI header, module map, pkg-config template
 Sources/     the Swift wrapper and its demo
 Tests/       Swift tests, and the committed fixture bundle
@@ -93,6 +113,6 @@ Three stacked layers, each consuming the one below it:
 
 An address is canonicalised at construction: escapes are decoded and re-encoded by one rule, so `a b.json` and `a%20b.json` are one node. `url` is the canonical escaped spelling — the one to store or pass on — and `absoluteString()` is the decoded one, for display. A text naming no routable scheme addresses a local file, and an empty authority is `localhost`, so scheme and host are never absent and construction fails only on a malformed escape.
 
-`src/conformance.zig` is the executable specification — generic over the backend and run against all four, so a behavioural change has to hold everywhere or the build fails.
+`src/conformance.zig` is the executable specification — generic over the backend and run against all four local ones, so a behavioural change has to hold everywhere or the build fails. `http://` is not enrolled: a remote endpoint cannot satisfy it, so it has focused tests instead.
 
 Design rationale, backend semantics, platform caveats, and the internal rules are in [CLAUDE.md](CLAUDE.md).

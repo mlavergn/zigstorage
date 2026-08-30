@@ -22,6 +22,13 @@ LIBRARY := zig-out/lib/libinferise_storage.a
 # Swift sources to format and lint.
 SWIFT_SOURCES := Sources Tests
 
+# The HTTP fixture the http:// backend's tests talk to. Out of process
+# deliberately: covering the request path needs a real server, and a storage
+# library is no place to keep one. The port it binds reaches the tests through
+# this environment variable, so nothing is written into the tree.
+HTTP_FIXTURE := scripts/http_fixture.py
+HTTP_FIXTURE_ENV := ZIGSTORAGE_HTTP_FIXTURE_PORT
+
 # Port the local documentation server binds to.
 DOCS_PORT := 8080
 
@@ -34,7 +41,7 @@ export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
         linux windows targets error \
         test test-zig test-swift \
         format format-zig format-swift lint lint-zig lint-swift \
-        demo run-demo run-demo-swift \
+        demo web cli-demo run-demo run-demo-swift \
         docs docs-zig docs-swift tag substyle subwiki subpull \
         st open github clone claude help clean
 
@@ -94,12 +101,16 @@ repack:
 # since they are the only Linux and Windows coverage this repo has.
 
 # Compile for Linux.
+# The demos are built too: they are not in `validate`, so this is the only place a
+# platform mistake in `cli/` or `web/` is caught at all.
 linux:
 	zig build -Dtarget=x86_64-linux
+	zig build web cli-demo -Dtarget=x86_64-linux
 
 # Compile for Windows.
 windows:
 	zig build -Dtarget=x86_64-windows
+	zig build web cli-demo -Dtarget=x86_64-windows
 
 # List every target Zig can build for.
 targets:
@@ -113,8 +124,24 @@ targets:
 test: test-zig test-swift
 
 # Run the Zig suite, including the backend conformance matrix.
+#
+# One recipe start to finish, so the fixture's port never has to outlive the shell
+# that learned it: the fixture reports the ephemeral port it bound through a temp
+# file this shell owns, and the tests receive it as $(HTTP_FIXTURE_ENV). Nothing
+# is written into the tree, and `trap ... EXIT` tears down the process and the temp
+# file however the suite ends — including when it fails.
+#
+# Running `zig build test` by hand finds no port in the environment and fails
+# saying so, rather than passing quietly without exercising the request path.
 test-zig:
-	zig build test --summary all
+	@set -e; \
+	port_file=$$(mktemp); \
+	trap 'kill $$fixture_pid 2>/dev/null || true; rm -f $$port_file' EXIT; \
+	python3 $(HTTP_FIXTURE) $$port_file & fixture_pid=$$!; \
+	for _ in $$(seq 1 50); do [ -s $$port_file ] && break; sleep 0.1; done; \
+	[ -s $$port_file ] || { echo "http fixture failed to start"; exit 1; }; \
+	echo "http fixture on port $$(cat $$port_file)"; \
+	$(HTTP_FIXTURE_ENV)=$$(cat $$port_file) zig build test --summary all
 
 # Run the Swift suite, which covers the FFI boundary.
 test-swift: build-swift
@@ -151,11 +178,24 @@ lint-swift:
 # Demos
 # ---------------------------------------------
 
-# Build the Zig walkthrough.
-demo:
-	zig build demo
+# Port the web demo binds to. Left empty on purpose: the demo then picks a random
+# one in the user range, so several can run side by side. Set it to pin one.
+WEB_PORT ?=
 
-# Build and run the Zig walkthrough.
+# Build and serve the web demo, which exercises CRUD, listing, and the JSON store
+# over `memory://`. Runs until interrupted.
+demo:
+	ZIGSTORAGE_WEB_PORT=$(WEB_PORT) zig build demo
+
+# Build the web demo without serving it.
+web:
+	zig build web
+
+# Build the command-line walkthrough without running it.
+cli-demo:
+	zig build cli-demo
+
+# Build and run the command-line walkthrough.
 run-demo:
 	zig build run-demo
 

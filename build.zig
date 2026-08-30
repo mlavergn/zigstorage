@@ -97,16 +97,50 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_mod,
     });
 
-    // `make demo` builds and installs it; `make run-demo` runs it.
+    // `make run-demo` runs the walkthrough; `make demo` serves the web demo below.
     const install_demo = b.addInstallArtifact(demo_exe, .{});
-    const demo_step = b.step("demo", "Build the demo executable");
-    demo_step.dependOn(&install_demo.step);
+    const cli_demo_step = b.step("cli-demo", "Build the command-line walkthrough");
+    cli_demo_step.dependOn(&install_demo.step);
 
     const run_demo = b.addRunArtifact(demo_exe);
     run_demo.step.dependOn(&install_demo.step);
     if (b.args) |args| run_demo.addArgs(args);
-    const run_demo_step = b.step("run-demo", "Build and run the demo executable");
+    const run_demo_step = b.step("run-demo", "Build and run the command-line walkthrough");
     run_demo_step.dependOn(&run_demo.step);
+
+    // -------------------------------------------------------------------------
+    // Web demo
+    //
+    // A separate executable rather than a mode of the walkthrough: it is a server,
+    // it runs until interrupted, and the page it serves is embedded in it, so the
+    // two share nothing but the library they both exercise.
+
+    const web_mod = b.createModule(.{
+        .root_source_file = b.path("web/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zigstorage", .module = lib_mod },
+        },
+    });
+
+    const web_exe = b.addExecutable(.{
+        .name = "zigstorage-web",
+        .root_module = web_mod,
+    });
+
+    const install_web = b.addInstallArtifact(web_exe, .{});
+    const run_web = b.addRunArtifact(web_exe);
+    run_web.step.dependOn(&install_web.step);
+    if (b.args) |args| run_web.addArgs(args);
+
+    // `demo` runs it rather than only building it: a server nobody started is not
+    // a demo, and the walkthrough is still one step away as `run-demo`.
+    const demo_step = b.step("demo", "Build and serve the web demo");
+    demo_step.dependOn(&run_web.step);
+
+    const web_step = b.step("web", "Build the web demo executable");
+    web_step.dependOn(&install_web.step);
 
     // -------------------------------------------------------------------------
     // Tests
@@ -135,9 +169,23 @@ pub fn build(b: *std.Build) void {
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const run_cli_tests = b.addRunArtifact(cli_tests);
 
+    // Rooted at the barrel rather than the entry point: `web/main.zig` is a `main`
+    // and nothing references it, so tests reachable only through it never run.
+    const web_test_mod = b.createModule(.{
+        .root_source_file = b.path("web/module.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zigstorage", .module = lib_mod },
+        },
+    });
+    const web_tests = b.addTest(.{ .root_module = web_test_mod });
+    const run_web_tests = b.addRunArtifact(web_tests);
+
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_web_tests.step);
     test_step.dependOn(&run_header_tests.step);
 
     // -------------------------------------------------------------------------

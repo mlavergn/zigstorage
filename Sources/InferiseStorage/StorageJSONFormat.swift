@@ -20,7 +20,7 @@ private let jsonLog: Logger = Logger(subsystem: "com.inferise.storage", category
 /// so a document written from here is byte-identical to one written from Zig,
 /// whichever encoder produced it.
 public enum StorageJSONFormat {
-    /// Decode a `T` from the node's whole body, or nil when absent or undecodable.
+    /// Decodes a `T` from the node's whole body, or nil when absent or undecodable.
     ///
     /// For the store that owns a whole file. `loadKey` is for the one that shares.
     /// - Parameters:
@@ -39,7 +39,11 @@ public enum StorageJSONFormat {
         }
     }
 
-    /// Encode `value` as the node's whole body. Returns whether the write landed.
+    /// Encodes `value` as the node's whole body.
+    ///
+    /// Replaces the document outright, so any key it previously held is gone —
+    /// `updateKey` is what preserves siblings. Reports whether the write landed rather
+    /// than throwing, matching the rest of this layer, so a caller branches on a bool.
     ///
     /// The write is staged and committed rather than applied in place, so a reader
     /// sees the previous document or the new one and never a partial. A half-written
@@ -61,7 +65,7 @@ public enum StorageJSONFormat {
         }
     }
 
-    /// Decode the value stored under top-level `key`, or nil when it is absent.
+    /// Decodes the value stored under top-level `key`, or nil when it is absent.
     ///
     /// Lets several stores share one file, each reading only the key it owns and
     /// never parsing the siblings.
@@ -80,7 +84,7 @@ public enum StorageJSONFormat {
         }
     }
 
-    /// Set top-level `key`, preserving every sibling key, and write the object back.
+    /// Sets top-level `key`, preserving every sibling key, and writes the object back.
     ///
     /// Lets several stores share one file, each owning one top-level key.
     /// Last-write-wins: atomicity and durability both belong to the backend, not to

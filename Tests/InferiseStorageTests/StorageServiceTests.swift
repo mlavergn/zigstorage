@@ -201,6 +201,43 @@ struct StorageServiceTests {
         let editor: SettingsFixtureModel? = await StorageJSONFormat.loadKey(SettingsFixtureModel.self, forKey: "editor", from: node)
         #expect(editor?.theme == "dark")
     }
+
+    /// Verifies that the HTTP façade reaches the core and reports the operations
+    /// HTTP genuinely cannot express, rather than failing at the boundary.
+    ///
+    /// No server is contacted: both of these are decided before a request would be
+    /// sent, which is exactly why they are safe to assert here. The wire behaviour
+    /// is covered on the Zig side against a loopback server.
+    @Test("the http service reports what http cannot express")
+    func httpServiceReportsUnsupportedOperations() async throws {
+        let url: URL = try #require(URL(string: "https://example.com/report.bin"))
+        let node: StorageNode = try StorageNode(url)
+        let service: StorageHttpService = StorageHttpService()
+
+        #expect(service.scheme == .https)
+
+        // No HTTP verb shrinks an object to a chosen length, and emulating one with
+        // a read-modify-write could not be atomic.
+        await #expect(throws: StorageError.self) {
+            try await service.truncate(node, length: 5)
+        }
+    }
+
+    /// Verifies that a session on an HTTP node stages locally and sends nothing.
+    ///
+    /// The commit is one request, so everything before it is local — which is what
+    /// lets `close` promise the asset is untouched. If any of these reached the
+    /// network they would fail against an address nothing is listening on.
+    @Test("an http session stages without contacting a server")
+    func httpSessionStagesLocally() async throws {
+        let url: URL = try #require(URL(string: "http://127.0.0.1:1/settings.json"))
+        let node: StorageNode = try StorageNode(url)
+        let service: StorageHttpService = StorageHttpService()
+
+        try await service.open(node)
+        try await service.append(node, data: Data("{}".utf8))
+        service.close(node)
+    }
 }
 
 /// Fixture document for the format-layer tests.

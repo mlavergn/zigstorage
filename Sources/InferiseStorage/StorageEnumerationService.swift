@@ -10,7 +10,7 @@ enum StorageEnumerationService {
     /// Assets yielded per page.
     private static let pageSize: Int = 128
 
-    /// Walk everything beneath `node`, a page at a time.
+    /// Walks everything beneath `node`, a page at a time.
     ///
     /// The C iterator yields one URL per call; batching them keeps a large tree
     /// from costing one task hop per entry.

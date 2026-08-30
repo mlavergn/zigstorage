@@ -31,10 +31,13 @@ pub const Mime = struct {
     /// case-folding buffer never needs to grow.
     const extension_max: usize = 8;
 
-    /// The MIME type for a bare extension (no leading dot), case-insensitively.
+    /// Reports the MIME type a bare extension names.
     ///
-    /// Case folding is here rather than at the call sites because a filename's
-    /// case is the user's, not the format's.
+    /// Matching is case-insensitive, because a filename's case is the user's and
+    /// not the format's, and the table is deliberately small — the extensions this
+    /// package stores rather than a vendored MIME database. An absent, overlong, or
+    /// unrecognised extension is never an error: it resolves to `default`, so a
+    /// caller always has a content type to record.
     ///
     /// - `extension`: The extension, without a leading dot.
     /// - Returns: The MIME type, or `application/octet-stream` when unrecognised.
@@ -45,11 +48,13 @@ pub const Mime = struct {
         return Self.table.get(lowered) orelse Self.default;
     }
 
-    /// The MIME type for a path, taken from the text after its final dot.
+    /// Reports the MIME type a path's extension names.
     ///
-    /// A dot in a directory component does not count, and a leading-dot filename
-    /// (`.gitignore`) is a name, not an extension — both matching how the Swift
-    /// package reads `URL.pathExtension`.
+    /// This is what a node answers with when the caller states no content type of
+    /// its own. A dot in a directory component does not count, and a leading-dot
+    /// filename (`.gitignore`) is a name rather than an extension — both matching
+    /// how the Swift package reads `URL.pathExtension`. A path with no usable
+    /// extension resolves to `default` rather than failing.
     ///
     /// - `path`: The path whose extension is inspected.
     /// - Returns: The MIME type, or `application/octet-stream` when unrecognised.

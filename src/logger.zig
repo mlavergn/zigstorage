@@ -9,7 +9,7 @@ pub const LogLevel = enum(u8) {
     warn = 2,
     err = 3,
 
-    /// Map a `std.log.Level` onto the FFI representation.
+    /// Maps a `std.log.Level` onto the FFI representation.
     ///
     /// The library logs through `std.log`, but a host sees only these four levels,
     /// so the two vocabularies meet in one place.
@@ -51,7 +51,7 @@ pub const Logger = struct {
     /// Messages below this level are dropped before formatting.
     var threshold: std.atomic.Value(LogLevel) = .init(if (mod.is_debug) .debug else .warn);
 
-    /// Install (or, with null, remove) the host callback.
+    /// Installs the host callback, or removes it when passed null.
     ///
     /// How diagnostics reach a host's own logging rather than stderr — which for a
     /// library embedded in an application is usually the only place they are
@@ -62,7 +62,7 @@ pub const Logger = struct {
         Self.callback.store(new_callback, .release);
     }
 
-    /// Set the minimum level that reaches the callback or stderr.
+    /// Sets the minimum level that reaches the callback or stderr.
     ///
     /// Filtering here rather than in the host means a suppressed message costs
     /// nothing but the comparison.
@@ -72,18 +72,26 @@ pub const Logger = struct {
         Self.threshold.store(new_level, .release);
     }
 
-    /// The current minimum level.
+    /// Reports the minimum severity currently being emitted.
     ///
-    /// Lets a caller skip building a message that would be dropped, which is the
-    /// only cost filtering cannot remove on its own.
+    /// Lets a caller skip building a message that would be dropped, which is the one
+    /// cost filtering cannot remove on its own. The value is read without
+    /// synchronising against an in-flight `setLevel`, so it is advisory: a level
+    /// changed concurrently may or may not be reflected.
+    ///
     /// - Returns: The current minimum severity.
     pub fn level() LogLevel {
         return Self.threshold.load(.acquire);
     }
 
-    /// `std_options.logFn`. Routes a log record to the installed callback, or to
-    /// `std`'s own logger when nothing is installed. Records below the configured
-    /// level are dropped.
+    /// Routes one log record to the installed callback, or to `std`'s own logger.
+    ///
+    /// This is the function an executable names in `std_options`, so every scoped
+    /// diagnostic in the library arrives here. A record below the configured level is
+    /// dropped before it is formatted, and one above it is rendered into a fixed
+    /// buffer and truncated rather than allocated for, because logging must never
+    /// fail. Nothing is retained: the scope and message a callback receives are
+    /// borrowed for the duration of that call only.
     ///
     /// - `message_level`: Severity of the message.
     /// - `scope`: Logging scope the message came from.
@@ -132,7 +140,13 @@ const Capture = struct {
     var length: usize = 0;
     var text: [Logger.message_max]u8 = undefined;
 
-    /// Record one delivered message.
+    /// Records one delivered message for a test to assert on.
+    ///
+    /// The message is copied rather than borrowed onward: the callback owns it only
+    /// for the duration of the call, which is exactly the contract a real consumer
+    /// has to honour, so recording it any other way would test a promise the C
+    /// surface does not make. The severity and scope are ignored, since the tests
+    /// assert on the rendered text.
     ///
     /// - `level`: Severity of the message.
     /// - `scope`: Logging scope the message came from.
@@ -144,8 +158,13 @@ const Capture = struct {
         @memcpy(Self.text[0..span.len], span);
     }
 
-    /// The text recorded by the last delivery.
-    /// - Returns: The recorded message.
+    /// Reports the text recorded by the last delivery.
+    ///
+    /// Spans the length the callback actually saw rather than the buffer's, which is
+    /// what makes a truncated message distinguishable from a padded one. Empty until
+    /// a message has been delivered.
+    ///
+    /// - Returns: The recorded message, borrowed from the capture buffer.
     fn recorded() []const u8 {
         return Self.text[0..Self.length];
     }

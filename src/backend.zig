@@ -17,8 +17,15 @@ pub const Backend = union(mod.Scheme) {
     memory: mod.MemoryBackend,
     container: mod.ContainerBackend,
     bundle: mod.BundleBackend,
+    // Two tags, one type. The union is keyed by `Scheme`, so each scheme needs a
+    // variant — and the tag is what the canonical address is rebuilt from, so
+    // folding these two would spell every `https://` address as `http://`. The
+    // backend reads its transport from the address rather than from which variant
+    // it happens to be in, so one type serves both.
+    http: mod.HttpBackend,
+    https: mod.HttpBackend,
 
-    /// Release whichever backend this holds.
+    /// Releases whichever backend this holds.
     ///
     /// Dispatches to the active variant so a node can drop its backend without
     /// knowing which scheme it turned out to be.

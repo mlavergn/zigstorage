@@ -15,7 +15,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
     /// This instance's per-call configuration.
     private let options: StorageOptionsModel
 
-    /// Create the service.
+    /// Creates the service.
     ///
     /// Takes nothing: the store is process-wide, so there is no per-instance state
     /// for a caller to supply.
@@ -23,7 +23,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         self.options = .none
     }
 
-    /// Discard every asset held by the process-wide `memory://` store.
+    /// Discards every asset held by the process-wide `memory://` store.
     ///
     /// **For tests**, so a suite can start from a known state; nothing in ordinary
     /// use needs it. The store is shared by every `memory://` node in the process,
@@ -35,7 +35,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         inferise_storage_memory_reset()
     }
 
-    /// Read up to `length` bytes from `offset`.
+    /// Reads up to `length` bytes from `offset`.
     ///
     /// The read that materialises: the bytes arrive as one `Data`, which is what a
     /// caller wants for anything it will hold anyway. Use `stream` when it will not.
@@ -48,7 +48,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.read(node, offset: offset, length: length, options: self.options)
     }
 
-    /// Open a stream over up to `length` bytes from `offset`.
+    /// Opens a stream over up to `length` bytes from `offset`.
     ///
     /// The read that never holds the asset whole, so one larger than memory can still
     /// be consumed.
@@ -61,7 +61,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         StorageStreamService.stream(node, offset: offset, length: length, options: self.options)
     }
 
-    /// Begin replacing the asset's contents, staged until `save`.
+    /// Begins replacing the asset's contents, staged until `save`.
     ///
     /// The staged contents start empty; `write` and `append` build them and `save`
     /// commits atomically. `close` discards the session.
@@ -71,7 +71,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.open(node, options: self.options)
     }
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// The counterpart to `save`, and not an error path: abandoning a replacement is
     /// ordinary. It is the one terminator that cannot touch the asset.
@@ -81,7 +81,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         StorageOperationService.close(node)
     }
 
-    /// Overwrite bytes at `offset` in an asset that must already exist.
+    /// Overwrites bytes at `offset` in an asset that must already exist.
     ///
     /// Edits in place rather than staging a replacement, so a caller changing part of
     /// a large asset does not rewrite the rest of it.
@@ -94,7 +94,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.write(node, data: data, offset: offset, length: length, options: self.options)
     }
 
-    /// Drain a streamed body and overwrite bytes at `offset`.
+    /// Drains a streamed body and overwrites bytes at `offset`.
     ///
     /// Exists because the C surface takes a buffer: a streamed body has to be
     /// collected before an in-place write can lay it down.
@@ -107,7 +107,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.write(node, data: StorageDrainService.drain(stream), offset: offset, length: length, options: self.options)
     }
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// Extends without reading what is already stored, and inside a session it is how
     /// a body is built a piece at a time.
@@ -118,7 +118,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.append(node, data: data, options: self.options)
     }
 
-    /// Drain a streamed body and append it.
+    /// Drains a streamed body and appends it.
     ///
     /// Exists because the C surface takes a buffer. Prefer `replace(stream:)` for a
     /// whole body, which appends each chunk as it arrives instead.
@@ -129,7 +129,10 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.append(node, data: StorageDrainService.drain(stream), options: self.options)
     }
 
-    /// Shrink the asset to at most `length` bytes. Never extends.
+    /// Shrinks the asset to at most `length` bytes.
+    ///
+    /// Truncation is shrink-only: a length at or past the current size is a no-op
+    /// rather than a zero-extension.
     ///
     /// The only way to make an asset smaller without rewriting it, which neither a
     /// session nor `write` can express.
@@ -140,7 +143,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.truncate(node, length: length, options: self.options)
     }
 
-    /// Stream every asset under `node`, recursively.
+    /// Streams every asset under `node`, recursively.
     ///
     /// Pages rather than one array, because a disk walk recurses and the result has no
     /// bound.
@@ -150,7 +153,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         StorageEnumerationService.stream(node, options: self.options)
     }
 
-    /// Populate the node's attributes in place.
+    /// Populates the node's attributes in place.
     ///
     /// Size, type, and timestamps without reading the bytes, which is the whole reason
     /// to ask. In place rather than returning a value, matching the node's
@@ -160,7 +163,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.fetchAttributes(node, options: self.options)
     }
 
-    /// Remove the asset, failing if it is not there.
+    /// Removes the asset, failing if it is not there.
     ///
     /// Failing rather than succeeding silently tells a caller deleting something it
     /// believed existed that it did not.
@@ -169,7 +172,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.remove(node, options: self.options)
     }
 
-    /// Commit a staged replacement, or make the asset durable when none is staged.
+    /// Commits a staged replacement, or makes the asset durable when none is staged.
     ///
     /// Two jobs behind one name because they are the same guarantee at different
     /// times: with a session open it is the commit point, and without one it makes
@@ -179,7 +182,7 @@ public struct StorageMemoryService: StorageServiceProtocol {
         try await StorageOperationService.save(node, options: self.options)
     }
 
-    /// Whether anything exists at the address.
+    /// Reports whether anything exists at the address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so a caller asking
     /// whether there is anything to read wants `isEmpty`.

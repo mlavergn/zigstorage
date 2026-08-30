@@ -24,10 +24,12 @@ pub const Range = struct {
     /// The whole asset.
     pub const all: Self = .{};
 
-    /// How much of a buffer a length cap actually lays down.
+    /// Reports how many bytes of a buffer a length cap lays down.
     ///
-    /// A cap wider than the buffer writes the buffer and stops, so `unlimited`
-    /// needs no special case.
+    /// Callers use this where a write is bounded by both a caller-supplied cap and
+    /// the buffer actually handed over. A cap wider than the buffer lays the whole
+    /// buffer down and stops, so `unlimited` needs no separate case, and a cap of
+    /// zero lays nothing down rather than failing.
     ///
     /// - `length`: The cap, saturating at `unlimited`.
     /// - `buffer_len`: The buffer's length.
@@ -36,8 +38,12 @@ pub const Range = struct {
         return @intCast(@min(length, buffer_len));
     }
 
-    /// Clamp this range against an asset of `size` bytes, yielding the start and
-    /// count that actually apply. A start past the end yields a count of zero.
+    /// Clamps this range against an asset of `size` bytes.
+    ///
+    /// Every backend calls this before touching an asset, so a range that overruns
+    /// what is stored is answered with what is there rather than an error. A start
+    /// at or past the end yields a count of zero — an empty result, not a failure —
+    /// and `unlimited` always clamps to whatever remains.
     ///
     /// - `size`: The asset's size.
     /// - Returns: The start offset and byte count that actually apply.

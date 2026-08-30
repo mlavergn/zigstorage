@@ -2,7 +2,7 @@ const std = @import("std");
 const log = std.log.scoped(.zigstorage_node_async);
 const mod = @import("module.zig");
 
-/// What a caller is told when an operation finishes.
+/// Builds the completion type an operation returning `T` reports through.
 ///
 /// Generic over the operation's result so the callback keeps the byte layer's
 /// typed error set rather than degrading to codes — that degradation happens once,
@@ -20,7 +20,7 @@ pub fn Completion(comptime T: type) type {
         /// Invoked exactly once, on whichever thread ran the operation.
         function: *const fn (context: ?*anyopaque, result: mod.StorageError!T) void,
 
-        /// Deliver `result` to the caller's callback.
+        /// Delivers `result` to the caller's callback.
         ///
         /// The single place a completion is invoked, so the contract that it runs
         /// exactly once has one enforcement point rather than one per operation.
@@ -65,7 +65,7 @@ pub const NodeAsync = struct {
     /// makes the resources releasable at shutdown.
     group: std.Io.Group = .init,
 
-    /// Create a callback face over `io`.
+    /// Creates a callback face over `io`.
     ///
     /// Takes the `Io` once rather than per call so every operation this adapter
     /// submits runs on the same executor, which is what lets `deinit` wait for all
@@ -77,7 +77,7 @@ pub const NodeAsync = struct {
         return .{ .io = io };
     }
 
-    /// Wait for every in-flight operation, then release the group.
+    /// Waits for every in-flight operation, then releases the group.
     ///
     /// Callbacks for outstanding work still fire, so the caller's contexts must
     /// remain valid until this returns.
@@ -88,7 +88,7 @@ pub const NodeAsync = struct {
         };
     }
 
-    /// Read up to `range` bytes, delivering them to `completion`.
+    /// Reads up to `range` bytes, delivering them to `completion`.
     ///
     /// The one operation whose completion carries a payload the caller must
     /// release, which is why its `Completion` is specialised on `[]u8`.
@@ -100,7 +100,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.read, .{ node, range }, completion);
     }
 
-    /// Write up to `range` bytes into `writer`, reporting the outcome to `completion`.
+    /// Writes up to `range` bytes into `writer`, reporting the outcome to `completion`.
     ///
     /// Exists so a consumer can take an asset larger than memory: the bytes reach
     /// `writer` as they are read, and no completion ever carries the whole body.
@@ -113,18 +113,23 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.streamTo, .{ node, writer, range }, completion);
     }
 
-    /// Replace an asset's contents from `reader`, reporting the outcome to
+    /// Replaces an asset's contents from `reader`, reporting the outcome to
     /// `completion`.
     ///
+    /// The write-side counterpart to `streamTo`: the source is drained a page at a
+    /// time into a session, so neither the caller nor the library ever holds the body
+    /// whole, and an asset larger than memory can be stored. Because it commits
+    /// through a session, a reader sees the previous contents or the new ones and
+    /// never a partial asset — and a failure part-way leaves the asset untouched.
+    ///
     /// - `node`: The asset to replace.
-    /// - `reader`: The source to drain, read to end of stream. Must stay valid
-    ///   until the completion runs.
+    /// - `reader`: The source to drain; must stay valid until the completion runs.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn streamFrom(self: *Self, node: *mod.Node, reader: *std.Io.Reader, completion: Completion(void)) void {
         self.submit(mod.Node.streamFrom, .{ node, reader }, completion);
     }
 
-    /// Begin replacing an asset's contents, reporting the outcome to `completion`.
+    /// Begins replacing an asset's contents, reporting the outcome to `completion`.
     ///
     /// The first of the three calls a replacement takes. They only mean what they
     /// say in order, and submissions are concurrent, so a caller chains each from
@@ -136,7 +141,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.open, .{node}, completion);
     }
 
-    /// Overwrite part of an existing asset, reporting the outcome to `completion`.
+    /// Overwrites part of an existing asset, reporting the outcome to `completion`.
     ///
     /// The in-place counterpart to a session: it edits what is already stored
     /// rather than staging a replacement, so nothing has to be read back first.
@@ -150,7 +155,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.write, .{ node, bytes, offset, length }, completion);
     }
 
-    /// Append to an existing asset, reporting the outcome to `completion`.
+    /// Appends to an existing asset, reporting the outcome to `completion`.
     ///
     /// Extends without reading, so a log-shaped writer never pays for the bytes
     /// already stored. Inside a session it is also how a body is built.
@@ -162,7 +167,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.append, .{ node, bytes }, completion);
     }
 
-    /// Shrink an asset, reporting the outcome to `completion`.
+    /// Shrinks an asset, reporting the outcome to `completion`.
     ///
     /// The one way to make an asset smaller without rewriting it, which neither a
     /// session nor `write` can express.
@@ -174,8 +179,15 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.truncate, .{ node, length }, completion);
     }
 
-    /// Commit a staged replacement, or make the asset durable when none is staged,
+    /// Commits a staged replacement, or makes the asset durable when none is staged,
     /// reporting the outcome to `completion`.
+    ///
+    /// The commit is one step: a reader sees the previous contents or the new ones.
+    /// With no session open it is a plain durability barrier instead, so a caller can
+    /// batch several in-place mutations behind one device round trip. `memory://` and
+    /// `bundle://` have nothing to flush and complete successfully without acting.
+    /// A failure to flush is reported as `NotDurable`, which says the write may have
+    /// landed and must not simply be retried.
     ///
     /// - `node`: The asset to commit or make durable.
     /// - `completion`: Invoked exactly once when the operation finishes.
@@ -183,7 +195,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.save, .{node}, completion);
     }
 
-    /// Open a walk beneath the address, delivering the iterator to `completion`.
+    /// Opens a walk beneath the address, delivering the iterator to `completion`.
     ///
     /// Hands back an iterator rather than an array because a disk walk recurses:
     /// one page of results can be arbitrarily large.
@@ -194,7 +206,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.enumerate, .{node}, completion);
     }
 
-    /// Populate the node's attributes, reporting the outcome to `completion`.
+    /// Populates the node's attributes, reporting the outcome to `completion`.
     ///
     /// Exists so size, type, and timestamps can be had without reading the bytes,
     /// which for a large asset is the whole point.
@@ -205,7 +217,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.fetchAttributes, .{node}, completion);
     }
 
-    /// Delete an asset, reporting the outcome to `completion`.
+    /// Deletes an asset, reporting the outcome to `completion`.
     ///
     /// Fails rather than succeeding silently when nothing is there, so a caller
     /// deleting something it believes exists learns that it did not.
@@ -216,7 +228,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.remove, .{node}, completion);
     }
 
-    /// Report whether anything exists at the address, through `completion`.
+    /// Reports whether anything exists at the address, through `completion`.
     ///
     /// Answers presence without moving bytes. A zero-length asset exists, so a
     /// caller asking whether there is anything to read wants `isEmpty` instead.
@@ -227,7 +239,7 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.exists, .{node}, completion);
     }
 
-    /// Dispatch `operation` and complete through `completion`.
+    /// Dispatches `operation` and completes through `completion`.
     ///
     /// The callback is invoked from inside the spawned task, not by awaiting from
     /// here — awaiting would make the submission synchronous and defeat the point.
@@ -240,8 +252,12 @@ pub const NodeAsync = struct {
     /// - `args`: Arguments to call it with, receiver included.
     /// - `completion`: Invoked exactly once when the operation finishes.
     pub fn submit(self: *Self, comptime operation: anytype, args: std.meta.ArgsTuple(@TypeOf(operation)), completion: anytype) void {
+        // The body one submitted operation runs on the executor. Captures the
+        // operation and its completion together so the two cannot be paired
+        // wrongly, which is the one mistake this indirection prevents. A plain
+        // comment, not a doc comment: Zig has no doc comments on locals.
         const Task = struct {
-            /// Run the operation and report its outcome.
+            /// Runs the operation and reports its outcome.
             ///
             /// The body every submitted task shares: it exists so the operation and
             /// its completion are captured together and cannot be paired wrongly.
@@ -269,6 +285,10 @@ pub const NodeAsync = struct {
 
 /// Collects a single completion so a test can assert on it after the fact.
 ///
+/// Generic over the result type because the async surface reports every operation
+/// through the same callback shape but with a different payload — one recorder per
+/// result type would be the same code spelled several times, and they would drift.
+///
 /// - `T`: The result type being recorded.
 /// - Returns: A recorder for that result type.
 fn Recorder(comptime T: type) type {
@@ -280,14 +300,21 @@ fn Recorder(comptime T: type) type {
         /// with it.
         result: ?(mod.StorageError!T) = null,
 
-        /// A completion that records into this recorder.
+        /// Builds a completion that records into this recorder.
+        ///
+        /// The async surface reports through a callback, so a test has to park the
+        /// outcome somewhere it can be examined once the operation has finished —
+        /// this is the binding between the two.
         ///
         /// - Returns: A completion bound to this recorder.
         fn completion(self: *Self) Completion(T) {
             return .{ .context = self, .function = Self.receive };
         }
 
-        /// Record one completion for the test to assert on.
+        /// Records one completion for the test to assert on.
+        ///
+        /// Stores the whole error union rather than unwrapping it, so a case can
+        /// assert on the failure as easily as on the value.
         ///
         /// - `context`: The recorder, passed back untouched.
         /// - `result`: The outcome to record.

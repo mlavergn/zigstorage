@@ -30,6 +30,39 @@ struct StorageAddressingTests {
         #expect(node.path == "key")
     }
 
+    /// Verifies that a network address keeps the parts the local schemes never
+    /// carry, and that the wrapper reads them back from the core rather than from
+    /// Foundation.
+    @Test("a network address keeps its port and query")
+    func networkAddressKeepsPortAndQuery() throws {
+        let url: URL = try #require(URL(string: "https://example.com:8443/files/report.bin?v=2"))
+        let node: StorageNode = try StorageNode(url)
+        #expect(node.scheme == "https")
+        #expect(node.host == "example.com")
+        #expect(node.path == "files/report.bin")
+        #expect(node.url.absoluteString == "https://example.com:8443/files/report.bin?v=2")
+    }
+
+    /// Verifies that the components the core refuses are refused here too.
+    ///
+    /// Each of these succeeds today with the component silently dropped, so two
+    /// spellings name one asset while reading as two addresses. The wrapper does
+    /// not re-implement the rule — it simply surfaces the core's rejection.
+    @Test("addresses the core cannot represent are rejected")
+    func unrepresentableAddressesAreRejected() throws {
+        for text in [
+            "file:///tmp/a?b=1",
+            "memory:///k?x=1",
+            "https://user:pw@example.com/a",
+            "memory:///a#b.json",
+        ] {
+            let url: URL = try #require(URL(string: text))
+            #expect(throws: StorageError.self) {
+                try StorageNode(url)
+            }
+        }
+    }
+
     /// Verifies what Foundation does to a malformed escape before the core sees it.
     ///
     /// The core rejects `%ZZ` as `.invalidURL`, but a Swift caller cannot reach

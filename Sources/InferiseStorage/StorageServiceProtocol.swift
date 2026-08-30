@@ -9,7 +9,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// The one scheme this service owns.
     var scheme: StorageScheme { get }
 
-    /// Read up to `length` bytes from `offset`.
+    /// Reads up to `length` bytes from `offset`.
     ///
     /// The read that materialises: the bytes arrive as one `Data`, which is what a
     /// caller wants for anything it will hold anyway. Use `stream` when it will not.
@@ -20,7 +20,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Returns: The bytes read.
     func read(_ node: StorageNode, offset: Int64, length: Int64) async throws(StorageError) -> Data
 
-    /// Open a stream over up to `length` bytes from `offset`.
+    /// Opens a stream over up to `length` bytes from `offset`.
     ///
     /// The read that never holds the asset whole, so one larger than memory can still
     /// be consumed.
@@ -31,7 +31,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Returns: A stream of the asset's bytes.
     func stream(_ node: StorageNode, offset: Int64, length: Int64) -> AsyncThrowingStream<Data, any Error>
 
-    /// Begin replacing the asset's contents, staged until `save`.
+    /// Begins replacing the asset's contents, staged until `save`.
     ///
     /// The staged contents start empty; `write` and `append` build them and `save`
     /// commits atomically. `close` discards the session.
@@ -39,7 +39,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - node: The asset to replace.
     func open(_ node: StorageNode) async throws(StorageError)
 
-    /// End the write session without committing it, leaving the asset untouched.
+    /// Ends the write session without committing it, leaving the asset untouched.
     ///
     /// The counterpart to `save`, and not an error path: abandoning a replacement is
     /// ordinary. It is the one terminator that cannot touch the asset.
@@ -47,7 +47,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - node: The asset whose session is ended.
     func close(_ node: StorageNode)
 
-    /// Overwrite bytes at `offset` in an asset that must already exist.
+    /// Overwrites bytes at `offset` in an asset that must already exist.
     ///
     /// Edits in place rather than staging a replacement, so a caller changing part of
     /// a large asset does not rewrite the rest of it.
@@ -58,7 +58,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
     func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64) async throws(StorageError)
 
-    /// Drain a streamed body and overwrite bytes at `offset`.
+    /// Drains a streamed body and overwrites bytes at `offset`.
     ///
     /// Exists because the C surface takes a buffer: a streamed body has to be
     /// collected before an in-place write can lay it down.
@@ -69,7 +69,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - length: How many bytes of the body to lay down; `Int64.max` means all of it.
     func write(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>, offset: Int64, length: Int64) async throws(StorageError)
 
-    /// Append to the end of an asset that must already exist.
+    /// Appends to the end of an asset that must already exist.
     ///
     /// Extends without reading what is already stored, and inside a session it is how
     /// a body is built a piece at a time.
@@ -78,7 +78,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - data: The bytes to append.
     func append(_ node: StorageNode, data: Data) async throws(StorageError)
 
-    /// Drain a streamed body and append it.
+    /// Drains a streamed body and appends it.
     ///
     /// Exists because the C surface takes a buffer. Prefer `replace(stream:)` for a
     /// whole body, which appends each chunk as it arrives instead.
@@ -87,7 +87,10 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - stream: The streamed body to append.
     func append(_ node: StorageNode, stream: AsyncThrowingStream<Data, any Error>) async throws(StorageError)
 
-    /// Shrink the asset to at most `length` bytes. Never extends.
+    /// Shrinks the asset to at most `length` bytes.
+    ///
+    /// Truncation is shrink-only: a length at or past the current size is a no-op
+    /// rather than a zero-extension.
     ///
     /// The only way to make an asset smaller without rewriting it, which neither a
     /// session nor `write` can express.
@@ -96,7 +99,7 @@ public protocol StorageServiceProtocol: Sendable {
     ///   - length: The size to shrink to.
     func truncate(_ node: StorageNode, length: Int64) async throws(StorageError)
 
-    /// Stream every asset under `node`, recursively.
+    /// Streams every asset under `node`, recursively.
     ///
     /// Pages rather than one array, because a disk walk recurses and the result has no
     /// bound.
@@ -104,7 +107,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Returns: A stream of pages of addresses beneath the node.
     func enumerate(_ node: StorageNode) -> AsyncThrowingStream<[StorageNode], any Error>
 
-    /// Populate the node's attributes in place.
+    /// Populates the node's attributes in place.
     ///
     /// Size, type, and timestamps without reading the bytes, which is the whole reason
     /// to ask. In place rather than returning a value, matching the node's
@@ -112,14 +115,14 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Parameter node: The asset whose attributes are filled in.
     func fetchAttributes(_ node: StorageNode) async throws(StorageError)
 
-    /// Remove the asset, failing if it is not there.
+    /// Removes the asset, failing if it is not there.
     ///
     /// Failing rather than succeeding silently tells a caller deleting something it
     /// believed existed that it did not.
     /// - Parameter node: The asset to delete.
     func remove(_ node: StorageNode) async throws(StorageError)
 
-    /// Commit a staged replacement, or make the asset durable when none is staged.
+    /// Commits a staged replacement, or makes the asset durable when none is staged.
     ///
     /// With a session open this is the commit point, and a reader sees the previous
     /// contents or the new ones and never a partial asset. Otherwise it makes writes
@@ -128,7 +131,7 @@ public protocol StorageServiceProtocol: Sendable {
     /// - Parameter node: The asset to commit or make durable.
     func save(_ node: StorageNode) async throws(StorageError)
 
-    /// Whether anything exists at the address.
+    /// Reports whether anything exists at the address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so a caller asking
     /// whether there is anything to read wants `isEmpty`.

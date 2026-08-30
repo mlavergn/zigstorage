@@ -1,10 +1,13 @@
 const std = @import("std");
 const mod = @import("zigstorage");
 
-/// The directory the walkthrough writes its scratch assets into.
+/// Locates the directory the walkthrough writes its scratch assets into.
 ///
-/// Read from the environment rather than hardcoded, because a scratch directory
-/// is a per-platform, per-user value — `/tmp` does not exist on Windows.
+/// Read from the environment rather than hardcoded, because a scratch directory is
+/// a per-platform, per-user value — `/tmp` does not exist on Windows. `TMPDIR`,
+/// `TEMP`, and `TMP` are consulted in that order, and an environment naming none of
+/// them falls back to the working directory rather than failing, since the only
+/// caller is a demo. Fails only when the returned copy cannot be allocated.
 ///
 /// - `allocator`: Allocator to draw from.
 /// - `environ`: Process environment the location is read from.
@@ -34,7 +37,7 @@ pub const std_options: std.Options = .{
     .logFn = mod.Logger.logFn,
 };
 
-/// Run the `make demo` walkthrough over a scratch directory it cleans up after.
+/// Runs the `make demo` walkthrough over a scratch directory it cleans up after.
 ///
 /// Exercises a write session, the in-place mutations, an attribute fetch, a
 /// recursive walk, and the JSON format layer, printing what each one produced.

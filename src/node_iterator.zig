@@ -25,10 +25,16 @@ const DiskWalk = struct {
     /// Storage for the URL handed out by the current `next`.
     current: std.Io.Writer.Allocating,
 
-    /// Advance the walk to the next regular file, skipping directories.
+    /// Advances the walk to the next regular file, skipping directories.
     ///
-    /// - Returns: The next URL, borrowed only until the following call or `close`,
-    ///   or null once the walk is exhausted.
+    /// Directories are structure rather than assets, so only regular files are
+    /// yielded. Because the walk is live, an entry created or removed after it opened
+    /// may or may not appear. The URL handed back is rebuilt into the walk's own
+    /// buffer on every call, so it is invalidated by the following `next` or `close`
+    /// and must be copied to outlive either. A failure to read the directory is
+    /// reported as the closest storage error and ends the walk.
+    ///
+    /// - Returns: The next URL, borrowed until the following call, or null when done.
     fn next(self: *Self) mod.StorageError!?[]const u8 {
         while (true) {
             const entry = self.walker.next(self.io) catch |err| {
@@ -47,7 +53,7 @@ const DiskWalk = struct {
         }
     }
 
-    /// End the walk and release its resources.
+    /// Ends the walk and releases its resources.
     ///
     /// Required even on an abandoned walk: this variant holds an open directory
     /// handle, which nothing else will close.
@@ -58,7 +64,7 @@ const DiskWalk = struct {
         self.allocator.free(self.base);
     }
 
-    /// Write the canonical `file://` URL addressing `path` beneath `base`.
+    /// Writes the canonical `file://` URL addressing `path` beneath `base`.
     ///
     /// The result parses back to the file it names, whatever the file is called,
     /// and spells the address exactly as the `Node` built from it will — same
@@ -98,7 +104,7 @@ const Snapshot = struct {
     urls: [][]const u8,
     index: usize = 0,
 
-    /// Advance the walk by one asset.
+    /// Advances the walk by one asset.
     ///
     /// Cannot fail, which is why it carries no error union: every key was already
     /// collected when the walk opened, so there is nothing left to go wrong.
@@ -110,7 +116,7 @@ const Snapshot = struct {
         return self.urls[self.index];
     }
 
-    /// End the walk and release its resources.
+    /// Ends the walk and releases its resources.
     ///
     /// Frees the snapshot taken at `open`: the keys were copied so the store's
     /// lock could be released before the first `next`, and this is what pays for
@@ -141,10 +147,15 @@ pub const NodeIterator = union(enum) {
     /// A snapshot of the in-memory store.
     snapshot: Snapshot,
 
-    /// Advance the walk by one asset.
+    /// Advances the walk by one asset.
     ///
-    /// - Returns: The next URL, borrowed only until the following call or `close`,
-    ///   or null once the walk is exhausted.
+    /// Yields every asset beneath the address the walk was opened on, recursively and
+    /// in no guaranteed order. The URL is borrowed rather than owned, and a disk walk
+    /// reuses one buffer for it, so a caller keeping a URL past the following call
+    /// must copy it. Reading the underlying directory can fail part-way through a
+    /// disk walk; a snapshot walk cannot fail.
+    ///
+    /// - Returns: The next URL, borrowed until the following call, or null when done.
     pub fn next(self: *Self) mod.StorageError!?[]const u8 {
         return switch (self.*) {
             .disk => |*walk| walk.next(),
@@ -152,8 +163,11 @@ pub const NodeIterator = union(enum) {
         };
     }
 
-    /// Release the walk. Always safe to call, and required even on an abandoned
-    /// walk — a disk walk holds an open directory handle.
+    /// Releases the walk and everything it holds.
+    ///
+    /// Required even on a walk abandoned part-way, because a disk walk holds an open
+    /// directory handle that nothing else will close. Always safe to call, and every
+    /// URL previously yielded is invalid afterwards.
     pub fn close(self: *Self) void {
         switch (self.*) {
             inline else => |*walk| walk.close(),

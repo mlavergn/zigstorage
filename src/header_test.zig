@@ -7,12 +7,12 @@ const c = @cImport({
 });
 
 // -----------------------------------------------------------------------------
-// Header drift tests
+// Unit Tests
 //
-// The header is maintained by hand, so nothing but a test keeps it honest. These
-// link the real library and compare the C view against the Zig one: a struct that
-// grows a field, an enum value that shifts, or a renamed export all fail here
-// rather than silently mis-marshalling at a Swift call site.
+// Header drift. The header is maintained by hand, so nothing but a test keeps it
+// honest. These link the real library and compare the C view against the Zig one:
+// a struct that grows a field, an enum value that shifts, or a renamed export all
+// fail here rather than silently mis-marshalling at a Swift call site.
 
 test "header exports link and answer" {
     // Calling through the C declaration proves the symbol exists with this ABI,
@@ -80,6 +80,12 @@ test "header struct fields sit at the same offsets" {
         @offsetOf(mod.ffi.WriteRequest, "limit"),
         @offsetOf(c.inferise_storage_write_request, "limit"),
     );
+    // Appended after two pointers, so its offset is where padding rules would put
+    // it rather than anywhere obvious — which is exactly what this compares.
+    try std.testing.expectEqual(
+        @offsetOf(mod.ffi.Options, "timeout_ms"),
+        @offsetOf(c.inferise_storage_options, "timeout_ms"),
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -95,7 +101,7 @@ const Capture = struct {
     length: usize = 0,
     present: bool = false,
 
-    /// Record one completion for the test to assert on.
+    /// Records one completion for the test to assert on.
     ///
     /// The C surface reports through a callback, so a test has to park the outcome
     /// somewhere it can be examined after the operation has finished.
@@ -361,4 +367,23 @@ test "c surface updates one json key and preserves its siblings" {
     const editor = mod.JsonFormat.getKeyData(&seed, "editor").?;
     defer allocator.free(editor);
     try std.testing.expectEqualStrings("{\n  \"theme\": \"dark\"\n}", editor);
+}
+
+test "c surface carries a request timeout onto the node's backend" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const node = c.inferise_storage_node_create("https://example.com/report.bin");
+    defer c.inferise_storage_node_free(node);
+
+    // The handle is opaque to C, so this reaches through it the way the library
+    // does: the point is that a value set in `Options` lands on the backend the
+    // node owns, which is what makes the bound per node rather than shared.
+    const handle: *mod.Node = @ptrCast(@alignCast(node));
+    try std.testing.expectEqual(@as(u64, 0), handle.backend.https.timeout_ms);
+
+    var options: c.inferise_storage_options = .{ .container_root = null, .bundle_path = null, .timeout_ms = 2_500 };
+    var probe: Capture = .{};
+    _ = c.inferise_storage_exists(node, &options, &probe, Capture.receive);
+    try std.testing.expectEqual(@as(u64, 2_500), handle.backend.https.timeout_ms);
 }
