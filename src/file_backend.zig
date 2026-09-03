@@ -102,6 +102,13 @@ pub const FileBackend = struct {
     var sequence: std.atomic.Value(u64) = .init(0);
 
     allocator: std.mem.Allocator,
+    /// Process environment, read only to resolve a `~` address.
+    ///
+    /// `std.Io` exposes no environment access, so this is a capability like the
+    /// allocator rather than something the backend can reach for. An empty one is
+    /// the honest default: a backend given no environment simply cannot resolve a
+    /// home, and says so.
+    environ: std.process.Environ = .{ .block = .empty },
     /// Directory every address resolves beneath, or null to address the filesystem
     /// directly. Set to confine this backend to one subtree.
     root: ?[]const u8 = null,
@@ -131,9 +138,10 @@ pub const FileBackend = struct {
     /// because the address is already an absolute path.
     ///
     /// - `allocator`: Allocator to draw from.
+    /// - `environ`: Process environment, read only to resolve a `~` address.
     /// - Returns: The initialised value.
-    pub fn init(allocator: std.mem.Allocator) Self {
-        return .{ .allocator = allocator };
+    pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ) Self {
+        return .{ .allocator = allocator, .environ = environ };
     }
 
     /// Creates a backend confined to `root`.
@@ -143,6 +151,11 @@ pub const FileBackend = struct {
     /// would climb out of the subtree is refused rather than followed. This is the
     /// same arrangement `container://` uses, with the directory named by the caller
     /// instead of derived from the platform.
+    ///
+    /// Takes no environment, unlike `init`, and the asymmetry is the rule rather
+    /// than an oversight: a rooted backend refuses a `~` address outright, since
+    /// expanding one would resolve outside the very subtree the root exists to
+    /// confine. There is nothing for an environment to answer here.
     ///
     /// The root is borrowed, not copied, so it must outlive the backend. `setRoot`
     /// is the copying form.
@@ -715,6 +728,31 @@ pub const FileBackend = struct {
         return true;
     }
 
+    /// Reads `key` from `environ`, treating an empty value as absent.
+    ///
+    /// Public for the same reason `mapError` and `isConfined` are: `container://`
+    /// resolves its own directory from the environment and would otherwise carry a
+    /// second copy of this, which is how two readings of "unset" drift apart. An
+    /// empty value counts as absent because an exported-but-empty `HOME` names no
+    /// directory.
+    ///
+    /// - `allocator`: Allocator the returned copy is drawn from.
+    /// - `environ`: The environment to read.
+    /// - `key`: The variable to read.
+    /// - Returns: The value, owned by the caller, or null when it is unset or empty.
+    pub fn environmentValue(
+        allocator: std.mem.Allocator,
+        environ: std.process.Environ,
+        key: []const u8,
+    ) ?[]const u8 {
+        const value = environ.getAlloc(allocator, key) catch return null;
+        if (value.len == 0) {
+            allocator.free(value);
+            return null;
+        }
+        return value;
+    }
+
     /// Translates a native failure into the closest storage error.
     ///
     /// Public because the disk walk in `NodeIterator` maps the same failures.
@@ -854,6 +892,63 @@ pub const FileBackend = struct {
             });
             return Self.mapError(err);
         };
+    }
+
+    /// Reports what an address names *within* the home directory, or null when it
+    /// does not name one at all.
+    ///
+    /// **The marker is the authority, never the path.** `file://~/notes.txt` names a
+    /// home; `file:///~/notes.txt` is the absolute path `/~/notes.txt`, a directory
+    /// that happens to be called `~`, and stays one. A schemeless `~/notes.txt` is
+    /// spelled into the first form when its address is built, so what a person types
+    /// reaches a home and what an explicit URL spells reaches exactly what it says.
+    ///
+    /// Reading the authority is the one place this backend consults a component
+    /// other than the path. It is what keeps home *resolution* here: the URL layer
+    /// decides only where the marker goes, never what it means.
+    ///
+    /// - `node`: The address to read.
+    /// - Returns: The path beneath the home directory, borrowed from `node`, or null
+    ///   when the address names no home. An empty result is the home itself.
+    fn homeRelative(node: *mod.Node) ?[]const u8 {
+        if (!std.mem.eql(u8, node.host(), "~")) return null;
+        return node.path();
+    }
+
+    /// Resolves a path beneath the home directory into a filesystem path.
+    ///
+    /// The expansion is a resolution step, not a canonicalisation one: `node.url`
+    /// keeps the tilde it was written with, so an address stays portable between
+    /// machines and users, and only the path this returns names one home in
+    /// particular.
+    ///
+    /// - `rest`: The path beneath the home directory; empty for the home itself.
+    /// - Returns: The filesystem path, owned by the caller.
+    fn expandHome(self: *Self, rest: []const u8) mod.StorageError![]const u8 {
+        const home = self.homeDirectory() orelse {
+            log.debug("{s}:{d} :: no home directory in the environment", .{ @src().file, @src().line });
+            return mod.StorageError.InvalidUrl;
+        };
+        defer self.allocator.free(home);
+
+        // A home that ends in a separator would otherwise double it on the join.
+        const base = std.mem.trimEnd(u8, home, "/\\");
+        if (rest.len == 0) return self.allocator.dupe(u8, base);
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, rest });
+    }
+
+    /// Reads the home directory from the environment.
+    ///
+    /// `HOME` everywhere, falling back to `USERPROFILE` on Windows, which is where
+    /// that platform keeps it — `HOME` is set there only by ported toolchains, so
+    /// consulting it first costs nothing and helps the shells that do set it.
+    ///
+    /// - Returns: The home directory, owned by the caller, or null when the
+    ///   environment names none.
+    fn homeDirectory(self: *Self) ?[]const u8 {
+        if (Self.environmentValue(self.allocator, self.environ, "HOME")) |value| return value;
+        if (mod.is_windows) return Self.environmentValue(self.allocator, self.environ, "USERPROFILE");
+        return null;
     }
 
     /// Reports whether two backends are confined to the same subtree.
@@ -1169,6 +1264,16 @@ pub const FileBackend = struct {
         // Confined: the address names a place *inside* the root, so the two are
         // joined and the result has to still be inside it.
         if (self.root) |root| {
+            // A home address resolves to somewhere absolute, which is an escape by
+            // any other name — refused here rather than expanded, on the same terms
+            // as a `..` segment. This is what keeps the feature from punching a hole
+            // through every rooted scheme.
+            if (Self.homeRelative(node) != null) {
+                log.debug("{s}:{d} :: home address inside a root [{s}] [{s}]", .{
+                    @src().file, @src().line, root, path,
+                });
+                return mod.StorageError.InvalidUrl;
+            }
             if (!Self.isConfined(path)) {
                 log.debug("{s}:{d} :: address escapes the root [{s}] [{s}]", .{
                     @src().file, @src().line, root, path,
@@ -1180,6 +1285,11 @@ pub const FileBackend = struct {
             };
             return joined;
         }
+
+        // Unrooted, so a home address has somewhere to go. Only a leading `~` is a
+        // home: one further along is an ordinary directory whose name happens to be
+        // a tilde, exactly as a shell reads it.
+        if (Self.homeRelative(node)) |rest| return self.expandHome(rest);
 
         // `Node.path` strips the leading separator; on POSIX the resource is
         // rooted, while a Windows URL already carries its drive letter.
@@ -1314,7 +1424,7 @@ test "an unrooted backend still addresses the filesystem directly" {
     var directory = try TempDirectory.init(allocator, io, "unrooted");
     defer directory.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     var buffer: [512]u8 = undefined;
@@ -1337,7 +1447,7 @@ test "confinement survives being replaced" {
     var directory = try TempDirectory.init(allocator, io, "setroot");
     defer directory.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     // Copied rather than borrowed, so a caller's buffer need not outlive the call.
@@ -1361,7 +1471,7 @@ test "file backend passes the conformance suite" {
     var temp = try TempDirectory.init(allocator, io, "conformance");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     var buffer: [128]u8 = undefined;
@@ -1377,7 +1487,7 @@ test "file backend creates missing parent directories" {
     var temp = try TempDirectory.init(allocator, io, "parents");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/deep/nested/tree/file.bin", .{temp.path});
@@ -1403,7 +1513,7 @@ test "file backend leaves no temp files behind after create" {
     var temp = try TempDirectory.init(allocator, io, "atomic");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/atomic.bin", .{temp.path});
@@ -1440,7 +1550,7 @@ test "file backend sync targets the asset, not a temp file" {
     var temp = try TempDirectory.init(allocator, io, "synctarget");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/target.bin", .{temp.path});
@@ -1484,7 +1594,7 @@ test "file backend sync requires the asset to exist" {
     var temp = try TempDirectory.init(allocator, io, "syncmissing");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/absent.bin", .{temp.path});
@@ -1503,7 +1613,7 @@ test "file backend does not populate attributes on write" {
     var temp = try TempDirectory.init(allocator, io, "attrs");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/attrs.json", .{temp.path});
@@ -1535,7 +1645,7 @@ test "file backend reads a slice without loading the whole file" {
     var temp = try TempDirectory.init(allocator, io, "slice");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/big.bin", .{temp.path});
@@ -1563,7 +1673,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
     var temp = try TempDirectory.init(allocator, io, "hostile");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     // `#` would otherwise open a fragment and `?` a query, truncating the address
@@ -1612,7 +1722,7 @@ test "file backend streams a large asset in chunks" {
     var temp = try TempDirectory.init(allocator, io, "stream");
     defer temp.deinit();
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     const url = try std.fmt.allocPrint(allocator, "file://{s}/stream.bin", .{temp.path});
@@ -1690,7 +1800,7 @@ test "the cross-device fallback copies the bytes and the mode, then drops the so
     }
     const before = try mod.FileBackend.statPath(io, source_path) orelse return error.TestUnexpectedResult;
 
-    var backend = mod.FileBackend.init(allocator);
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
     try backend.copyAcrossDevices(io, source_path, target_path);
 
@@ -1707,4 +1817,205 @@ test "the cross-device fallback copies the bytes and the mode, then drops the so
     // The source goes only once the destination is committed, so a failure leaves
     // two copies rather than none — but a success leaves one.
     try std.testing.expect(try mod.FileBackend.statPath(io, source_path) == null);
+}
+
+/// A stand-in environment naming one home directory.
+///
+/// Built at runtime rather than from comptime entries, because the home under test
+/// is a temp directory whose name is drawn when the test runs — which is what lets
+/// these cases do real I/O against a real home without touching the developer's.
+const HomeEnviron = struct {
+    const Self = @This();
+
+    allocator: std.mem.Allocator,
+    /// The `HOME=...` entry, owned.
+    entry: [:0]u8,
+    /// The null-terminated entry list the environment reads.
+    entries: [:null]?[*:0]const u8,
+
+    /// Builds an environment whose only variable is `HOME`.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `home`: The directory `HOME` names.
+    /// - Returns: The initialised value.
+    fn init(allocator: std.mem.Allocator, home: []const u8) !Self {
+        const entry = try std.fmt.allocPrintSentinel(allocator, "HOME={s}", .{home}, 0);
+        errdefer allocator.free(entry);
+
+        const entries = try allocator.allocSentinel(?[*:0]const u8, 1, null);
+        entries[0] = entry.ptr;
+        return .{ .allocator = allocator, .entry = entry, .entries = entries };
+    }
+
+    /// Releases the entry list and the variable behind it.
+    fn deinit(self: *Self) void {
+        self.allocator.free(self.entries);
+        self.allocator.free(self.entry);
+    }
+
+    /// Reports the environment these entries make up.
+    ///
+    /// - Returns: The stand-in environment.
+    fn environ(self: *const Self) std.process.Environ {
+        return .{ .block = .{ .slice = self.entries } };
+    }
+};
+
+test "a schemeless home address is spelled into the authority" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // What a person types has no scheme, so it is read as a `file://` address — and
+    // the tilde is put where it can be told apart from a directory called `~`.
+    var typed = try mod.Node.init(allocator, io, .{ .block = .empty }, "~/notes.txt");
+    defer typed.deinit();
+    try std.testing.expectEqualStrings("file://~/notes.txt", typed.urlString());
+    try std.testing.expectEqualStrings("~", typed.host());
+    try std.testing.expectEqualStrings("notes.txt", typed.path());
+
+    var spelled = try mod.Node.init(allocator, io, .{ .block = .empty }, "file://~/notes.txt");
+    defer spelled.deinit();
+    try std.testing.expect(typed.eql(&spelled));
+    try std.testing.expectEqual(typed.hash(), spelled.hash());
+}
+
+test "a home address resolves beneath the home directory" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "home");
+    defer temp.deinit();
+
+    var fake = try HomeEnviron.init(allocator, temp.path);
+    defer fake.deinit();
+
+    for ([_][]const u8{ "~/notes.txt", "file://~/notes.txt" }) |text| {
+        var node = try mod.Node.init(allocator, io, fake.environ(), text);
+        defer node.deinit();
+        try node.open();
+        try node.append("under the home");
+        try node.save();
+
+        // The address keeps its tilde; only the path behind it names one home.
+        try std.testing.expectEqualStrings("file://~/notes.txt", node.urlString());
+
+        const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/notes.txt", .{temp.path});
+        defer allocator.free(direct_url);
+        var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
+        defer direct.deinit();
+
+        const bytes = try direct.read(.all);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings("under the home", bytes);
+        try direct.remove();
+    }
+}
+
+test "an absolute path spelling a tilde is a directory called one" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "home-literal");
+    defer temp.deinit();
+
+    var fake = try HomeEnviron.init(allocator, temp.path);
+    defer fake.deinit();
+
+    // `file:///~/notes.txt` is the absolute path `/~/notes.txt`: the tilde is a path
+    // component, not an authority, so it names a directory that happens to be called
+    // `~`. Rooted here so the case can be written without touching the real root.
+    var literal = try mod.Node.init(allocator, io, fake.environ(), "file:///~/notes.txt");
+    defer literal.deinit();
+    try literal.backend.file.setRoot(temp.path);
+    try literal.open();
+    try literal.append("not a home");
+    try literal.save();
+
+    var home = try mod.Node.init(allocator, io, fake.environ(), "~/notes.txt");
+    defer home.deinit();
+    try std.testing.expect(!literal.eql(&home));
+
+    const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/~/notes.txt", .{temp.path});
+    defer allocator.free(direct_url);
+    var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
+    defer direct.deinit();
+
+    const bytes = try direct.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("not a home", bytes);
+}
+
+test "the home itself is addressable" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "home-bare");
+    defer temp.deinit();
+
+    var fake = try HomeEnviron.init(allocator, temp.path);
+    defer fake.deinit();
+
+    for ([_][]const u8{ "~", "file://~" }) |text| {
+        var node = try mod.Node.init(allocator, io, fake.environ(), text);
+        defer node.deinit();
+        try std.testing.expect(try node.exists());
+    }
+}
+
+test "only the leading tilde is a home marker" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "home-inner");
+    defer temp.deinit();
+
+    var fake = try HomeEnviron.init(allocator, temp.path);
+    defer fake.deinit();
+
+    // The inner tilde is an ordinary directory that happens to be named one, exactly
+    // as a shell reads it.
+    var node = try mod.Node.init(allocator, io, fake.environ(), "~/docs/~/notes.txt");
+    defer node.deinit();
+    try node.open();
+    try node.append("literal");
+    try node.save();
+
+    const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/docs/~/notes.txt", .{temp.path});
+    defer allocator.free(direct_url);
+    var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
+    defer direct.deinit();
+    try std.testing.expect(try direct.exists());
+}
+
+test "a rooted backend refuses a home address" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "home-rooted");
+    defer temp.deinit();
+
+    var fake = try HomeEnviron.init(allocator, temp.path);
+    defer fake.deinit();
+
+    var node = try mod.Node.init(allocator, io, fake.environ(), "~/escape.txt");
+    defer node.deinit();
+    // Expanding here would resolve outside the very subtree the root exists to
+    // confine, which is an escape by any other name.
+    try node.backend.file.setRoot(temp.path);
+
+    try std.testing.expectError(mod.StorageError.InvalidUrl, node.exists());
+    try std.testing.expectError(mod.StorageError.InvalidUrl, node.read(.all));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, node.remove());
+}
+
+test "a home address without a home in the environment is refused" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "~/notes.txt");
+    defer node.deinit();
+
+    // An environment naming no home cannot resolve the address, and saying so beats
+    // resolving it to something else.
+    try std.testing.expectError(mod.StorageError.InvalidUrl, node.exists());
 }

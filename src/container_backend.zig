@@ -115,7 +115,7 @@ pub const ContainerBackend = struct {
     /// - `environ`: Process environment the base directory is resolved from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ) Self {
-        return .{ .allocator = allocator, .environ = environ, .file = .init(allocator) };
+        return .{ .allocator = allocator, .environ = environ, .file = .init(allocator, environ) };
     }
 
     /// Creates a backend pinned to an explicit base directory.
@@ -131,7 +131,9 @@ pub const ContainerBackend = struct {
         return .{
             .allocator = allocator,
             .environ = .{ .block = .empty },
-            .file = .init(allocator),
+            // No environment: an override names the directory outright, so nothing
+            // here has one to resolve.
+            .file = .init(allocator, .{ .block = .empty }),
             .root = root,
         };
     }
@@ -587,12 +589,7 @@ pub const ContainerBackend = struct {
     /// - `key`: The environment variable name.
     /// - Returns: The value, owned by the caller, or null when unset or empty.
     fn environmentValue(self: *Self, key: []const u8) ?[]const u8 {
-        const value = self.environ.getAlloc(self.allocator, key) catch return null;
-        if (value.len == 0) {
-            self.allocator.free(value);
-            return null;
-        }
-        return value;
+        return mod.FileBackend.environmentValue(self.allocator, self.environ, key);
     }
 
     /// Rejects an address whose container cannot be located.

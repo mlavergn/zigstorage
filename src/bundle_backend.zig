@@ -117,7 +117,9 @@ pub const BundleBackend = struct {
     /// - `allocator`: Allocator to draw from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator) Self {
-        return .{ .allocator = allocator, .file = .init(allocator) };
+        // No environment: a bundle resolves absolute paths through CoreFoundation,
+        // so there is no home for a `~` to name here.
+        return .{ .allocator = allocator, .file = .init(allocator, .{ .block = .empty }) };
     }
 
     /// Creates a backend whose default bundle is the one at `path`.
@@ -129,7 +131,11 @@ pub const BundleBackend = struct {
     /// - `path`: The path to inspect.
     /// - Returns: The initialised value.
     pub fn initWithBundle(allocator: std.mem.Allocator, path: []const u8) Self {
-        return .{ .allocator = allocator, .file = .init(allocator), .default_bundle_path = path };
+        return .{
+            .allocator = allocator,
+            .file = .init(allocator, .{ .block = .empty }),
+            .default_bundle_path = path,
+        };
     }
 
     /// Replaces the bundle an empty or `localhost` host resolves against.
@@ -565,7 +571,7 @@ test "bundle backend resolves a root resource" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
@@ -586,7 +592,7 @@ test "bundle backend resolves a subdirectory resource" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
@@ -607,7 +613,7 @@ test "bundle backend falls back from a subdirectory to a flat lookup" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
@@ -630,7 +636,7 @@ test "bundle backend resolves a resource with no extension" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
@@ -651,7 +657,7 @@ test "bundle backend reports a missing resource as not found" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();
@@ -667,7 +673,7 @@ test "bundle backend rejects every mutation" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.init(allocator);
     defer backend.deinit();
@@ -688,7 +694,7 @@ test "bundle backend rejects an unknown bundle identifier" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.init(allocator);
     defer backend.deinit();
@@ -707,7 +713,7 @@ test "bundle backend populates attributes from the resolved resource" {
     const fixture = try fixtureBundle(allocator);
     defer allocator.free(fixture);
 
-    var file = mod.FileBackend.init(allocator);
+    var file = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer file.deinit();
     var backend = mod.BundleBackend.initWithBundle(allocator, fixture);
     defer backend.deinit();

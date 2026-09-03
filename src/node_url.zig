@@ -83,6 +83,23 @@ const AddressParts = struct {
 /// fails on a malformed escape, on userinfo or a fragment, and on a port or query
 /// given to a scheme that resolves through the path and so cannot see one.
 ///
+/// **One rule here looks like it belongs to a backend, and does not: a schemeless
+/// text beginning `~` puts the tilde in the *authority* rather than the path.**
+/// Only `file://` gives a tilde any meaning, so the natural place for it would be
+/// that backend — but by then it is unrecoverable. This type strips the leading
+/// separator from a path, so `~/x` and `file:///~/x` canonicalise to one address:
+/// the same URL text, the same path, the same hash. A backend receiving either has
+/// nothing left to tell them apart with, and a home directory and a directory
+/// literally named `~` would have to be the same thing.
+///
+/// Putting the marker in the authority keeps them separate — `file://~/x` is a
+/// home, `file:///~/x` is the absolute path `/~/x` — and it is *spelling* rather
+/// than resolution: nothing here knows what a tilde expands to, or that a home
+/// directory exists. `FileBackend` owns all of that. This is the same kind of rule
+/// as `default_scheme` below, which is already `.file` for the same reason: how a
+/// text becomes an address is this type's job, whichever backend the address ends
+/// up routing to.
+///
 /// Split out of `Node` because it is a subject in its own right — parsing,
 /// encoding, and identity have nothing to do with reading or writing bytes, and
 /// keeping them together made the one type that carries every verb also carry
@@ -150,10 +167,24 @@ pub const NodeUrl = struct {
         // Before anything is allocated, so a refused address costs nothing.
         try Self.rejectUnrepresentable(parsed, routed, url_text);
 
-        var host_component = try Self.decodeHost(allocator, parsed);
+        // A schemeless text beginning `~` names a home directory, and the tilde
+        // belongs in the *authority* rather than the path. `file:///~/notes.txt` is
+        // the absolute path `/~/notes.txt` — a directory that happens to be called
+        // `~` — so leaving the marker in the path would make the two spellings one
+        // address and the literal one unreachable. Nothing here knows what a tilde
+        // resolves to; that is `FileBackend`'s, which reads the authority.
+        const marked = parsed == null and Self.namesHome(url_text);
+
+        var host_component = if (marked)
+            try DecodedComponent.init(allocator, .{ .raw = "~" })
+        else
+            try Self.decodeHost(allocator, parsed);
         errdefer host_component.deinit(allocator);
 
-        var path_component = try Self.decodePath(allocator, parsed, url_text);
+        var path_component = if (marked)
+            try DecodedComponent.init(allocator, .{ .percent_encoded = Self.beneathHome(url_text) })
+        else
+            try Self.decodePath(allocator, parsed, url_text);
         errdefer path_component.deinit(allocator);
 
         const port_value: ?u16 = if (parsed) |found| found.port else null;
@@ -381,6 +412,29 @@ pub const NodeUrl = struct {
         Self.encodePath(writer, child_name) catch return mod.StorageError.OutOfMemory;
         if (is_directory) writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
         return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Reports whether a schemeless text names the home directory.
+    ///
+    /// A leading `~`, alone or before a separator — the rule a shell applies to a
+    /// word. `~bob/notes.txt` is not one, because naming another user's home needs a
+    /// password-database lookup nothing here exposes, and `docs/~/notes.txt` is a
+    /// directory that happens to be called `~`.
+    ///
+    /// - `text`: The address as the caller wrote it.
+    /// - Returns: Whether it begins at a home directory.
+    fn namesHome(text: []const u8) bool {
+        if (text.len == 0 or text[0] != '~') return false;
+        return text.len == 1 or text[1] == '/';
+    }
+
+    /// Reports what a schemeless home address names beneath the home directory.
+    ///
+    /// - `text`: The address as the caller wrote it, beginning with a home marker.
+    /// - Returns: The path beneath the home, borrowed from `text`; empty for the
+    ///   home itself.
+    fn beneathHome(text: []const u8) []const u8 {
+        return if (text.len <= 2) "" else text[2..];
     }
 
     /// Reports whether `char` may appear in a path unescaped.

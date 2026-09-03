@@ -667,7 +667,7 @@ pub const Node = struct {
         // Named `owner` rather than `scheme`: Zig forbids a parameter shadowing a
         // container-level declaration, and this type has a `scheme` method.
         return switch (owner) {
-            .file => .{ .file = .init(allocator) },
+            .file => .{ .file = .init(allocator, environ) },
             .memory => .{ .memory = .init(allocator) },
             .container => .{ .container = .init(allocator, environ) },
             .bundle => .{ .bundle = .init(allocator) },
