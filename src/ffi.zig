@@ -30,6 +30,9 @@ pub const ErrorCode = enum(c_int) {
     /// on what was in flight: committing a session leaves the previous contents in
     /// place, while in-place mutations have already landed.
     notDurable = 13,
+    /// A node in the operation has a session open. `move` reports this rather than
+    /// waiting, because a session commit renames onto the path being moved.
+    busy = 14,
 
     /// Maps a storage error onto the code a C caller sees.
     ///
@@ -52,6 +55,7 @@ pub const ErrorCode = enum(c_int) {
             mod.StorageError.Cancelled => .cancelled,
             mod.StorageError.OutOfMemory => .outOfMemory,
             mod.StorageError.NotDurable => .notDurable,
+            mod.StorageError.Busy => .busy,
         };
     }
 };
@@ -910,6 +914,50 @@ export fn inferise_storage_remove(handle: ?*mod.Node, options: ?*const Options, 
     return .ok;
 }
 
+/// Moves the asset to another address, reporting where it landed.
+///
+/// `mv`'s rule: a destination that already exists **as a directory** takes the
+/// asset inside it, and anything else is a rename onto the destination itself.
+/// Which of the two happens is decided from the destination's state at the moment
+/// of the call. The address it lands at comes back in `bytes`/`length` and must be
+/// released with `inferise_storage_free`; a caller wanting a handle for it passes
+/// that text to `inferise_storage_node_create`.
+///
+/// **Both handles must stay valid until the completion fires**, and both must name
+/// the same scheme — moving between two of them is a copy the caller writes.
+/// `handle` is finished on success: an address is the identity and cannot follow
+/// the asset, so operations on it fail as `notFound` afterwards.
+///
+/// Reports `busy` when either node has a session open. Every other operation waits
+/// for the session ahead of it; this one cannot, because a session commits by
+/// renaming onto the very path being moved.
+///
+/// The one `options` given governs the whole move, both halves of it, rather than
+/// one request — a caller wanting different bounds on the two is describing two
+/// operations.
+///
+/// - `handle`: The node the operation runs against.
+/// - `destination`: Where to move the asset; a directory address takes it inside.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    const target = destination orelse {
+        call.abandon();
+        return .invalidState;
+    };
+    // The same overrides govern the destination's backend too: one `Options`
+    // describes the move, not the request that happens to be sent first.
+    applyOverrides(target, options) catch {
+        call.abandon();
+        return .outOfMemory;
+    };
+    call.submit(mod.Node.moveTo, .{target}, Bridge.address);
+    return .ok;
+}
+
 /// Reports whether anything exists at the address.
 ///
 /// Answers presence without moving bytes. A zero-length asset exists, so a caller
@@ -1491,6 +1539,33 @@ const Bridge = struct {
         call_context.finish(&payload);
     }
 
+    /// Completes an operation that produced a node, reporting its address.
+    ///
+    /// A `Node` has no C spelling and a second handle would be the first one this
+    /// library creates on a caller's behalf, needing a lifetime rule of its own. The
+    /// canonical address needs neither: it goes back through the same `bytes` field
+    /// every other result uses, released with `inferise_storage_free`, and a caller
+    /// that wants a handle passes it straight to `inferise_storage_node_create`.
+    ///
+    /// - `context`: The caller's opaque context, passed back untouched.
+    /// - `result`: The operation's outcome.
+    fn address(context: ?*anyopaque, result: mod.StorageError!mod.Node) void {
+        var payload: Result = .{ .code = .ok };
+        if (result) |value| {
+            var landed = value;
+            defer landed.deinit();
+            if (Runtime.allocator().dupe(u8, landed.urlString())) |text| {
+                payload.bytes = text.ptr;
+                payload.length = text.len;
+            } else |_| {
+                payload.code = .outOfMemory;
+            }
+        } else |err| {
+            payload.code = ErrorCode.from(err);
+        }
+        CallContext.unwrap(context).finish(&payload);
+    }
+
     /// Completes a best-effort operation that produced a document, or nothing.
     ///
     /// Absent is not an error here: the format layer resolves a missing, corrupt,
@@ -1582,7 +1657,7 @@ test "ffi error codes cover the whole storage error set" {
         const err = @field(mod.StorageError, field.name);
         try std.testing.expect(ErrorCode.from(err) != .ok);
     }
-    try std.testing.expectEqual(12, fields.len);
+    try std.testing.expectEqual(13, fields.len);
 }
 
 test "ffi read request maps onto a range" {

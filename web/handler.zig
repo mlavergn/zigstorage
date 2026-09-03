@@ -220,6 +220,25 @@ pub const Handler = struct {
         } };
     }
 
+    /// Moves an asset within the shared `memory://` store.
+    ///
+    /// One call into `Node`, like every other route. A destination that is already a
+    /// populated keypath takes the asset inside it under its own name, so the address
+    /// it lands at is not always the one asked for — which is why the reply carries
+    /// it back rather than the caller assuming.
+    ///
+    /// - `key`: The asset to move.
+    /// - `destination`: Where to move it, as a key beneath the same store.
+    /// - Returns: The address it landed at, as JSON; the caller owns the body.
+    pub fn move(self: *const Self, key: []const u8, destination: []const u8) mod.zigstorage.StorageError!Reply {
+        var asset = try self.node(key);
+        defer asset.deinit();
+        var target = try self.node(destination);
+        defer target.deinit();
+
+        return self.moved(&asset, &target);
+    }
+
     /// Reads the whole JSON store document.
     ///
     /// Best-effort, exactly as the format layer is: a store nothing has written
@@ -420,6 +439,25 @@ pub const Handler = struct {
         } };
     }
 
+    /// Moves a file, with both addresses confined to the writable demo root.
+    ///
+    /// Both ends, not just the destination: a move deletes its source, and deleting
+    /// is already confined to `zigstorage-demo/` rather than to the wider directory
+    /// the reads and the listing cover. A move whose source were merely readable
+    /// would be a delete through the back door.
+    ///
+    /// - `key`: The file to move, relative to the writable root.
+    /// - `destination`: Where to move it, relative to the same root.
+    /// - Returns: The address it landed at, as JSON; the caller owns the body.
+    pub fn diskMove(self: *const Self, key: []const u8, destination: []const u8) mod.zigstorage.StorageError!Reply {
+        var asset = try self.confined(self.disk_scratch, key);
+        defer asset.deinit();
+        var target = try self.confined(self.disk_scratch, destination);
+        defer target.deinit();
+
+        return self.moved(&asset, &target);
+    }
+
     /// Turns disk access on or off.
     ///
     /// Server-side rather than a client-side preference: a checkbox in a page is a
@@ -459,6 +497,10 @@ pub const Handler = struct {
             mod.zigstorage.StorageError.Cancelled => .service_unavailable,
             mod.zigstorage.StorageError.OutOfMemory => .insufficient_storage,
             mod.zigstorage.StorageError.NotDurable => .internal_server_error,
+            // A session is open on one of the two nodes, so the move was refused
+            // rather than queued. Retrying once the session ends is exactly right,
+            // which is what `409` tells a client.
+            mod.zigstorage.StorageError.Busy => .conflict,
             mod.zigstorage.StorageError.Permanent => .internal_server_error,
         };
     }
@@ -488,6 +530,31 @@ pub const Handler = struct {
     /// - Returns: A node addressing it; the caller must deinit it.
     fn storeNode(self: *const Self) mod.zigstorage.StorageError!mod.zigstorage.Node {
         return mod.zigstorage.Node.init(self.allocator, self.io, self.environ, mod.store_url);
+    }
+
+    /// Performs a move and reports the address the asset landed at.
+    ///
+    /// Shared by the two move routes so the reply's shape is written once. The
+    /// address is a canonical URL, which percent-encodes every byte that is not
+    /// path-safe — a quote or a backslash among them — so it needs no further
+    /// escaping to sit inside a JSON string.
+    ///
+    /// - `asset`: The asset to move.
+    /// - `target`: Where to move it.
+    /// - Returns: The address it landed at, as JSON; the caller owns the body.
+    fn moved(
+        self: *const Self,
+        asset: *mod.zigstorage.Node,
+        target: *mod.zigstorage.Node,
+    ) mod.zigstorage.StorageError!Reply {
+        var landed = try asset.moveTo(target);
+        defer landed.deinit();
+
+        return .{ .body = std.fmt.allocPrint(self.allocator, "{{\"url\":\"{s}\"}}", .{
+            landed.urlString(),
+        }) catch {
+            return mod.zigstorage.StorageError.OutOfMemory;
+        } };
     }
 
     /// Builds a node addressing `key`, with its backend confined to `root`.

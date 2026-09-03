@@ -58,6 +58,13 @@ pub const Node = struct {
     allocator: std.mem.Allocator,
     /// I/O implementation every operation runs under.
     io: std.Io,
+    /// Process environment, kept so a node can build one at another address.
+    ///
+    /// Only `container://` ever reads it, and only while a backend is being
+    /// manufactured — but `move` returns a node at the address the asset landed
+    /// at, which means building one, which means having the capability that
+    /// `init` demanded in the first place.
+    environ: std.process.Environ,
     /// The backend this node's scheme names, manufactured at `init` and owned.
     backend: mod.Backend,
     /// Where this node points. Owns every spelling of the address and every rule
@@ -95,6 +102,7 @@ pub const Node = struct {
         return .{
             .allocator = allocator,
             .io = io,
+            .environ = environ,
             .backend = Self.backendFor(allocator, environ, url.scheme()),
             .url = url,
         };
@@ -523,6 +531,63 @@ pub const Node = struct {
         };
     }
 
+    /// Moves this asset to `dest`, returning a node at the address it landed at.
+    ///
+    /// `mv`'s rule: a destination that already exists **as a directory** takes this
+    /// asset inside it, and anything else is a rename onto the destination itself.
+    /// The choice is made from the destination's state at the moment of the call, so
+    /// two addresses alone do not determine which of the two happens.
+    ///
+    /// **This node is finished on success.** An address is frozen at `init` because
+    /// it is the identity, so it cannot follow the asset — the returned node is the
+    /// live handle, and operations on this one fail as `NotFound` once the asset has
+    /// gone. Both nodes must name the same scheme; moving between two of them is a
+    /// copy the caller writes, not a move.
+    ///
+    /// Atomic wherever the medium allows it — one `rename(2)` on `file://` and
+    /// `container://`, one hold of the store lock on `memory://`. On `http://` it is
+    /// a `PUT` and then a `DELETE`, so it is not, and a failure between the two
+    /// leaves the asset at both addresses. Never durable: making a rename survive a
+    /// crash needs the parent-directory sync this library does not do.
+    ///
+    /// The modification time is touched, so a move registers as a mutation and the
+    /// etag moves with it — deliberately unlike `mv`, which preserves it.
+    ///
+    /// Refused rather than queued when either node has a session open. Every other
+    /// overlapping call waits, because waiting gets the caller the result they asked
+    /// for; here it would not, since a session commits by renaming onto the very
+    /// path being moved.
+    ///
+    /// - `dest`: Where to move the asset; a directory address takes it inside.
+    /// - Returns: A node at the address the asset landed at, owned by the caller.
+    pub fn moveTo(self: *Self, dest: *Self) mod.StorageError!Self {
+        // Ordered so the answer never depends on timing: the structural refusals
+        // decide without touching the medium and so cannot race, contention comes
+        // next, and only then does anything look at what is actually stored.
+        if (self.scheme() != dest.scheme()) {
+            log.debug("{s}:{d} :: move across schemes [{s}] [{s}]", .{
+                @src().file, @src().line, self.urlString(), dest.urlString(),
+            });
+            return mod.StorageError.InvalidUrl;
+        }
+        if (self.isOpen() or dest.isOpen()) return mod.StorageError.Busy;
+
+        // Moving onto the address it already names does nothing. The backends check
+        // this again after resolving, because nesting can make two addresses that
+        // differ here converge on one asset.
+        const landed = if (self.eql(dest))
+            self.allocator.dupe(u8, self.urlString()) catch return mod.StorageError.OutOfMemory
+        else switch (self.backend) {
+            inline else => |*backend| try backend.move(self.io, self, dest),
+        };
+        defer self.allocator.free(landed);
+
+        var arrived = try Self.init(self.allocator, self.io, self.environ, landed);
+        errdefer arrived.deinit();
+        try self.inheritConfinement(&arrived);
+        return arrived;
+    }
+
     /// Reports whether anything exists at this address.
     ///
     /// Presence without moving bytes. A zero-length asset exists, so a caller
@@ -549,6 +614,44 @@ pub const Node = struct {
     pub fn isEmpty(self: *Self) mod.StorageError!bool {
         try self.fetchAttributes();
         return (self.size orelse 0) == 0;
+    }
+
+    /// Copies this node's confinement onto a node built from an address it produced.
+    ///
+    /// A rooted backend resolves *beneath* its root, so the root never appears in the
+    /// URL — which means an address a rooted node produced is meaningless without it.
+    /// `init` builds a default backend from the scheme alone, so a node built from
+    /// that text would resolve it against the whole filesystem instead: the handle
+    /// `move` hands back would silently address somewhere its source could not, which
+    /// is a hole in the confinement rather than merely a surprise.
+    ///
+    /// Only the two rooted schemes carry anything. `container://` re-derives its own
+    /// directory at `init` and needs this only for an explicit override, which is what
+    /// the FFI and the tests set.
+    ///
+    /// - `arrived`: The node built from the address this one produced.
+    fn inheritConfinement(self: *const Self, arrived: *Self) mod.StorageError!void {
+        // The inner arms cannot miss: `arrived` was built from an address this node
+        // produced, so it routes to the same scheme. They are written as a `switch`
+        // rather than an assertion because a mismatch that cannot happen is not worth
+        // a crash path.
+        switch (self.backend) {
+            .file => |source| {
+                const root = source.root orelse return;
+                switch (arrived.backend) {
+                    .file => |*target| try target.setRoot(root),
+                    else => {},
+                }
+            },
+            .container => |source| {
+                const root = source.root orelse return;
+                switch (arrived.backend) {
+                    .container => |*target| try target.setRoot(root),
+                    else => {},
+                }
+            },
+            else => {},
+        }
     }
 
     /// Builds the backend that owns a scheme.
@@ -893,4 +996,64 @@ test "node streams an empty source in" {
     // distinct from never having been written.
     try std.testing.expect(try node.exists());
     try std.testing.expect(try node.isEmpty());
+}
+
+test "node moves an asset and hands back the address it landed at" {
+    const allocator = std.testing.allocator;
+
+    var source = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///moves/from.bin");
+    defer source.deinit();
+    try source.open();
+    try source.append("payload");
+    try source.save();
+
+    var dest = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///moves/to.bin");
+    defer dest.deinit();
+
+    var landed = try source.moveTo(&dest);
+    defer landed.deinit();
+    try std.testing.expect(landed.eql(&dest));
+
+    const bytes = try landed.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("payload", bytes);
+
+    // The source node is finished: the address is the identity and cannot follow
+    // the asset, so what it names is simply no longer there.
+    try std.testing.expect(!try source.exists());
+    try landed.remove();
+}
+
+test "node refuses a move between two schemes" {
+    const allocator = std.testing.allocator;
+
+    var source = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///moves/scheme.bin");
+    defer source.deinit();
+    var dest = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "file:///tmp/zigstorage-scheme.bin");
+    defer dest.deinit();
+
+    // Refused before anything is read, so a cross-scheme move never half-happens.
+    try std.testing.expectError(mod.StorageError.InvalidUrl, source.moveTo(&dest));
+}
+
+test "node refuses a move while a session is open" {
+    const allocator = std.testing.allocator;
+
+    var source = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///moves/busy.bin");
+    defer source.deinit();
+    try source.open();
+    try source.append("staged");
+    try source.save();
+
+    var dest = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///moves/busy-target.bin");
+    defer dest.deinit();
+
+    // A session commits by renaming onto the path being moved, so waiting for it
+    // would commit onto an address the caller no longer means.
+    try source.open();
+    try std.testing.expectError(mod.StorageError.Busy, source.moveTo(&dest));
+    try std.testing.expectError(mod.StorageError.Busy, dest.moveTo(&source));
+    source.close();
+
+    try source.remove();
 }

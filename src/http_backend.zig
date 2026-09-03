@@ -564,6 +564,54 @@ pub const HttpBackend = struct {
         _ = try self.exchange(io, node, .{ .method = .DELETE }, null);
     }
 
+    /// Moves the asset to `dest`, returning the address it landed at.
+    ///
+    /// HTTP has no move verb, so this is a `PUT` of the body followed by a `DELETE`
+    /// of the source — two requests with a window between them, and the one backend
+    /// where a move is **not** atomic. A crash or a failure in between leaves the
+    /// asset at both addresses, which is the safe direction of the two.
+    ///
+    /// When the `PUT` lands and the `DELETE` does not, this reports the `DELETE`'s
+    /// error even though the destination now holds the bytes. Removing the source is
+    /// the only half that is safe to repeat, so a caller retries `remove` on the
+    /// source rather than the move.
+    ///
+    /// There is no nesting here and no directory move: nothing can list a remote
+    /// endpoint, so no address can be known to be a directory, and a trailing slash
+    /// is an ordinary address on this backend rather than a directory marker.
+    ///
+    /// The body is held whole while it crosses, exactly as a session's is — an asset
+    /// larger than memory cannot be moved this way.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to move.
+    /// - `dest`: Where to move it.
+    /// - Returns: The canonical address the asset landed at, owned by the caller.
+    pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
+        if (dest.scheme() != node.scheme()) return mod.StorageError.InvalidUrl;
+
+        // A move onto its own address would `PUT` the body and then `DELETE` what it
+        // had just written, so the no-op is not a convenience here — it is what stops
+        // the operation destroying the asset.
+        if (std.mem.eql(u8, dest.urlString(), node.urlString())) {
+            return self.allocator.dupe(u8, node.urlString()) catch mod.StorageError.OutOfMemory;
+        }
+
+        const body = try self.read(io, node, mod.Range.all);
+        defer self.allocator.free(body);
+
+        _ = try self.exchange(io, dest, .{
+            .method = .PUT,
+            .body = body,
+            .send_content_type = true,
+        }, null);
+
+        // Only after the destination holds the bytes.
+        _ = try self.exchange(io, node, .{ .method = .DELETE }, null);
+
+        return self.allocator.dupe(u8, dest.urlString()) catch mod.StorageError.OutOfMemory;
+    }
+
     /// Commits a staged replacement, or does nothing when none is staged.
     ///
     /// **With a session open this is the commit point**: the staged body goes out
@@ -1411,6 +1459,37 @@ test "http removes an asset" {
 
     try node.remove();
     try std.testing.expect(!try node.exists());
+}
+
+test "http moves an asset with a put and a delete" {
+    const allocator = std.testing.allocator;
+
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var source = try fixture.node("store/move-from.bin");
+    defer source.deinit();
+    try source.open();
+    try source.append("relocated");
+    try source.save();
+
+    var dest = try fixture.node("store/move-to.bin");
+    defer dest.deinit();
+
+    // Two requests rather than one verb: HTTP has no move, so the copy lands and
+    // only then does the source go.
+    var landed = try source.moveTo(&dest);
+    defer landed.deinit();
+    try std.testing.expect(landed.eql(&dest));
+
+    const bytes = try landed.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("relocated", bytes);
+    try std.testing.expect(!try source.exists());
+
+    try landed.remove();
 }
 
 test "http reads attributes from a head response" {

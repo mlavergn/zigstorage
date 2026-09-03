@@ -356,6 +356,44 @@ pub const ContainerBackend = struct {
         return self.file.remove(io, &resolved);
     }
 
+    /// Moves the asset to `dest`, returning the address it landed at.
+    ///
+    /// Resolves both addresses beneath this container and forwards to the file
+    /// backend, so `mv`'s rule, the cross-device fallback and the mtime touch are
+    /// the file backend's single implementation rather than a second one here.
+    ///
+    /// The answer comes back in `container://` terms. The container directory is
+    /// never spelled in a URL, so the resolved `file://` address cannot simply be
+    /// handed on — but whether the move nested is all that has to survive the trip,
+    /// and the resolved addresses say it: a landing that is not the destination is
+    /// one inside it.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to move.
+    /// - `dest`: Where to move it; a directory address takes it inside.
+    /// - Returns: The canonical address the asset landed at, owned by the caller.
+    pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
+        if (dest.scheme() != .container) return mod.StorageError.InvalidUrl;
+
+        var source = try self.fileNode(io, node);
+        defer source.deinit();
+        var target = try self.fileNode(io, dest);
+        defer target.deinit();
+
+        const landed = try self.file.move(io, &source, &target);
+        defer self.allocator.free(landed);
+
+        if (std.mem.eql(u8, landed, target.urlString())) {
+            return self.allocator.dupe(u8, dest.urlString()) catch mod.StorageError.OutOfMemory;
+        }
+        // Whether the child is a directory comes from the address the file backend
+        // landed on rather than from how the caller spelled the source, since a
+        // directory can be addressed without the trailing slash that marks one.
+        const name = std.fs.path.basenamePosix(node.path());
+        const child_is_directory = std.mem.endsWith(u8, landed, "/");
+        return mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, child_is_directory);
+    }
+
     /// Reports whether anything exists at the resolved path.
     ///
     /// Resolves the address and hands the work to the file backend, which is the

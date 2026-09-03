@@ -336,6 +336,53 @@ pub const NodeUrl = struct {
         try std.Uri.Component.percentEncode(writer, text, Self.isPathSafe);
     }
 
+    /// Builds the address of `child_name` inside the directory address `directory`.
+    ///
+    /// What `move` needs when a destination turns out to be a directory and the
+    /// asset lands *inside* it: the resulting address is one neither the source nor
+    /// the destination names, so it has to be spelled from the two of them.
+    ///
+    /// `child_name` is decoded text — a filesystem name or a map key segment — and
+    /// is encoded here by the same rule as every other path, so the address this
+    /// returns and a node built from it spell the same thing.
+    ///
+    /// Takes an allocator rather than reaching for a node's, which is the exception
+    /// ZIGSTYLE allows for a static with no instance to hang on: there is no `NodeUrl`
+    /// here to own the result, and the callers deliberately supply different ones —
+    /// a node's allocator for a result the caller frees, and `memory://`'s store
+    /// allocator for a key the map keeps.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `directory`: Canonical address of the directory, with or without its
+    ///   trailing slash.
+    /// - `child_name`: Decoded name of the child within it. An empty name is
+    ///   `InvalidUrl`: an address that names nothing has no name to nest under, and
+    ///   the guard lives here rather than at each caller because it is this
+    ///   function's own invariant.
+    /// - `is_directory`: Whether the child is itself a directory, which decides the
+    ///   trailing slash that marks one.
+    /// - Returns: The canonical address of the child, owned by the caller.
+    pub fn childUrl(
+        allocator: std.mem.Allocator,
+        directory: []const u8,
+        child_name: []const u8,
+        is_directory: bool,
+    ) mod.StorageError![]u8 {
+        if (child_name.len == 0) return mod.StorageError.InvalidUrl;
+
+        var buffer: std.Io.Writer.Allocating = .init(allocator);
+        errdefer buffer.deinit();
+
+        const writer = &buffer.writer;
+        // Every failure below is the allocation behind the writer, so the whole run
+        // maps onto one error rather than distinguishing steps that cannot differ.
+        writer.writeAll(std.mem.trimEnd(u8, directory, "/")) catch return mod.StorageError.OutOfMemory;
+        writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
+        Self.encodePath(writer, child_name) catch return mod.StorageError.OutOfMemory;
+        if (is_directory) writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
+        return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
+    }
+
     /// Reports whether `char` may appear in a path unescaped.
     ///
     /// The whole encoding rule in one predicate, so the address and the disk walk

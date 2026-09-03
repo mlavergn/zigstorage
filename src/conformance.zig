@@ -80,6 +80,16 @@ pub const Conformance = struct {
         try context.truncateRequiresExisting();
         try context.removeDeletes();
         try context.removeMissingIsNotFound();
+        try context.moveRenamesWhenTheTargetIsAbsent();
+        try context.moveReplacesAnExistingTarget();
+        try context.moveNestsIntoAnExistingDirectory();
+        try context.moveOntoItselfDoesNothing();
+        try context.moveOntoAnAbsentParentIsNotFound();
+        try context.moveOntoAnAbsentDirectoryIsNotFound();
+        try context.moveMissingIsNotFound();
+        try context.moveRelocatesADirectoryTree();
+        try context.moveRelocatesADirectoryAddressedWithoutASlash();
+        try context.moveOntoAPopulatedNestTargetIsRefused();
         try context.existsReportsPresence();
         try context.fetchAttributesPopulatesSize();
         try context.fetchAttributesMissingIsNotFound();
@@ -658,6 +668,256 @@ pub const Conformance = struct {
                 try std.testing.expectError(
                     mod.StorageError.NotFound,
                     self.backend.truncate(self.io, &asset, 0),
+                );
+            }
+
+            /// Moves `source` onto `dest` and addresses where it landed.
+            ///
+            /// The backends answer with an address rather than a node, because a C
+            /// caller has no node to be handed — so the cases rebuild one here, which
+            /// is also what asserts the address they returned is a usable one.
+            ///
+            /// - `source`: The asset to move.
+            /// - `dest`: Where to move it.
+            /// - Returns: A node at the address it landed at; the caller must deinit it.
+            fn moveTo(self: Case, source: *mod.Node, dest: *mod.Node) !mod.Node {
+                const landed = try self.backend.move(self.io, source, dest);
+                defer self.allocator.free(landed);
+                return mod.Node.init(self.allocator, self.io, .{ .block = .empty }, landed);
+            }
+
+            /// Asserts that a move onto an address holding nothing is a rename.
+            ///
+            /// The contents arrive whole at the new address and nothing is left at the
+            /// old one, which is the whole of what a move promises.
+            fn moveRenamesWhenTheTargetIsAbsent(self: Case) !void {
+                var source = try self.seed("move-from.bin", Self.payload);
+                defer source.deinit();
+                var target = try self.node("move-to.bin");
+                defer target.deinit();
+
+                var landed = try self.moveTo(&source, &target);
+                defer landed.deinit();
+                try std.testing.expect(landed.eql(&target));
+
+                const bytes = try self.readAll(&landed);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.read(self.io, &source, .all),
+                );
+            }
+
+            /// Asserts that an existing target is replaced rather than refused.
+            ///
+            /// `rename(2)` replaces, and a check for an occupant could never be
+            /// race-free anyway — the session design already rejected that guarantee
+            /// as illusory, and the same reasoning holds here.
+            fn moveReplacesAnExistingTarget(self: Case) !void {
+                var source = try self.seed("replace-from.bin", Self.payload);
+                defer source.deinit();
+                var target = try self.seed("replace-to.bin", "displaced");
+                defer target.deinit();
+
+                var landed = try self.moveTo(&source, &target);
+                defer landed.deinit();
+
+                const bytes = try self.readAll(&landed);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+            }
+
+            /// Asserts that a destination which is already a directory takes the asset
+            /// inside it under its own name.
+            ///
+            /// `mv`'s rule. The address it lands at is one neither handle named, which
+            /// is why a move answers with an address at all.
+            fn moveNestsIntoAnExistingDirectory(self: Case) !void {
+                var occupant = try self.seed("nest-dir/keep.bin", "keep");
+                defer occupant.deinit();
+                var source = try self.seed("nest-me.bin", Self.payload);
+                defer source.deinit();
+                var directory = try self.node("nest-dir/");
+                defer directory.deinit();
+
+                var landed = try self.moveTo(&source, &directory);
+                defer landed.deinit();
+
+                var expected = try self.node("nest-dir/nest-me.bin");
+                defer expected.deinit();
+                try std.testing.expect(landed.eql(&expected));
+
+                const bytes = try self.readAll(&landed);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+            }
+
+            /// Asserts that moving an asset onto its own address leaves it alone.
+            ///
+            /// What `rename(2)` answers, and not merely a convenience: the backends
+            /// that copy before deleting would otherwise delete exactly what they had
+            /// just written.
+            fn moveOntoItselfDoesNothing(self: Case) !void {
+                var source = try self.seed("move-self.bin", Self.payload);
+                defer source.deinit();
+                var same = try self.node("move-self.bin");
+                defer same.deinit();
+
+                var landed = try self.moveTo(&source, &same);
+                defer landed.deinit();
+
+                const bytes = try self.readAll(&landed);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+            }
+
+            /// Asserts that a move will not create the directory above its target.
+            ///
+            /// `mv` refuses rather than building the tree, and so does this — which
+            /// makes `move` stricter than a session, the one place the two disagree.
+            fn moveOntoAnAbsentParentIsNotFound(self: Case) !void {
+                var source = try self.seed("orphan.bin", Self.payload);
+                defer source.deinit();
+                var target = try self.node("no-such-directory/orphan.bin");
+                defer target.deinit();
+
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.move(self.io, &source, &target),
+                );
+            }
+
+            /// Asserts that a file will not land on a directory address that does not
+            /// exist.
+            ///
+            /// `mv f.txt d/` with `d` absent is an error, and so is this. Worth binding
+            /// rather than leaving to each backend: on disk the platform refuses it, but
+            /// `memory://` has no directory objects to refuse with, and without the rule
+            /// it took the asset under a key that *is* a directory address — written,
+            /// and then unreachable, because every byte operation on such an address is
+            /// refused.
+            fn moveOntoAnAbsentDirectoryIsNotFound(self: Case) !void {
+                var source = try self.seed("into-nothing.bin", Self.payload);
+                defer source.deinit();
+                var target = try self.node("no-such-directory/");
+                defer target.deinit();
+
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.move(self.io, &source, &target),
+                );
+
+                // The asset stays where it was rather than vanishing into an address
+                // nothing can read.
+                const bytes = try self.readAll(&source);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+            }
+
+            /// Asserts that moving something that is not there fails.
+            fn moveMissingIsNotFound(self: Case) !void {
+                var source = try self.node("absent-move.bin");
+                defer source.deinit();
+                var target = try self.node("absent-move-target.bin");
+                defer target.deinit();
+
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.move(self.io, &source, &target),
+                );
+            }
+
+            /// Asserts that moving a directory takes everything beneath it.
+            ///
+            /// One `rename(2)` on disk and one hold of the store lock in memory, so
+            /// the subtree arrives whole rather than entry by entry.
+            fn moveRelocatesADirectoryTree(self: Case) !void {
+                var leaf = try self.seed("tree-src/deep/leaf.bin", Self.payload);
+                defer leaf.deinit();
+                var source = try self.node("tree-src/");
+                defer source.deinit();
+                var target = try self.node("tree-dst/");
+                defer target.deinit();
+
+                var landed = try self.moveTo(&source, &target);
+                defer landed.deinit();
+                try std.testing.expect(landed.eql(&target));
+
+                var moved = try self.node("tree-dst/deep/leaf.bin");
+                defer moved.deinit();
+                const bytes = try self.readAll(&moved);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.read(self.io, &leaf, .all),
+                );
+            }
+
+            /// Asserts that a directory addressed without its trailing slash still moves
+            /// as a directory.
+            ///
+            /// A trailing slash is what *marks* a directory address, but it is not the
+            /// only way to name one: on disk the address resolves to a real directory,
+            /// and in memory the keypath beneath it is populated — which is exactly what
+            /// `exists` already answers true for. A move that only honoured the slash
+            /// would disagree with `exists` about what one address names, and with the
+            /// other backend about what the same call does.
+            ///
+            /// The nested spelling has to come from the medium too, so the address it
+            /// lands at is a directory address whichever way the source was written.
+            fn moveRelocatesADirectoryAddressedWithoutASlash(self: Case) !void {
+                var leaf = try self.seed("bare-src/leaf.bin", Self.payload);
+                defer leaf.deinit();
+                var host = try self.seed("bare-dst/keep.bin", "keep");
+                defer host.deinit();
+
+                // No trailing slash on either end: the source names a directory all the
+                // same, and the destination is one because something is already under it.
+                var source = try self.node("bare-src");
+                defer source.deinit();
+                var target = try self.node("bare-dst");
+                defer target.deinit();
+
+                var landed = try self.moveTo(&source, &target);
+                defer landed.deinit();
+
+                var expected = try self.node("bare-dst/bare-src/");
+                defer expected.deinit();
+                try std.testing.expect(landed.eql(&expected));
+
+                var moved = try self.node("bare-dst/bare-src/leaf.bin");
+                defer moved.deinit();
+                const bytes = try self.readAll(&moved);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.read(self.io, &leaf, .all),
+                );
+            }
+
+            /// Asserts that nesting onto a populated directory of the same name fails.
+            ///
+            /// `mv` reports `Directory not empty` here, and `DirectoryNotEmpty` has sat
+            /// in the error set for exactly this since before any operation raised it.
+            fn moveOntoAPopulatedNestTargetIsRefused(self: Case) !void {
+                var mine = try self.seed("busy-src/one.bin", "one");
+                defer mine.deinit();
+                var theirs = try self.seed("busy-dst/busy-src/two.bin", "two");
+                defer theirs.deinit();
+
+                var source = try self.node("busy-src/");
+                defer source.deinit();
+                var target = try self.node("busy-dst/");
+                defer target.deinit();
+
+                try std.testing.expectError(
+                    mod.StorageError.DirectoryNotEmpty,
+                    self.backend.move(self.io, &source, &target),
                 );
             }
 

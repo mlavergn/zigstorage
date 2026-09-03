@@ -42,6 +42,13 @@ public enum StorageError: Error, Sendable, Equatable {
     /// `append` that already landed would append twice.
     case notDurable
 
+    /// A node in the operation has a session open, and the operation cannot wait for
+    /// it. Only `move` reports this: every other overlapping call queues behind the
+    /// session ahead of it, but a session commits by renaming its staged file onto
+    /// the very path being moved, so waiting would commit onto an address the caller
+    /// no longer means.
+    case busy
+
     /// Rebuilds the typed case from the code the C boundary reports.
     ///
     /// Exists so the wrapper reconstructs its own typed error rather than inspecting
@@ -66,6 +73,7 @@ public enum StorageError: Error, Sendable, Equatable {
         case INFERISE_STORAGE_CANCELLED: .cancelled
         case INFERISE_STORAGE_OUT_OF_MEMORY: .outOfMemory
         case INFERISE_STORAGE_NOT_DURABLE: .notDurable
+        case INFERISE_STORAGE_BUSY: .busy
         default: .invalidState
         }
     }

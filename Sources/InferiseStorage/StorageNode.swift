@@ -145,9 +145,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// Streams up to `length` bytes from `offset`.
     ///
     /// The asset is never held whole. The transfer cannot observe a session commit
-    /// half-applied — it yields the contents from before the commit or the ones
-    /// from after it — but on disk it is not isolated from `write`, `append`, or
-    /// `truncate`, which can land partway through.
+    /// half-applied — it yields the contents from before the commit or from after it —
+    /// but on disk it is not isolated from `write`, `append`, or `truncate`, which can
+    /// land partway through.
     /// - Parameters:
     ///   - offset: Byte offset to start at.
     ///   - length: How many bytes to take; `Int64.max` means to the end of the asset.
@@ -158,30 +158,26 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Begins replacing this asset's contents, staged until `save()`.
     ///
-    /// The staged contents start empty: this is a replacement, not an edit of what
-    /// is already there, and the asset need not exist. `write` and `append` build
-    /// the new contents while the session is open, `read` keeps returning the
-    /// previous ones, and `save()` commits — atomically, so a reader sees the old
-    /// contents or the new ones and never a partial asset.
-    ///
-    /// `close()` discards the session, as does releasing the node. Overwriting is
-    /// unconditional: a caller that must not clobber an existing asset checks
-    /// `exists()` first.
+    /// The staged contents start empty: this is a replacement, not an edit of what is
+    /// already there, and the asset need not exist. `write` and `append` build the new
+    /// contents while the session is open, `read` keeps returning the previous ones,
+    /// and `save()` commits atomically, so a reader sees the old contents or the new
+    /// ones and never a partial asset. `close()` discards the session, as does
+    /// releasing the node; overwriting is unconditional, so a caller that must not
+    /// clobber an existing asset checks `exists()` first.
     public func open() async throws(StorageError) {
         try await StorageOperationService.open(self, options: .none)
     }
 
     /// Ends the write session without committing it, leaving the asset untouched.
     ///
-    /// The counterpart to `save()`, and not an error path: closing a session a
-    /// caller decided not to keep is ordinary. Whatever was staged is discarded —
-    /// nothing here can overwrite the asset. Does nothing when no session is open,
-    /// so it is safe to call unconditionally.
-    ///
-    /// Synchronous, and blocks until any operation still running on this node
-    /// finishes, so that it cannot discard the staged contents from under one. Not
-    /// somewhere to call from a thread you need responsive while a large staged
-    /// append is in flight.
+    /// The counterpart to `save()`, and not an error path: closing a session a caller
+    /// decided not to keep is ordinary. Whatever was staged is discarded — nothing here
+    /// can overwrite the asset — and it does nothing when no session is open, so it is
+    /// safe to call unconditionally. Synchronous, and blocks until any operation still
+    /// running on this node finishes, so it cannot discard the staged contents from
+    /// under one: not somewhere to call from a thread you need responsive while a large
+    /// staged append is in flight.
     public func close() {
         StorageOperationService.close(self)
     }
@@ -193,9 +189,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Replaces this asset's whole body with `data`, atomically.
     ///
-    /// A reader sees the previous contents or the new ones and never a partial
-    /// asset. The asset need not already exist, and is left untouched if the
-    /// replacement fails part-way through.
+    /// A reader sees the previous contents or the new ones and never a partial asset.
+    /// The asset need not already exist, and is left untouched if the replacement
+    /// fails part-way through.
     /// - Parameters:
     ///   - data: The bytes to store.
     public func replace(data: Data) async throws(StorageError) {
@@ -236,9 +232,8 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///
     /// The asset must exist and `offset` must be within it: a write never creates, and
     /// one starting past the end throws rather than leaving a sparse hole. Edits in
-    /// place, so it is neither atomic nor durable on its own — another reader can
-    /// observe it part-way, and `save()` is what makes it survive a crash. Inside a
-    /// session opened with `open()` the same call builds the staged contents instead.
+    /// place, so it is neither atomic nor durable on its own, and `save()` is what
+    /// makes it survive a crash. Inside a session the same call stages instead.
     ///
     /// - Parameters:
     ///   - data: The bytes to lay down.
@@ -319,25 +314,39 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.remove(self, options: .none)
     }
 
+    /// Moves this asset to `other`, returning a node at the address it landed at.
+    ///
+    /// `mv`'s rule: a destination that already exists as a directory takes this asset
+    /// inside it, anything else is a rename onto it, and which happens is decided from
+    /// the destination's state at the moment of the call. This node is finished on
+    /// success — an address is the identity and cannot follow the asset — and both
+    /// nodes must name the same scheme. Atomic wherever the medium allows, never
+    /// durable, and `busy` when either node has a session open: a session commits by
+    /// renaming onto the very path being moved.
+    /// - Parameter other: Where to move the asset; a directory address takes it inside.
+    /// - Returns: A node at the address the asset landed at.
+    public func move(to other: StorageNode) async throws(StorageError) -> StorageNode {
+        let landed = try await StorageOperationService.move(self, destination: other, options: .none)
+        guard let address = URL(string: landed) else { throw StorageError.invalidURL }
+        return try StorageNode(address)
+    }
+
     /// Commits a staged replacement, or makes this asset durable when none is staged.
     ///
     /// With a session open this is the commit point: the staged contents are made
     /// durable and swapped in atomically, so a reader sees the previous contents or
-    /// the new ones and never a partial asset. The session ends either way.
-    ///
+    /// the new ones and never a partial asset, and the session ends either way.
     /// With no session open it makes writes that already landed durable — how
-    /// `write`, `append`, and `truncate` are made to survive a crash — and batching
-    /// several under one call pays a single device round trip. `memory://` and
-    /// `bundle://` succeed without doing anything, since neither can hold a pending
-    /// write.
+    /// `write`, `append`, and `truncate` survive a crash — so batching several under
+    /// one call pays a single device round trip. `memory://` and `bundle://` succeed
+    /// without acting, since neither can hold a pending write.
     public func save() async throws(StorageError) {
         try await StorageOperationService.save(self, options: .none)
     }
 
     /// Reports whether anything exists at this address.
     ///
-    /// Presence without moving bytes. A zero-length asset exists, so use `isEmpty()`
-    /// to ask whether there is anything to read.
+    /// Presence without moving bytes; `isEmpty()` asks if there is anything to read.
     /// - Returns: Whether anything exists at the address.
     public func exists() async throws(StorageError) -> Bool {
         try await StorageOperationService.exists(self, options: .none)
@@ -345,13 +354,11 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Reports whether the asset is present but holds no bytes.
     ///
-    /// The question `exists()` cannot answer: a zero-length asset exists, so a
-    /// caller deciding whether there is anything to read needs this rather than
-    /// that. Throws `.notFound` when nothing is there, which keeps "absent" and
-    /// "empty" distinct instead of collapsing both to true.
-    ///
-    /// Populates this instance's attributes on the way, since the size is what
-    /// answers the question.
+    /// The question `exists()` cannot answer: a zero-length asset exists, so a caller
+    /// deciding whether there is anything to read needs this rather than that. Throws
+    /// `.notFound` when nothing is there, keeping "absent" and "empty" distinct rather
+    /// than collapsing both to true. Populates this instance's attributes on the way,
+    /// since the size is what answers the question.
     /// - Returns: Whether the asset is present and zero-length.
     public func isEmpty() async throws(StorageError) -> Bool {
         try await StorageOperationService.isEmpty(self, options: .none)
@@ -359,10 +366,9 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Copies a borrowed string out of the core.
     ///
-    /// Every address accessor returns a pointer into the node, valid until the node
-    /// is freed; this copies at each call rather than caching, because a cache is
-    /// exactly the Swift-side state this type is meant not to hold.
-    ///
+    /// Every address accessor returns a pointer into the node, valid until the node is
+    /// freed; this copies at each call rather than caching, because a cache is exactly
+    /// the Swift-side state this type is meant not to hold.
     /// - Parameters:
     ///   - accessor: The C entry point to read from.
     ///   - handle: The node to read.
@@ -378,8 +384,8 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Copies the core's current attribute view onto this instance.
     ///
-    /// The attributes live on the Zig node; this is what makes them visible on the
-    /// Swift one after an operation that populates them.
+    /// The attributes live on the Zig node; this makes them visible on the Swift one
+    /// after an operation that populates them.
     func reloadAttributes() {
         var attributes: inferise_storage_attributes = inferise_storage_attributes()
         guard inferise_storage_node_attributes(self.handle, &attributes) == INFERISE_STORAGE_OK else { return }

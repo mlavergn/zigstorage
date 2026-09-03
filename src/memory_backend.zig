@@ -44,6 +44,26 @@ const MemoryEntry = struct {
     }
 };
 
+/// One entry's new identity while a directory move is being applied.
+///
+/// Collected in full before the map is touched, because the rewrite has to be
+/// atomic: every fallible step happens while building this list, so applying it
+/// cannot fail part-way and leave a tree half under each address.
+const MovedKey = struct {
+    /// The key the entry is stored under now, borrowed from the map.
+    from: []const u8,
+    /// The key it moves to, drawn from the store allocator and handed to the map.
+    to: []const u8,
+    /// The decoded path behind `to`, drawn from the store allocator.
+    path: []const u8,
+    /// The entry's new tag, drawn from the store allocator.
+    ///
+    /// Allocated during collection rather than while applying, because applying
+    /// must not be able to fail — an entry left without a tag it could allocate
+    /// would be an entry the rewrite could not finish.
+    etag: []const u8,
+};
+
 /// The `memory://` backend: a map of URL to bytes under a reader-writer lock.
 ///
 /// Virtual and S3-like rather than disk-like — directories are implicit prefixes,
@@ -482,6 +502,99 @@ pub const MemoryBackend = struct {
         entry.deinit(Self.store_allocator);
     }
 
+    /// Moves the asset to `dest`, returning the address it landed at.
+    ///
+    /// `mv`'s rule, in the terms this backend has. There is no directory object to
+    /// stat, so a destination *is* a directory exactly when the keypath beneath it
+    /// is populated — and then the source nests inside it under its own name.
+    /// Anything else is a rename onto the destination itself.
+    ///
+    /// **The path components are a keypath.** The store is one flat map, but an
+    /// address names a hierarchy, and a move only lands where that hierarchy already
+    /// reaches: a destination whose parent keypath holds nothing is `NotFound`, as
+    /// it would be on disk. This is the one place `move` is stricter than
+    /// `open`/`append`/`save`, which still create at a fresh keypath.
+    ///
+    /// Atomic, including for a directory: the whole prefix rewrite happens under one
+    /// hold of the write lock, so no reader sees a tree half under each address. The
+    /// price is that every `memory://` operation in the process waits for it, for
+    /// time proportional to the number of keys beneath the prefix — the same bargain
+    /// the lock already makes, over a longer operation than usual.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory to move.
+    /// - `dest`: Where to move it; a populated keypath takes it inside.
+    /// - Returns: The canonical address the asset landed at, owned by the caller.
+    pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
+        if (dest.scheme() != .memory) return mod.StorageError.InvalidUrl;
+
+        // Read before the lock. The clock dispatches through the `Io` vtable like
+        // every other operation, and nothing here may hold the lock across one.
+        const now = Self.nowNanoseconds(io);
+
+        const dest_prefix = try self.directoryPrefix(dest);
+        defer self.allocator.free(dest_prefix);
+
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
+
+        const nests = Self.hasPrefixLocked(dest_prefix);
+
+        // An address can name a directory without the trailing slash that marks one,
+        // and `exists` already answers for that shape by scanning the keypath — so a
+        // move has to as well, or the two disagree about what the same address names.
+        // Ordered so the scan only follows a miss: an asset stored at the exact key
+        // wins, which is a state a filesystem could not have produced but this store
+        // can.
+        const source_is_directory = node.isDirectory() or blk: {
+            if (Self.cache.contains(node.urlString())) break :blk false;
+            const prefix = try self.directoryPrefix(node);
+            defer self.allocator.free(prefix);
+            break :blk Self.hasPrefixLocked(prefix);
+        };
+
+        const name = std.fs.path.basenamePosix(node.path());
+
+        const target_url = if (nests)
+            try mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, source_is_directory)
+        else
+            self.allocator.dupe(u8, dest.urlString()) catch return mod.StorageError.OutOfMemory;
+        errdefer self.allocator.free(target_url);
+
+        const target_path = if (nests)
+            try self.childPath(dest.path(), name, source_is_directory)
+        else
+            self.allocator.dupe(u8, dest.path()) catch return mod.StorageError.OutOfMemory;
+        defer self.allocator.free(target_path);
+
+        // Moving onto the asset it already names does nothing, which is what
+        // `rename(2)` answers — and what stops a replace-then-delete deleting
+        // exactly what it just wrote.
+        if (std.mem.eql(u8, target_url, node.urlString())) return target_url;
+
+        // A destination spelled as a directory that does not exist is `mv f.txt d/`
+        // with `d` absent, which is an error there and a `rename(2)` failure on disk.
+        // Without this the store would take the asset under a key that *is* a
+        // directory address — `isDirectory` true, so every byte operation on it
+        // refused — leaving it written and unreachable. A directory source is the
+        // other half of `mv`'s rule and renames onto that name instead.
+        if (dest.isDirectory() and !nests and !source_is_directory) {
+            log.debug("{s}:{d} :: destination directory absent [{s}]", .{
+                @src().file, @src().line, dest.urlString(),
+            });
+            return mod.StorageError.NotFound;
+        }
+
+        try Self.requireParentLocked(target_path);
+
+        if (source_is_directory) {
+            try self.moveTreeLocked(now, node, target_url, target_path);
+        } else {
+            try Self.moveEntryLocked(now, node.urlString(), target_url, target_path);
+        }
+        return target_url;
+    }
+
     /// Reports whether an asset or an implicit-prefix directory exists at the address.
     ///
     /// Directories are prefixes rather than entries here, so one exists exactly
@@ -652,6 +765,175 @@ pub const MemoryBackend = struct {
             if (std.mem.startsWith(u8, entry.path, prefix)) return true;
         }
         return false;
+    }
+
+    /// Builds the decoded path of `name` inside the directory path `base`.
+    ///
+    /// The path counterpart of `NodeUrl.childUrl`: an entry keeps its decoded path
+    /// alongside its key so enumeration can prefix-match without reparsing, so a
+    /// move has to produce both spellings of where it landed.
+    ///
+    /// - `base`: The directory's decoded path, with or without its trailing slash.
+    /// - `name`: The child's decoded name.
+    /// - `is_directory`: Whether the child is itself a directory, which decides the
+    ///   trailing slash that makes one addressable.
+    /// - Returns: The child's decoded path, owned by the caller.
+    fn childPath(
+        self: *Self,
+        base: []const u8,
+        name: []const u8,
+        is_directory: bool,
+    ) mod.StorageError![]const u8 {
+        const trimmed = std.mem.trimEnd(u8, base, "/");
+        const tail: []const u8 = if (is_directory) "/" else "";
+        if (trimmed.len == 0) {
+            return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ name, tail });
+        }
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}{s}", .{ trimmed, name, tail });
+    }
+
+    /// Fails unless the keypath above `path` is populated.
+    ///
+    /// A path component names a level of a hierarchy even though the store is flat,
+    /// and a move lands only where that hierarchy already reaches — the same rule
+    /// `mv` applies, expressed with the only evidence this backend has for a
+    /// directory existing. A target at the root has no parent to require. Must be
+    /// called with the lock held.
+    ///
+    /// - `path`: The decoded path the move would land at.
+    fn requireParentLocked(path: []const u8) mod.StorageError!void {
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        const cut = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return;
+        const parent = trimmed[0 .. cut + 1];
+        if (!Self.hasPrefixLocked(parent)) {
+            log.debug("{s}:{d} :: destination keypath absent [{s}]", .{ @src().file, @src().line, parent });
+            return mod.StorageError.NotFound;
+        }
+    }
+
+    /// Re-keys one stored asset, restamping it as the mutation it is.
+    ///
+    /// Every fallible step runs before the map is touched, so the sequence that
+    /// actually moves the entry cannot fail part-way and lose it — the same ordering
+    /// rule `insert` follows, for the same reason. Must be called with the write
+    /// lock held.
+    ///
+    /// - `now`: Wall-clock nanoseconds; restamps the entry and becomes its etag.
+    /// - `source_key`: The key the asset is stored under.
+    /// - `target_key`: The key it moves to.
+    /// - `target_path`: The decoded path behind `target_key`.
+    fn moveEntryLocked(
+        now: i96,
+        source_key: []const u8,
+        target_key: []const u8,
+        target_path: []const u8,
+    ) mod.StorageError!void {
+        if (!Self.cache.contains(source_key)) return mod.StorageError.NotFound;
+
+        const path = try Self.store_allocator.dupe(u8, target_path);
+        errdefer Self.store_allocator.free(path);
+        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        errdefer Self.store_allocator.free(etag);
+        const key = try Self.store_allocator.dupe(u8, target_key);
+        errdefer Self.store_allocator.free(key);
+        try Self.cache.ensureUnusedCapacity(Self.store_allocator, 1);
+
+        // Nothing below can fail.
+        const removed = Self.cache.fetchRemove(source_key).?;
+        Self.store_allocator.free(removed.key);
+        var entry = removed.value;
+        Self.store_allocator.free(entry.path);
+        Self.store_allocator.free(entry.etag);
+        entry.path = path;
+        entry.etag = etag;
+        entry.modified = Self.toSeconds(now);
+
+        // A rename replaces whatever was there, so the previous occupant goes.
+        if (Self.cache.fetchRemove(target_key)) |previous| {
+            Self.store_allocator.free(previous.key);
+            var displaced = previous.value;
+            displaced.deinit(Self.store_allocator);
+        }
+        Self.cache.putAssumeCapacity(key, entry);
+    }
+
+    /// Re-keys every asset beneath a prefix, as one indivisible step.
+    ///
+    /// The whole rewrite is prepared before anything is applied, so a failure part
+    /// of the way through cannot leave a tree split across two addresses. Must be
+    /// called with the write lock held.
+    ///
+    /// - `now`: Wall-clock nanoseconds; restamps each entry and becomes its etag.
+    /// - `node`: The directory being moved.
+    /// - `target_url`: The address the directory lands at.
+    /// - `target_path`: The decoded path behind `target_url`.
+    fn moveTreeLocked(
+        self: *Self,
+        now: i96,
+        node: *mod.Node,
+        target_url: []const u8,
+        target_path: []const u8,
+    ) mod.StorageError!void {
+        const source_prefix = try self.directoryPrefix(node);
+        defer self.allocator.free(source_prefix);
+
+        const target_prefix = if (std.mem.endsWith(u8, target_path, "/"))
+            try self.allocator.dupe(u8, target_path)
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}/", .{target_path});
+        defer self.allocator.free(target_prefix);
+
+        // Replacing a populated directory is `DirNotEmpty` on a real filesystem,
+        // and `DirectoryNotEmpty` has sat in the error set for exactly this since
+        // before any operation raised it.
+        if (Self.hasPrefixLocked(target_prefix)) return mod.StorageError.DirectoryNotEmpty;
+
+        var moved: std.ArrayList(MovedKey) = .empty;
+        defer moved.deinit(self.allocator);
+        errdefer for (moved.items) |item| {
+            Self.store_allocator.free(item.to);
+            Self.store_allocator.free(item.path);
+            Self.store_allocator.free(item.etag);
+        };
+
+        // Collected before anything is mutated: the map cannot be rewritten while
+        // it is being walked.
+        var entries = Self.cache.iterator();
+        while (entries.next()) |item| {
+            const path = item.value_ptr.path;
+            if (!std.mem.startsWith(u8, path, source_prefix)) continue;
+            const suffix = path[source_prefix.len..];
+
+            const to = try mod.NodeUrl.childUrl(Self.store_allocator, target_url, suffix, false);
+            errdefer Self.store_allocator.free(to);
+            const rebased = try std.fmt.allocPrint(Self.store_allocator, "{s}{s}", .{ target_prefix, suffix });
+            errdefer Self.store_allocator.free(rebased);
+            const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+            errdefer Self.store_allocator.free(etag);
+            try moved.append(self.allocator, .{
+                .from = item.key_ptr.*,
+                .to = to,
+                .path = rebased,
+                .etag = etag,
+            });
+        }
+
+        if (moved.items.len == 0) return mod.StorageError.NotFound;
+        try Self.cache.ensureUnusedCapacity(Self.store_allocator, @intCast(moved.items.len));
+
+        // Nothing below can fail, which is what makes the rewrite indivisible.
+        const stamp = Self.toSeconds(now);
+        for (moved.items) |item| {
+            const removed = Self.cache.fetchRemove(item.from).?;
+            Self.store_allocator.free(removed.key);
+            var entry = removed.value;
+            Self.store_allocator.free(entry.path);
+            Self.store_allocator.free(entry.etag);
+            entry.path = item.path;
+            entry.etag = item.etag;
+            entry.modified = stamp;
+            Self.cache.putAssumeCapacity(item.to, entry);
+        }
     }
 
     /// Reads the current wall-clock time, unrounded.

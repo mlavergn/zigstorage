@@ -199,6 +199,23 @@ pub const Server = struct {
             };
         }
 
+        if (Self.suffixOf(path, "/api/move/")) |key| {
+            if (key.len == 0) return Self.fail(request, .bad_request, "a move needs a key");
+            if (method != .PUT and method != .POST) {
+                return Self.fail(request, .method_not_allowed, "a move takes PUT or POST");
+            }
+            // Copied before the body is read: the head's slices point into a buffer
+            // the body reader reuses.
+            const owned_key = try self.allocator.dupe(u8, key);
+            defer self.allocator.free(owned_key);
+
+            const body = try self.readBody(request);
+            defer self.allocator.free(body);
+            const destination = std.mem.trim(u8, body, " \t\r\n");
+            if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
+            return self.answer(request, self.handler.move(owned_key, destination));
+        }
+
         if (std.mem.eql(u8, path, "/api/store")) {
             if (method != .GET) return Self.fail(request, .method_not_allowed, "the store takes GET");
             return self.answer(request, self.handler.storeLoad());
@@ -236,6 +253,24 @@ pub const Server = struct {
         if (std.mem.eql(u8, path, "/api/disk/files")) {
             if (method != .GET) return Self.fail(request, .method_not_allowed, "listing takes GET");
             return self.answer(request, self.handler.diskList());
+        }
+
+        if (Self.suffixOf(path, "/api/disk/move/")) |raw| {
+            if (raw.len == 0) return Self.fail(request, .bad_request, "a move needs a key");
+            const key = Self.decode(&decoded, raw) orelse {
+                return Self.fail(request, .bad_request, "the key is not valid percent-encoding");
+            };
+            if (method != .PUT and method != .POST) {
+                return Self.fail(request, .method_not_allowed, "a move takes PUT or POST");
+            }
+            const owned_key = try self.allocator.dupe(u8, key);
+            defer self.allocator.free(owned_key);
+
+            const body = try self.readBody(request);
+            defer self.allocator.free(body);
+            const destination = std.mem.trim(u8, body, " \t\r\n");
+            if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
+            return self.answer(request, self.handler.diskMove(owned_key, destination));
         }
 
         if (Self.suffixOf(path, "/api/disk/files/")) |raw| {

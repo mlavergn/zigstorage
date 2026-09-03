@@ -71,7 +71,14 @@ typedef enum {
      * Flushing in-place mutations means they have already landed and are visible;
      * only their durability is unknown, so retrying them would apply them twice.
      */
-    INFERISE_STORAGE_NOT_DURABLE = 13
+    INFERISE_STORAGE_NOT_DURABLE = 13,
+    /*
+     * A node in the operation has a session open. Only inferise_storage_move
+     * reports this: every other operation waits for the session ahead of it, but a
+     * session commit renames a staged file onto the very path being moved, so
+     * waiting would commit onto an address the caller no longer means.
+     */
+    INFERISE_STORAGE_BUSY = 14
 } inferise_storage_error;
 
 /* -------------------------------------------------------------------------- */
@@ -792,6 +799,55 @@ inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
                                                const inferise_storage_options *options,
                                                void *context,
                                                inferise_storage_completion completion);
+
+/*
+ * Moves an asset to another address, reporting where it landed.
+ *
+ * mv's rule: a destination that already exists *as a directory* takes the asset
+ * inside it, and anything else is a rename onto the destination itself. Which of
+ * the two happens is decided from the destination's state at the moment of the
+ * call, so two addresses alone do not determine it.
+ *
+ * The address it landed at arrives in the result's `bytes`/`length` and must be
+ * released with inferise_storage_free. A caller wanting a handle for it passes that
+ * text to inferise_storage_node_create.
+ *
+ * Both handles must stay valid until the completion fires, and both must name the
+ * same scheme — moving between two of them is a copy the caller writes. `node` is
+ * finished on success: an address is the identity and cannot follow the asset, so
+ * operations on it report NOT_FOUND afterwards.
+ *
+ * Atomic wherever the medium allows: one rename(2) on file:// and container://, one
+ * hold of the store lock on memory://. Across a mount boundary rename cannot work
+ * at all, and the copy that replaces it is not atomic with the delete that follows;
+ * a directory has no such fallback and reports UNSUPPORTED. http:// is a PUT and
+ * then a DELETE, so it is never atomic there — when the PUT lands and the DELETE
+ * does not, the DELETE's error is reported even though the destination now holds
+ * the bytes, and only removing the source is safe to repeat. bundle:// reports
+ * UNSUPPORTED, being read-only.
+ *
+ * Reports BUSY when either node has a session open. Every other operation waits for
+ * the session ahead of it; this one cannot, because a session commits by renaming
+ * onto the very path being moved.
+ *
+ * The modification time is touched on success, so a move registers as a mutation —
+ * deliberately unlike mv, which preserves it. Never durable, for the same reason
+ * remove is not.
+ *
+ * The one `options` given governs the whole move rather than one of its requests.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `destination`: Where to move the asset; a directory address takes it inside.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_move(inferise_storage_node *node,
+                                             inferise_storage_node *destination,
+                                             const inferise_storage_options *options,
+                                             void *context,
+                                             inferise_storage_completion completion);
 
 /*
  * Reports whether anything exists at the address.

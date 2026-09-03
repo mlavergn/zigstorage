@@ -49,9 +49,11 @@
 <h2>Assets — create, read, update, delete, list</h2>
 <div class="row">
   <input id="key" placeholder="key, e.g. notes.txt" value="notes.txt">
+  <input id="dest" placeholder="move to, e.g. archive/notes.txt" value="archive/notes.txt">
   <button onclick="save()">Save</button>
   <button onclick="load()">Read</button>
   <button onclick="remove()">Delete</button>
+  <button onclick="move()">Move</button>
   <button onclick="list()">Refresh list</button>
 </div>
 <textarea id="body" placeholder="asset contents">hello from the demo</textarea>
@@ -99,9 +101,11 @@
 <fieldset id="diskPanel" disabled>
   <div class="row">
     <input id="dkey" placeholder="path, e.g. README.md — writes go under zigstorage-demo/">
+    <input id="ddest" placeholder="move to — both ends stay under zigstorage-demo/">
     <button onclick="diskRead()">Read</button>
     <button onclick="diskSave()">Write</button>
-    <button onclick="diskRemove()">Delete</button>
+      <button onclick="diskRemove()">Delete</button>
+    <button onclick="diskMove()">Move</button>
     <button onclick="diskList()">Refresh list</button>
   </div>
   <textarea id="dbody" placeholder="file contents"></textarea>
@@ -156,6 +160,12 @@ const load = () => guard(
 const remove = () => guard(
   () => call("DELETE", `/api/assets/${keyOf("key")}`),
   () => { list(); return `deleted ${$("key").value}`; });
+
+// The address it lands at comes back from the server rather than being guessed:
+// a destination that is already a populated keypath takes the asset inside it.
+const move = () => guard(
+  () => call("PUT", `/api/move/${keyOf("key")}`, $("dest").value, "text/plain"),
+  (text) => { list(); return `moved to ${JSON.parse(text).url}`; });
 
 const storeSet = () => guard(
   () => call("PUT", `/api/store/${keyOf("skey")}`, $("svalue").value, "application/json"),
@@ -213,6 +223,11 @@ const diskSave = () => guard(
 const diskRemove = () => guard(
   () => call("DELETE", `/api/disk/files/${diskKey()}`),
   () => { diskList(); return `deleted ${$("dkey").value}`; });
+
+// Both ends are confined to the writable root, because a move deletes its source.
+const diskMove = () => guard(
+  () => call("PUT", `/api/disk/move/${diskKey()}`, $("ddest").value, "text/plain"),
+  (text) => { diskList(); return `moved to ${JSON.parse(text).url}`; });
 
 async function diskList() {
   const rows = $("drows");

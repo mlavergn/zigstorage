@@ -96,6 +96,28 @@ pub fn main(init: std.process.Init) !void {
     try out.print("  type     {s}\n", .{node.content_type.?});
     try out.print("  etag     {s}\n\n", .{node.etag.?});
 
+    // A move is one `rename(2)` on this backend: the bytes never move, and the
+    // address the asset lands at comes back rather than being guessed. The
+    // destination here is a directory, so `mv`'s rule takes the asset inside it
+    // under its own name — and the directory has to exist first, because a move
+    // will not build one where a session would.
+    const index_url = try std.fmt.allocPrint(alloc, "file://{s}/archive/index.txt", .{directory_path});
+    defer alloc.free(index_url);
+    var index_note = try mod.Node.init(alloc, io, init.minimal.environ, index_url);
+    defer index_note.deinit();
+    try index_note.open();
+    try index_note.append("archived assets\n");
+    try index_note.save();
+
+    const archive_url = try std.fmt.allocPrint(alloc, "file://{s}/archive/", .{directory_path});
+    defer alloc.free(archive_url);
+    var archive = try mod.Node.init(alloc, io, init.minimal.environ, archive_url);
+    defer archive.deinit();
+
+    var moved = try node.moveTo(&archive);
+    defer moved.deinit();
+    try out.print("moved   {s}\n     -> {s}\n\n", .{ node.urlString(), moved.urlString() });
+
     const directory_url = try std.fmt.allocPrint(alloc, "file://{s}/", .{directory_path});
     defer alloc.free(directory_url);
     var directory = try mod.Node.init(alloc, io, init.minimal.environ, directory_url);

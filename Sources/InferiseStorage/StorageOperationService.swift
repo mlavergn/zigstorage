@@ -121,6 +121,29 @@ enum StorageOperationService {
         }
     }
 
+    /// Moves the asset to another address, reporting where it landed.
+    ///
+    /// `mv`'s rule: a destination that already exists as a directory takes the asset
+    /// inside it, and anything else is a rename onto the destination itself. The
+    /// address it landed at comes back as text, because the core answers with an
+    /// address rather than a handle.
+    /// - Parameters:
+    ///   - node: The asset to move.
+    ///   - destination: Where to move it; a directory address takes it inside.
+    ///   - options: Per-call configuration, governing the whole move.
+    /// - Returns: The canonical address the asset landed at.
+    static func move(_ node: StorageNode, destination: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> String {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_move(node.handle, destination.handle, optionsPointer, context, completion)
+            }
+        }
+        guard let data = outcome.data, let text = String(data: data, encoding: .utf8) else {
+            throw StorageError.permanent
+        }
+        return text
+    }
+
     /// Commits a staged replacement, or makes the asset durable when none is staged.
     ///
     /// Two jobs behind one name because they are the same guarantee at different

@@ -284,6 +284,21 @@ pub const BundleBackend = struct {
         return Self.readOnly("remove");
     }
 
+    /// Refuses to move a bundled resource.
+    ///
+    /// A bundle ships with the application and is read-only, so relocating one of
+    /// its resources is not a thing the medium can do — the same answer every other
+    /// mutation gets here.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The resource that would move.
+    /// - `dest`: Where it would move to.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
+        _ = .{ self, io, node, dest };
+        return Self.readOnly("move");
+    }
+
     /// Succeeds without acting: a bundle can hold nothing to commit.
     ///
     /// On the same terms as `memory://` — a bundle is immutable at runtime, so no
@@ -665,6 +680,7 @@ test "bundle backend rejects every mutation" {
     try std.testing.expectError(mod.StorageError.Unsupported, backend.append(io, &node, "x"));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.move(io, &node, &node));
 }
 
 test "bundle backend rejects an unknown bundle identifier" {

@@ -202,6 +202,44 @@ struct StorageBoundaryTests {
             #expect(total == 276)
         }
     }
+
+    /// Verifies that a move crosses the boundary and answers with the address the
+    /// asset landed at — the one result the C surface cannot hand back as a handle,
+    /// so it travels as text and Swift rebuilds the node from it.
+    @Test("a move reports the address it landed at")
+    func moveReportsWhereItLanded() async throws {
+        let prefix: String = "memory:///swift-tests/\(UUID().uuidString)"
+        let source: StorageNode = try StorageNode(#require(URL(string: "\(prefix)/from.bin")))
+        let target: StorageNode = try StorageNode(#require(URL(string: "\(prefix)/to.bin")))
+        let payload: Data = Data("relocated".utf8)
+        try await source.replace(data: payload)
+
+        let landed: StorageNode = try await source.move(to: target)
+        #expect(landed.url == target.url)
+
+        let read: Data = try await landed.read()
+        #expect(read == payload)
+
+        // The source node is finished: an address is the identity, so it cannot
+        // follow the asset.
+        let stillThere: Bool = try await source.exists()
+        #expect(!stillThere)
+    }
+
+    /// Verifies that a move is refused while a session is open, rather than queued
+    /// behind it — the one place this library reports contention instead of
+    /// absorbing it.
+    @Test("a move is refused while a session is open")
+    func moveIsRefusedDuringASession() async throws {
+        let prefix: String = "memory:///swift-tests/\(UUID().uuidString)"
+        let source: StorageNode = try StorageNode(#require(URL(string: "\(prefix)/busy.bin")))
+        let target: StorageNode = try StorageNode(#require(URL(string: "\(prefix)/busy-target.bin")))
+        try await source.replace(data: Data("staged".utf8))
+
+        try await source.open()
+        await #expect(throws: StorageError.busy) { try await source.move(to: target) }
+        source.close()
+    }
 }
 
 /// Tests for the APIs added after the first pass: caller-set content types, the

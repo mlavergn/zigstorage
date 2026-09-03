@@ -62,6 +62,22 @@ pub const StorageError = error{
     /// hint, and treating it as one is how a caller corrupts an asset that was
     /// merely at risk.
     NotDurable,
+
+    /// A node in the operation has a session open, and the operation cannot wait
+    /// for it.
+    ///
+    /// The one place this library reports contention rather than absorbing it.
+    /// Overlapping calls on one node block, because waiting turns a race into a
+    /// queue and the caller gets the result they asked for either way — but `move`
+    /// cannot: a session's commit renames a staged file onto the very path being
+    /// moved, so waiting would resolve into a commit onto an address the caller no
+    /// longer means. Waiting there produces a wrong result rather than a slow
+    /// correct one.
+    ///
+    /// The guarantee reaches exactly as far as the nodes handed to the operation.
+    /// Sessions live on nodes rather than in a registry, so a session held by some
+    /// other node at the same address cannot be seen and is not covered.
+    Busy,
 };
 
 // -----------------------------------------------------------------------------
@@ -70,7 +86,7 @@ pub const StorageError = error{
 test "storage error set is closed and distinct" {
     const mod = @import("module.zig");
     const fields = @typeInfo(mod.StorageError).error_set.?;
-    try std.testing.expectEqual(12, fields.len);
+    try std.testing.expectEqual(13, fields.len);
 }
 
 test "storage errors are comparable" {

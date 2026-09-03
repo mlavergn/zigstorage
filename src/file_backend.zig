@@ -52,6 +52,18 @@ const StagedWrite = struct {
     length: u64 = 0,
 };
 
+/// Where a move resolved to: the address it lands at and the path behind it.
+///
+/// The two are carried together because a nesting move produces an address neither
+/// the source nor the destination names, so the URL cannot be recovered from the
+/// path afterwards — a filesystem name is arbitrary bytes and a URL is not.
+const ResolvedTarget = struct {
+    /// Canonical address the asset lands at, owned by the caller.
+    url: []u8,
+    /// Filesystem path behind that address, owned by the caller.
+    path: []const u8,
+};
+
 /// The `file://` backend: the real filesystem, addressed directly or confined.
 ///
 /// What a caller reaches for when the asset is an ordinary file and the address is
@@ -566,6 +578,98 @@ pub const FileBackend = struct {
         std.Io.Dir.deleteFileAbsolute(io, path) catch |err| return Self.mapError(err);
     }
 
+    /// Moves the asset to `dest`, returning the address it landed at.
+    ///
+    /// `mv`'s rule: a destination that already exists **as a directory** takes the
+    /// source inside it, and anything else is a rename onto the destination itself.
+    /// Which of the two happens is decided from the destination's state at the
+    /// moment of the call, so it is not something a caller can guarantee from the
+    /// two addresses alone — the destination can be created or removed between the
+    /// stat and the rename.
+    ///
+    /// Same-device, this is one `rename(2)`: the inode is relinked, so the move is
+    /// atomic and costs nothing whatever the asset's size. Across a mount boundary
+    /// `rename` cannot work at all, and the copy that replaces it stages into a
+    /// sibling temp file and commits by renaming, so the destination is still never
+    /// half-written — but the pair is no longer atomic, and a directory has no such
+    /// fallback at all because removing the source tree is the recursive delete this
+    /// library does not have.
+    ///
+    /// The mtime is touched on success, so a move registers as a mutation and the
+    /// etag moves with it. This diverges from `mv`, which preserves it. A touch that
+    /// fails does not fail the move: the asset has moved, and the timestamp is a
+    /// property of the operation rather than the operation itself.
+    ///
+    /// Not durable, for the same reason `remove` is not: only a parent-directory
+    /// sync would make a rename survive a crash, and that has no spelling here.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to move.
+    /// - `dest`: Where to move it; a directory address takes it inside.
+    /// - Returns: The canonical address the asset landed at, owned by the caller.
+    pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
+        // The destination is resolved through *this* backend too, which is only
+        // correct because the roots have to match.
+        const dest_root = switch (dest.backend) {
+            .file => |backend| backend.root,
+            else => return mod.StorageError.InvalidUrl,
+        };
+        if (!Self.sameRoot(self.root, dest_root)) {
+            log.debug("{s}:{d} :: move between differently rooted backends", .{ @src().file, @src().line });
+            return mod.StorageError.InvalidUrl;
+        }
+
+        const source_path = try self.absolutePath(node);
+        defer self.allocator.free(source_path);
+        const source = try Self.statPath(io, source_path) orelse return mod.StorageError.NotFound;
+
+        // A directory can be addressed without the trailing slash that marks one, and
+        // the stat above already knows which it is — so the nested spelling comes from
+        // what is on disk rather than from how the caller happened to write it.
+        const source_is_directory = node.isDirectory() or source.kind == .directory;
+
+        const target = try self.resolveTarget(io, node, dest, source_is_directory);
+        errdefer self.allocator.free(target.url);
+        defer self.allocator.free(target.path);
+
+        // `rename(2)` treats a move onto the same path as a no-op, and the fallback
+        // paths are not so forgiving — a copy-then-delete would delete exactly what
+        // it had just written. Compared after resolution, because nesting is what
+        // makes two different-looking addresses converge on one asset.
+        if (std.mem.eql(u8, source_path, target.path)) return target.url;
+
+        // `mv` refuses rather than building the tree, and so does this. A session
+        // creates its parents; a move does not, which is the one place the two
+        // disagree.
+        try Self.requireParent(io, target.path);
+
+        if (mod.is_windows) {
+            // Windows cannot replace atomically, exactly as the session commit
+            // cannot. Absence is the normal case; anything else surfaces on the
+            // rename below.
+            std.Io.Dir.deleteFileAbsolute(io, target.path) catch |err| {
+                log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
+            };
+        }
+
+        std.Io.Dir.renameAbsolute(source_path, target.path, io) catch |err| switch (err) {
+            // Not an error the caller should ever see: the two paths simply sit on
+            // different filesystems, which is routine wherever a mount point falls
+            // inside a tree that looks like one.
+            error.CrossDevice => {
+                if (source_is_directory) {
+                    log.debug("{s}:{d} :: cross-device directory move", .{ @src().file, @src().line });
+                    return mod.StorageError.Unsupported;
+                }
+                try self.copyAcrossDevices(io, source_path, target.path);
+            },
+            else => return Self.mapError(err),
+        };
+
+        Self.touch(io, target.path);
+        return target.url;
+    }
+
     /// Reports whether anything exists at the path, file or directory.
     ///
     /// Directories count, unlike in `read`, because the question is presence
@@ -628,6 +732,10 @@ pub const FileBackend = struct {
             error.IsDir, error.NotDir => mod.StorageError.NotADirectory,
             error.PathAlreadyExists => mod.StorageError.AlreadyExists,
             error.DirNotEmpty => mod.StorageError.DirectoryNotEmpty,
+            // Only `move` can raise this, and it handles the case itself; mapping
+            // it here keeps it from reading as an unclassified failure if another
+            // path ever reaches it.
+            error.CrossDevice => mod.StorageError.Unsupported,
             error.OutOfMemory => mod.StorageError.OutOfMemory,
             error.Canceled => mod.StorageError.Cancelled,
             // Retryable: contention, exhaustion, and interruption.
@@ -745,6 +853,207 @@ pub const FileBackend = struct {
                 @src().file, @src().line, parent, err,
             });
             return Self.mapError(err);
+        };
+    }
+
+    /// Reports whether two backends are confined to the same subtree.
+    ///
+    /// A move resolves both addresses through one backend, which is sound only when
+    /// the two agree on what they are rooted at. Two different roots would mean an
+    /// address confined to one being joined onto the other — an escape by
+    /// construction rather than by a `..` segment.
+    ///
+    /// - `left`: One backend's root, or null when it is unconfined.
+    /// - `right`: The other backend's root, or null when it is unconfined.
+    /// - Returns: Whether both address the same subtree.
+    fn sameRoot(left: ?[]const u8, right: ?[]const u8) bool {
+        if (left == null and right == null) return true;
+        const one = left orelse return false;
+        const other = right orelse return false;
+        return std.mem.eql(u8, one, other);
+    }
+
+    /// Decides where a move lands, applying `mv`'s rule.
+    ///
+    /// A destination that stats as a directory takes the source inside it under its
+    /// own name; anything else — absent, or an existing file — is the target itself.
+    /// The stat is what makes this state-decided rather than spelling-decided, and
+    /// the window between it and the rename is why the choice cannot be guaranteed
+    /// from the addresses.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset being moved, whose name is what nests.
+    /// - `dest`: The destination address as the caller spelled it.
+    /// - `source_is_directory`: Whether the source is a directory on the medium,
+    ///   which the caller already knows from its stat and which decides the trailing
+    ///   slash on a nested address.
+    /// - Returns: The resolved target, owned by the caller.
+    fn resolveTarget(
+        self: *Self,
+        io: std.Io,
+        node: *mod.Node,
+        dest: *mod.Node,
+        source_is_directory: bool,
+    ) mod.StorageError!ResolvedTarget {
+        // Resolved through this backend rather than the destination's own, which the
+        // matching-root check in `move` is what makes correct — and it is what puts
+        // the escape check on the destination as well as the source.
+        const dest_path = try self.absolutePath(dest);
+        defer self.allocator.free(dest_path);
+
+        const existing = try Self.statPath(io, dest_path);
+        const nests = if (existing) |stat| stat.kind == .directory else false;
+
+        if (!nests) {
+            const url = self.allocator.dupe(u8, dest.urlString()) catch {
+                return mod.StorageError.OutOfMemory;
+            };
+            errdefer self.allocator.free(url);
+            const path = self.allocator.dupe(u8, dest_path) catch {
+                return mod.StorageError.OutOfMemory;
+            };
+            return .{ .url = url, .path = path };
+        }
+
+        // The source's own name is what it keeps on the way in, which is the whole
+        // of what nesting means. `childUrl` refuses an address that has no name.
+        const name = std.fs.path.basenamePosix(node.path());
+        const url = try mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, source_is_directory);
+        errdefer self.allocator.free(url);
+        const path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
+            std.mem.trimEnd(u8, dest_path, "/"), name,
+        }) catch return mod.StorageError.OutOfMemory;
+        return .{ .url = url, .path = path };
+    }
+
+    /// Fails unless the path's parent directory already exists.
+    ///
+    /// `mv` refuses to move into a directory that is not there rather than building
+    /// it, and so does this — creating the tree would be a directory operation
+    /// arriving through the back door of one that never asked for it.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The path whose parent must exist.
+    fn requireParent(io: std.Io, path: []const u8) mod.StorageError!void {
+        const parent = std.fs.path.dirname(path) orelse return;
+        const stat = try Self.statPath(io, parent) orelse {
+            log.debug("{s}:{d} :: destination parent absent [{s}]", .{ @src().file, @src().line, parent });
+            return mod.StorageError.NotFound;
+        };
+        if (stat.kind != .directory) return mod.StorageError.NotADirectory;
+    }
+
+    /// Moves an asset whose two paths sit on different filesystems.
+    ///
+    /// `rename(2)` relinks an inode, and an inode number means nothing outside its
+    /// own filesystem, so the only way across is to copy the bytes. Staged into a
+    /// sibling temp file and committed by renaming, exactly as a session is, so the
+    /// destination is never half-written — but the source is unlinked afterwards,
+    /// which makes the pair non-atomic in a way a same-device move is not. A failure
+    /// between the two leaves the asset at both addresses rather than at neither,
+    /// which is the safe direction.
+    ///
+    /// One page at a time, so an asset larger than memory still moves. The mode is
+    /// carried across, because a rename would have carried it with the inode and a
+    /// program that loses its execute bit in transit is broken rather than merely
+    /// re-stamped. The timestamps are not: a copy genuinely writes new bytes.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `source_path`: The asset to move.
+    /// - `target_path`: Where it lands.
+    fn copyAcrossDevices(self: *Self, io: std.Io, source_path: []const u8, target_path: []const u8) mod.StorageError!void {
+        var source = std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_only }) catch |err| {
+            return Self.mapError(err);
+        };
+        defer source.close(io);
+
+        // Read from the open handle rather than the path, so the mode carried over is
+        // the one belonging to the bytes being copied.
+        const info = source.stat(io) catch |err| return Self.mapError(err);
+
+        const temp = try self.temporaryPath(io, target_path);
+        defer self.allocator.free(temp);
+
+        // Created with the source's own permissions rather than the default, so the
+        // copy is never briefly more readable than what it holds. `umask` can only
+        // reduce this, which is why the exact mode is still set below.
+        const staged = std.Io.Dir.createFileAbsolute(io, temp, .{
+            .exclusive = true,
+            .permissions = info.permissions,
+        }) catch |err| {
+            return Self.mapError(err);
+        };
+
+        {
+            // Scoped so the copy's failures release the temp file while `commit`,
+            // which closes it itself, owns it afterwards.
+            errdefer {
+                staged.close(io);
+                Self.discardTemp(io, temp);
+            }
+
+            var buffer: [Self.stream_chunk]u8 = undefined;
+            var offset: u64 = 0;
+            while (true) {
+                const count = source.readPositionalAll(io, &buffer, offset) catch |err| {
+                    return Self.mapError(err);
+                };
+                if (count == 0) break;
+                staged.writePositionalAll(io, buffer[0..count], offset) catch |err| {
+                    return Self.mapError(err);
+                };
+                offset += count;
+            }
+
+            // A rename carries the mode with the inode; a copy would otherwise leave
+            // the destination with whatever the umask gives, silently stripping the
+            // execute bit off a program. Set before the commit, so a failure here
+            // discards the temp file and leaves the source untouched rather than
+            // publishing something with the wrong permissions.
+            staged.setPermissions(io, info.permissions) catch |err| return Self.mapError(err);
+        }
+
+        Self.commit(io, .{
+            .temp_path = temp,
+            .dest_path = target_path,
+            .file = staged,
+            .io = io,
+        }) catch |err| {
+            Self.discardTemp(io, temp);
+            return err;
+        };
+
+        // Only once the destination is committed, so the failure that leaves two
+        // copies is preferred to the one that leaves none.
+        std.Io.Dir.deleteFileAbsolute(io, source_path) catch |err| return Self.mapError(err);
+    }
+
+    /// Sets the moved asset's modification time to now, best effort.
+    ///
+    /// A move is a mutation, and `file://` synthesises its etag from size and mtime
+    /// — so without this a same-device move would leave the etag identical and a
+    /// caller watching for change would miss it. Deliberately unlike `mv`, which
+    /// preserves the timestamp.
+    ///
+    /// Cannot fail the move: the asset is already at the destination, so reporting
+    /// an error here would say the move failed when it did not, and a retry would
+    /// move something that has already moved.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// A directory is touched itself and never recursively: its own mtime genuinely
+    /// changed, because it was relinked, while nothing beneath it moved relative to
+    /// it and claiming otherwise would be a lie about every entry.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The path that moved.
+    fn touch(io: std.Io, path: []const u8) void {
+        std.Io.Dir.cwd().setTimestamps(io, path, .{
+            .access_timestamp = .now,
+            .modify_timestamp = .now,
+        }) catch |err| {
+            log.debug("{s}:{d} :: mtime not touched [{s}] [{t}]", .{
+                @src().file, @src().line, path, err,
+            });
         };
     }
 
@@ -1323,4 +1632,79 @@ test "file backend streams a large asset in chunks" {
     defer sink.deinit();
     try backend.streamTo(io, &node, &sink.writer, .all);
     try std.testing.expectEqual(payload.len, sink.written().len);
+}
+
+test "a move from a rooted backend keeps the root on the node it returns" {
+    // A rooted backend resolves beneath its root, so the root never appears in the
+    // URL — and a node built from that address alone would resolve it against the
+    // whole filesystem. Without the confinement carrying over, the handle a move
+    // hands back addresses somewhere its source could not.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "root-move");
+    defer temp.deinit();
+
+    var source = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///from.bin");
+    defer source.deinit();
+    try source.backend.file.setRoot(temp.path);
+    try source.open();
+    try source.append("confined");
+    try source.save();
+
+    var dest = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///to.bin");
+    defer dest.deinit();
+    try dest.backend.file.setRoot(temp.path);
+
+    var landed = try source.moveTo(&dest);
+    defer landed.deinit();
+
+    const bytes = try landed.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("confined", bytes);
+}
+
+test "the cross-device fallback copies the bytes and the mode, then drops the source" {
+    // `EXDEV` needs a second mounted filesystem to provoke, which no unit test can
+    // conjure — so the fallback is exercised directly. That covers everything the
+    // suite otherwise cannot reach except the routing itself.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "cross-device");
+    defer temp.deinit();
+
+    const source_path = try std.fmt.allocPrint(allocator, "{s}/program.bin", .{temp.path});
+    defer allocator.free(source_path);
+    const target_path = try std.fmt.allocPrint(allocator, "{s}/relocated.bin", .{temp.path});
+    defer allocator.free(target_path);
+
+    const payload = "across the boundary";
+    {
+        const file = try std.Io.Dir.createFileAbsolute(io, source_path, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, payload, 0);
+        // Something other than what a fresh create would give, or the assertion
+        // below could pass without the mode having been carried at all.
+        try file.setPermissions(io, .executable_file);
+    }
+    const before = try mod.FileBackend.statPath(io, source_path) orelse return error.TestUnexpectedResult;
+
+    var backend = mod.FileBackend.init(allocator);
+    defer backend.deinit();
+    try backend.copyAcrossDevices(io, source_path, target_path);
+
+    const after = try mod.FileBackend.statPath(io, target_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(before.permissions, after.permissions);
+    try std.testing.expectEqual(payload.len, after.size);
+
+    var landed = try mod.Node.init(allocator, io, .{ .block = .empty }, target_path);
+    defer landed.deinit();
+    const bytes = try landed.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings(payload, bytes);
+
+    // The source goes only once the destination is committed, so a failure leaves
+    // two copies rather than none — but a success leaves one.
+    try std.testing.expect(try mod.FileBackend.statPath(io, source_path) == null);
 }

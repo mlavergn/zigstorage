@@ -36,6 +36,7 @@ test "header error codes match the exported enum" {
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.outOfMemory), c.INFERISE_STORAGE_OUT_OF_MEMORY);
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.invalidState), c.INFERISE_STORAGE_INVALID_STATE);
     try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.notDurable), c.INFERISE_STORAGE_NOT_DURABLE);
+    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.busy), c.INFERISE_STORAGE_BUSY);
 }
 
 test "header log levels match the exported enum" {
