@@ -32,12 +32,15 @@ pub fn build(b: *std.Build) void {
     });
     lib_mod.addOptions("build_options", options);
 
+    // libc is a dependency on every POSIX target, not just Darwin's: the FFI reads
+    // the environment block libc publishes, which is the only route 0.16 leaves a
+    // library that never sees a `std.process.Init`. Windows needs none — its block
+    // reads the operating system directly.
+    //
     // `bundle://` resolves through CoreFoundation, which exists only on Darwin.
-    // Linked on the module, not the compile step — 0.16 moved it.
-    if (target.result.os.tag.isDarwin()) {
-        lib_mod.link_libc = true;
-        lib_mod.linkFramework("CoreFoundation", .{});
-    }
+    // Both are linked on the module, not the compile step — 0.16 moved it.
+    if (target.result.os.tag != .windows) lib_mod.link_libc = true;
+    if (target.result.os.tag.isDarwin()) lib_mod.linkFramework("CoreFoundation", .{});
 
     const lib = b.addLibrary(.{
         .name = "inferise_storage",
@@ -202,10 +205,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     docs_mod.addOptions("build_options", options);
-    if (target.result.os.tag.isDarwin()) {
-        docs_mod.link_libc = true;
-        docs_mod.linkFramework("CoreFoundation", .{});
-    }
+    if (target.result.os.tag != .windows) docs_mod.link_libc = true;
+    if (target.result.os.tag.isDarwin()) docs_mod.linkFramework("CoreFoundation", .{});
     const docs_lib = b.addLibrary(.{
         .name = "inferise_storage",
         .root_module = docs_mod,

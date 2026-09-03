@@ -240,6 +240,26 @@ struct StorageBoundaryTests {
         await #expect(throws: StorageError.busy) { try await source.move(to: target) }
         source.close()
     }
+
+    /// Verifies that a `~` address resolves across the boundary, which it can only do
+    /// if the FFI hands nodes the real process environment. With an empty one the core
+    /// cannot name a home at all and reports `invalidURL`, so this fails loudly rather
+    /// than quietly reading the wrong place.
+    ///
+    /// Deliberately touches nothing: it asks whether the home exists, and whether one
+    /// random name beneath it does not.
+    @Test("a home address resolves across the boundary")
+    func homeAddressResolves() async throws {
+        let home: StorageNode = try StorageNode(#require(URL(string: "file://~")))
+        let present: Bool = try await home.exists()
+        #expect(present)
+
+        let absent: StorageNode = try StorageNode(
+            #require(URL(string: "file://~/\(UUID().uuidString).absent"))
+        )
+        let found: Bool = try await absent.exists()
+        #expect(!found)
+    }
 }
 
 /// Tests for the APIs added after the first pass: caller-set content types, the

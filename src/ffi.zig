@@ -196,6 +196,41 @@ const Runtime = struct {
         return std.heap.smp_allocator;
     }
 
+    /// Hands back the process environment every node is built with.
+    ///
+    /// **Hand-declared, because 0.16 removed every other route.** `std.process.Environ`
+    /// is only produced by `std.process.Init`, which belongs to the host's `main` — and
+    /// a library linked into someone else's program never sees one. Without this the
+    /// FFI would hand every node an empty environment, so `container://` could not
+    /// resolve its directory and a `~` address could not resolve at all: both would
+    /// report `invalidUrl` from C and Swift while working from Zig.
+    ///
+    /// The declarations carry the same caveat as the CoreFoundation bindings: nothing
+    /// cross-checks them at compile time, so a wrong one is a runtime fault rather than
+    /// a build failure. Keep them minimal.
+    ///
+    /// Darwin resolves the block through `_NSGetEnviron` rather than the `environ`
+    /// symbol, because that symbol is not reliably available to code that ends up in a
+    /// shared image there. Windows needs no declaration: its block reads the process
+    /// environment through the OS directly.
+    ///
+    /// Takes no receiver for the same reason as `allocator` and `io`: it is process
+    /// state, not the runtime's, and a node outlives the runtime.
+    ///
+    /// - Returns: The process environment.
+    fn processEnviron() std.process.Environ {
+        if (mod.is_windows) return .{ .block = .global };
+        const block = if (mod.is_darwin) _NSGetEnviron().* else environ;
+        return .{ .block = .{ .slice = std.mem.span(block) } };
+    }
+
+    /// The POSIX environment block, as libc publishes it.
+    extern "c" var environ: [*:null]?[*:0]const u8;
+
+    /// Reads the environment block on Darwin, where the `environ` symbol is not
+    /// reliably linkable and libc publishes this accessor instead.
+    extern "c" fn _NSGetEnviron() *[*:null]?[*:0]const u8;
+
     /// Hands back the `Io` every node captures.
     ///
     /// Takes no receiver for the same reason as `allocator`: a node outlives the
@@ -385,10 +420,10 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
 
     const allocator = Runtime.allocator();
     const node = allocator.create(mod.Node) catch return null;
-    // The environment is unavailable through `Io`, so `container://` resolves from
-    // an explicit root rather than `$HOME`: the process default applied just below,
-    // or a per-call override.
-    node.* = mod.Node.init(allocator, Runtime.io(), .{ .block = .empty }, std.mem.span(text)) catch {
+    // The real process environment, read through a hand-declared libc block, so a
+    // `~` address and `container://`'s derived directory resolve here exactly as
+    // they do for a Zig caller. An explicit root still overrides it, below.
+    node.* = mod.Node.init(allocator, Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch {
         allocator.destroy(node);
         return null;
     };
