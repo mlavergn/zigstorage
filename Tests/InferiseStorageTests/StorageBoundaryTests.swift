@@ -406,6 +406,25 @@ struct StorageDirectoryTests {
         #expect(empty.isEmpty)
     }
 
+    /// Verifies that a tree is removed whole, and that an asset is refused.
+    @Test("a tree is removed across the boundary")
+    func treeRemovalRoundTrips() async throws {
+        let root: URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zigstorage-rmtree-\(UUID().uuidString)")
+        defer { StorageServiceTests.discard(root) }
+
+        let base: String = "file://\(root.path)"
+        let leaf: StorageNode = try StorageNode(#require(URL(string: "\(base)/tree/deep/leaf.bin")))
+        try await leaf.replace(data: Data("x".utf8))
+
+        await #expect(throws: StorageError.notADirectory) { try await leaf.removeTree() }
+
+        let tree: StorageNode = try StorageNode(#require(URL(string: "\(base)/tree/")))
+        try await tree.removeTree()
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("tree").path))
+        await #expect(throws: StorageError.notFound) { try await tree.removeTree() }
+    }
+
     /// Verifies that the directory operations' failures map onto the typed error.
     @Test("directory failures map onto the typed error")
     func directoryFailuresMap() async throws {

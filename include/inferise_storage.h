@@ -937,6 +937,29 @@ inferise_storage_error inferise_storage_create_directory(inferise_storage_node *
                                                          inferise_storage_completion completion);
 
 /*
+ * Removes the directory the node addresses and everything beneath it.
+ *
+ * The recursive counterpart to inferise_storage_remove, which stays asset-only.
+ * Reports NOT_FOUND when nothing is there and NOT_A_DIRECTORY when the address names
+ * an asset or a symbolic link, which is never followed; a link inside the tree is
+ * unlinked rather than descended, so nothing outside the directory is touched. An
+ * empty path names a root — the filesystem, a home, a container, or the whole
+ * memory:// store — and is refused with INVALID_URL. Not atomic on disk, and not
+ * durable. memory:// removes every key beneath the prefix in one step and reports
+ * NOT_FOUND when there is none; bundle:// and http:// report UNSUPPORTED.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_remove_tree(inferise_storage_node *node,
+                                                    const inferise_storage_options *options,
+                                                    void *context,
+                                                    inferise_storage_completion completion);
+
+/*
  * Sets the POSIX mode of the asset or directory the node addresses.
  *
  * Only the permission bits (07777) are used. Reports NOT_FOUND when nothing is

@@ -132,8 +132,9 @@ Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isO
 (with its parents, and an optional mode on the leaf), `setPermissions` (a POSIX mode), and
 `list` (the immediate children, directories included). Those three are real on `file://`
 and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` and
-`http://`; they cross C and Swift like the rest. Replacing an asset is a session — `open` stages, `write`/`append`
-build, `save` commits atomically — while the same mutators outside a session edit in
+`http://`; they cross C and Swift like the rest. `removeTree` removes a directory and
+everything beneath it without following links; `remove` stays asset-only. Replacing an
+asset is a session — `open` stages, `write`/`append` build, `save` commits atomically — while the same mutators outside a session edit in
 place. `JsonFormat` sits on top and works unchanged over every backend.
 
 `src/conformance.zig` is the executable specification, generic over the backend and run

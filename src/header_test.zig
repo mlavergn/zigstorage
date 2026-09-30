@@ -475,3 +475,30 @@ test "c surface reports the directory operations' failures" {
     c.inferise_storage_deinit();
     try std.testing.expectEqual(c.INFERISE_STORAGE_UNSUPPORTED, refused.code);
 }
+
+test "c surface removes a tree and refuses an asset" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    var seeded = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///ffi/tree/deep/leaf.bin");
+    defer seeded.deinit();
+    try seeded.open();
+    try seeded.save();
+
+    const asset = c.inferise_storage_node_create("memory:///ffi/tree/deep/leaf.bin");
+    defer c.inferise_storage_node_free(asset);
+    var refused: Capture = .{};
+    _ = c.inferise_storage_remove_tree(asset, null, &refused, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_NOT_A_DIRECTORY, refused.code);
+
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    const tree = c.inferise_storage_node_create("memory:///ffi/tree/");
+    defer c.inferise_storage_node_free(tree);
+    var removed: Capture = .{};
+    _ = c.inferise_storage_remove_tree(tree, null, &removed, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, removed.code);
+    try std.testing.expect(!try seeded.exists());
+}

@@ -331,6 +331,18 @@ pub const BundleBackend = struct {
         return Self.readOnly("setPermissions");
     }
 
+    /// Refuses to remove a tree from a bundle.
+    ///
+    /// A bundle is read-only at runtime, so this gets the answer every other
+    /// mutation gets here.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be removed.
+    pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io, node };
+        return Self.readOnly("removeTree");
+    }
+
     /// Refuses to list a bundle directory.
     ///
     /// Bundle search flattens nested addresses onto the resource root, so one level

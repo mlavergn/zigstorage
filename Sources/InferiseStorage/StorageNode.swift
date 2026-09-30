@@ -378,6 +378,18 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.createDirectory(self, mode: mode, options: .none)
     }
 
+    /// Removes the directory this address names and everything beneath it.
+    ///
+    /// The recursive counterpart to `remove()`, which stays asset-only. Throws
+    /// `.notFound` when nothing is there and `.notADirectory` when the address names
+    /// an asset or a symbolic link, which is never followed; a link inside the tree is
+    /// unlinked rather than descended. An empty path names a root and throws
+    /// `.invalidURL`. Not atomic on disk. `bundle://` and `http://` throw
+    /// `.unsupported`.
+    public func removeTree() async throws(StorageError) {
+        try await StorageOperationService.removeTree(self, options: .none)
+    }
+
     /// Sets the POSIX mode of the asset or directory this address names.
     ///
     /// Only the permission bits are used. Throws `.notFound` when nothing is there.

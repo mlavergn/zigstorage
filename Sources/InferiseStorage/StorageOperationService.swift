@@ -212,6 +212,21 @@ enum StorageOperationService {
         }
     }
 
+    /// Removes the directory the node addresses and everything beneath it.
+    ///
+    /// The recursive counterpart to `remove`, which stays asset-only; links inside
+    /// the tree are unlinked rather than followed.
+    /// - Parameters:
+    ///   - node: The directory to remove.
+    ///   - options: Per-call configuration.
+    static func removeTree(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_remove_tree(node.handle, optionsPointer, context, completion)
+            }
+        }
+    }
+
     /// Sets the POSIX mode of the asset or directory the node addresses.
     ///
     /// Throws `.notFound` when nothing is there; where the medium keeps no mode it

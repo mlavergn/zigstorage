@@ -265,6 +265,18 @@ pub const NodeAsync = struct {
         self.submit(mod.Node.setPermissions, .{ node, mode }, completion);
     }
 
+    /// Removes a directory and everything beneath it, reporting the outcome to
+    /// `completion`.
+    ///
+    /// The recursive counterpart to `remove`: links inside the tree are unlinked,
+    /// never followed, and an asset address fails rather than being deleted.
+    ///
+    /// - `node`: The directory to remove.
+    /// - `completion`: Invoked exactly once when the operation finishes.
+    pub fn removeTree(self: *Self, node: *mod.Node, completion: Completion(void)) void {
+        self.submit(mod.Node.removeTree, .{node}, completion);
+    }
+
     /// Lists a directory's immediate children, delivering the listing to `completion`.
     ///
     /// One level, directories included, collected when it opens — so the listing the
@@ -533,4 +545,24 @@ test "async storage creates, lists, and sets permissions" {
     defer listing.close();
     try std.testing.expectEqualStrings("memory://localhost/async-dir/child.bin", (try listing.next()).?);
     try std.testing.expectEqual(@as(?[]const u8, null), try listing.next());
+}
+
+test "async storage removes a tree" {
+    const allocator = std.testing.allocator;
+
+    var asset = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///async-tree/deep/child.bin");
+    defer asset.deinit();
+    try asset.open();
+    try asset.save();
+
+    var directory = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///async-tree/");
+    defer directory.deinit();
+
+    var node_async = mod.NodeAsync.init(std.testing.io);
+    var removed: Recorder(void) = .{};
+    node_async.removeTree(&directory, removed.completion());
+    node_async.deinit();
+
+    try removed.result.?;
+    try std.testing.expect(!try asset.exists());
 }

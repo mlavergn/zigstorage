@@ -102,6 +102,15 @@ zig-out/      generated
   `list` opens with `inferise_storage_list_open` and reads back through the
   `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
   as `mode` plus `has_mode`.
+- **`removeTree` is the recursive removal; `remove` stays asset-only.** `NotFound` when
+  absent, `NotADirectory` on an asset — or on a symlink, since the leaf is examined
+  without following links — and `InvalidUrl` on an empty path, which names a root (the
+  filesystem, a home, a container, the whole `memory://` store). On disk it is
+  `Dir.deleteTree`, which opens subdirectories with `follow_symlinks = false` and
+  unlinks a link inside the tree rather than descending it; not atomic, not durable.
+  `container://` refuses its own root before resolving, since the resolved path is
+  indistinguishable from any other. `memory://` drops every key under the prefix in one
+  lock hold (exact key wins → `NotADirectory`). `bundle://`/`http://` are `Unsupported`.
 - **`moveTo` follows `mv`** — an existing directory takes the asset inside it, anything
   else is a rename onto the destination — so it answers with a *new* node at wherever the
   asset landed, and the source node is finished. Same scheme only.
@@ -288,7 +297,7 @@ disabled — fix the code.
   the scoped logger where a file never logs (omitted) and the `std` import in
   `src/backend.zig` (which opens on `module.zig`), and `case-convention` rejects the C
   ABI's snake_case exports (`src/ffi.zig` disables it file-wide).
-- **`_ = self;` on a backend operation is required, not a leftover.** The seventeen
+- **`_ = self;` on a backend operation is required, not a leftover.** The eighteen
   operations dispatch with `inline else`, so every variant's method takes the same shape
   whether or not it reads the instance. Do not "fix" them.
 - **One deliberate ZIGSTYLE deviation**: `init`/`deinit` emit no `@src()` entry trace.
@@ -296,10 +305,8 @@ disabled — fix the code.
 
 ## Not yet implemented
 
-- **Recursive directory removal** is intent rather than abandonment, held back until its
-  semantics are settled — recursive or empty-only, and what `memory://` does when an empty
-  directory cannot exist there. It is the one thing `move` lacks, which is why a
-  cross-device *directory* move reports `Unsupported`.
+- **A cross-device *directory* move** reports `Unsupported`. `removeTree` now exists, but
+  the copy-then-remove fallback for a directory has not been built on it.
 - **Proxies.** `std.http.Client` would honour `http_proxy`/`https_proxy` nearly free, but
   nothing hands `HttpBackend` an environment — the network backends take only an
   allocator. Supporting them means threading the environment into the client. Until then,

@@ -441,6 +441,25 @@ pub const ContainerBackend = struct {
         return self.file.setPermissions(io, &resolved, mode);
     }
 
+    /// Removes the resolved directory and everything beneath it.
+    ///
+    /// Resolved through the container's confinement first, so no spelling of the
+    /// address reaches outside it. The container itself — an empty path — is refused
+    /// with `InvalidUrl` here, since once resolved it is an ordinary absolute path
+    /// the file backend could not tell apart from any other.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to remove.
+    pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        if (std.mem.trimEnd(u8, node.path(), "/").len == 0) {
+            log.debug("{s}:{d} :: refusing to remove the container [{s}]", .{ @src().file, @src().line, node.urlString() });
+            return mod.StorageError.InvalidUrl;
+        }
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.removeTree(io, &resolved);
+    }
+
     /// Snapshots the immediate children of the resolved directory, as `container://`
     /// addresses.
     ///
@@ -922,6 +941,20 @@ test "container backend lists children as container addresses" {
     const url = (try listing.next()).?;
     try std.testing.expectEqualStrings("container://localhost/tree/branch/", url);
     try std.testing.expectEqual(@as(?[]const u8, null), try listing.next());
+}
+
+test "container backend refuses to remove the container or climb out of it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp/zigstorage-pinned");
+    defer backend.deinit();
+
+    for ([_][]const u8{ "container:///", "container:///../../tmp/", "container:///%2e%2e/elsewhere/" }) |text| {
+        var node = try mod.Node.init(allocator, io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, backend.removeTree(io, &node));
+    }
 }
 
 test "container backend confines the directory operations" {

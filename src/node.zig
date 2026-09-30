@@ -636,6 +636,26 @@ pub const Node = struct {
         };
     }
 
+    /// Removes the directory this address names and everything beneath it.
+    ///
+    /// The recursive counterpart to `remove`, which stays asset-only. Fails with
+    /// `NotFound` when nothing is there and with `NotADirectory` when the address
+    /// names an asset — including a symbolic link, which is never followed. Inside the
+    /// tree a link is unlinked rather than descended, so nothing outside the directory
+    /// is touched. An address whose path is empty names a root — the filesystem, a
+    /// home, a container, or the whole `memory://` store — and is refused with
+    /// `InvalidUrl`. Not atomic on disk: a failure part-way leaves what it had not
+    /// yet reached, and not durable, for the reason `remove` is not.
+    ///
+    /// `memory://` removes every stored key beneath the prefix in one hold of its
+    /// lock, and reports `NotFound` when there is none. `bundle://` and `http://`
+    /// report `Unsupported`.
+    pub fn removeTree(self: *Self) mod.StorageError!void {
+        return switch (self.backend) {
+            inline else => |*backend| backend.removeTree(self.io, self),
+        };
+    }
+
     /// Opens a snapshot of the immediate children of the directory this address names.
     ///
     /// One level only, unlike `enumerate`, and directories are included: a child

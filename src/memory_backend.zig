@@ -664,6 +664,52 @@ pub const MemoryBackend = struct {
         if (!try self.exists(io, node)) return mod.StorageError.NotFound;
     }
 
+    /// Removes every asset stored beneath the keypath the address names.
+    ///
+    /// A directory here is its prefix, so removing the tree is removing every key
+    /// beneath it — collected first and then dropped in one hold of the write lock, so
+    /// no reader sees a tree half gone. Fails with `NotADirectory` when an asset is
+    /// stored at the address itself (the exact key wins, as in `list`), with
+    /// `NotFound` when nothing is stored beneath, and with `InvalidUrl` on the root
+    /// keypath, which would empty the whole process-wide store. A session staged on
+    /// some node beneath the prefix is not reached, and revives its key on commit.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to remove.
+    pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        const leaf = std.mem.trimEnd(u8, node.path(), "/");
+        if (leaf.len == 0) {
+            log.debug("{s}:{d} :: refusing to empty the whole store [{s}]", .{ @src().file, @src().line, node.urlString() });
+            return mod.StorageError.InvalidUrl;
+        }
+        const prefix = try std.fmt.allocPrint(self.allocator, "{s}/", .{leaf});
+        defer self.allocator.free(prefix);
+
+        var doomed: std.ArrayList([]const u8) = .empty;
+        defer doomed.deinit(self.allocator);
+
+        try Self.lockExclusive(io);
+        defer Self.lock.unlock(io);
+
+        // Collected before anything is removed: the map cannot shrink while it is
+        // being walked, and every fallible step has to precede the first removal.
+        var entries = Self.cache.iterator();
+        while (entries.next()) |entry| {
+            if (std.mem.eql(u8, entry.value_ptr.path, leaf)) return mod.StorageError.NotADirectory;
+            if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
+            try doomed.append(self.allocator, entry.key_ptr.*);
+        }
+        if (doomed.items.len == 0) return mod.StorageError.NotFound;
+
+        // Nothing below can fail.
+        for (doomed.items) |key| {
+            const removed = Self.cache.fetchRemove(key).?;
+            Self.store_allocator.free(removed.key);
+            var entry = removed.value;
+            entry.deinit(Self.store_allocator);
+        }
+    }
+
     /// Snapshots the immediate children of the keypath the address names.
     ///
     /// A child directory is inferred from a stored path that runs on past the next
@@ -1278,4 +1324,21 @@ test "memory backend models a directory as the prefix beneath it" {
     }
     try std.testing.expectEqual(2, seen);
     try backend.setPermissions(io, &directory, 0o700);
+}
+
+test "memory backend refuses to empty the whole store" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var keeper = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/rmtree-keeper.bin");
+    defer keeper.deinit();
+    try backend.open(io, &keeper);
+    try backend.save(io, &keeper);
+
+    var root = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///");
+    defer root.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.removeTree(io, &root));
+    try std.testing.expect(try backend.exists(io, &keeper));
 }

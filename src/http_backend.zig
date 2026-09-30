@@ -717,6 +717,20 @@ pub const HttpBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
+    /// Refuses to remove a tree from a remote endpoint, which has no directories.
+    ///
+    /// Emulating one would need the listing HTTP does not have, so there is nothing
+    /// to walk and nothing this could honestly delete.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be removed.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: http cannot remove a tree [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Refuses to list a remote endpoint, for the reason `enumerate` does.
     ///
     /// There is no standard listing verb, and one level of a listing is still a

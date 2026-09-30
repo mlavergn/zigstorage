@@ -105,6 +105,10 @@ pub const Conformance = struct {
         try context.listedAddressesRoundTrip();
         try context.listMissingIsNotFound();
         try context.listAnAssetIsNotADirectory();
+        try context.removeTreeDeletesEverythingBeneath();
+        try context.removeTreeLeavesASiblingNamePrefix();
+        try context.removeTreeMissingIsNotFound();
+        try context.removeTreeOnAnAssetIsNotADirectory();
     }
 
     /// Asserts that a backend with no directories refuses all three directory
@@ -133,6 +137,7 @@ pub const Conformance = struct {
             try std.testing.expectError(mod.StorageError.Unsupported, backend.createDirectory(io, &node, 0o700));
             try std.testing.expectError(mod.StorageError.Unsupported, backend.setPermissions(io, &node, 0o600));
             try std.testing.expectError(mod.StorageError.Unsupported, backend.list(io, &node));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.removeTree(io, &node));
         }
     }
 
@@ -1312,6 +1317,85 @@ pub const Conformance = struct {
                     mod.StorageError.NotFound,
                     self.backend.list(self.io, &directory),
                 );
+            }
+
+            /// Asserts that removing a tree takes everything beneath it, however deep.
+            ///
+            /// The whole point of the recursive form: afterwards the directory is gone
+            /// and so is every asset it held, with or without the trailing slash.
+            fn removeTreeDeletesEverythingBeneath(self: Case) !void {
+                for ([_][]const u8{ "rmtree-slash", "rmtree-bare" }) |root| {
+                    const shallow_name = try std.fmt.allocPrint(self.allocator, "{s}/a.bin", .{root});
+                    defer self.allocator.free(shallow_name);
+                    const deep_name = try std.fmt.allocPrint(self.allocator, "{s}/sub/deeper/b.bin", .{root});
+                    defer self.allocator.free(deep_name);
+                    var shallow = try self.seed(shallow_name, "a");
+                    defer shallow.deinit();
+                    var deep = try self.seed(deep_name, "b");
+                    defer deep.deinit();
+
+                    const spelled = if (std.mem.endsWith(u8, root, "slash"))
+                        try std.fmt.allocPrint(self.allocator, "{s}/", .{root})
+                    else
+                        try self.allocator.dupe(u8, root);
+                    defer self.allocator.free(spelled);
+                    var directory = try self.node(spelled);
+                    defer directory.deinit();
+
+                    try self.backend.removeTree(self.io, &directory);
+                    try std.testing.expect(!try self.backend.exists(self.io, &directory));
+                    try std.testing.expectError(mod.StorageError.NotFound, self.backend.read(self.io, &shallow, .all));
+                    try std.testing.expectError(mod.StorageError.NotFound, self.backend.read(self.io, &deep, .all));
+                }
+            }
+
+            /// Asserts that removing a tree matches on the path separator.
+            ///
+            /// `rmp.bin` shares a name prefix with `rmp/` without being inside it, so
+            /// it has to survive the removal.
+            fn removeTreeLeavesASiblingNamePrefix(self: Case) !void {
+                var inside = try self.seed("rmp/in.bin", "in");
+                defer inside.deinit();
+                var sibling = try self.seed("rmp.bin", "out");
+                defer sibling.deinit();
+
+                var directory = try self.node("rmp/");
+                defer directory.deinit();
+                try self.backend.removeTree(self.io, &directory);
+
+                const bytes = try self.readAll(&sibling);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings("out", bytes);
+            }
+
+            /// Asserts that removing a tree that is not there fails with `NotFound`.
+            ///
+            /// The same reasoning as `remove`: a caller deleting something it believed
+            /// existed learns that it did not.
+            fn removeTreeMissingIsNotFound(self: Case) !void {
+                var directory = try self.node("rmtree-absent/");
+                defer directory.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.removeTree(self.io, &directory),
+                );
+            }
+
+            /// Asserts that removing a tree at an asset fails and leaves the asset.
+            ///
+            /// `remove` is the asset operation; a recursive removal aimed at a file is a
+            /// caller who meant something else, and deleting it anyway would hide that.
+            fn removeTreeOnAnAssetIsNotADirectory(self: Case) !void {
+                var asset = try self.seed("rmtree-asset.bin", Self.payload);
+                defer asset.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotADirectory,
+                    self.backend.removeTree(self.io, &asset),
+                );
+
+                const bytes = try self.readAll(&asset);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
             }
 
             /// Asserts that listing an asset fails with `NotADirectory`.

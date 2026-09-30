@@ -748,6 +748,45 @@ pub const FileBackend = struct {
         try Self.applyMode(io, path, mode);
     }
 
+    /// Removes the addressed directory and everything beneath it.
+    ///
+    /// The leaf is examined without following links, so an address naming a link to
+    /// a directory is `NotADirectory` rather than a way to empty whatever it points
+    /// at; inside the tree every link is unlinked, never descended. An empty path, or
+    /// one resolving to a filesystem root, is refused with `InvalidUrl`. Not atomic
+    /// and not durable.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to remove.
+    pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        // An empty path is the filesystem root, the home, or a rooted backend's own
+        // root — never something a caller means to empty by accident.
+        if (std.mem.trimEnd(u8, node.path(), "/").len == 0) {
+            log.debug("{s}:{d} :: refusing to remove a root [{s}]", .{ @src().file, @src().line, node.urlString() });
+            return mod.StorageError.InvalidUrl;
+        }
+
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+        const target = Self.withoutTrailingSeparator(path);
+        if (std.fs.path.dirname(target) == null) {
+            log.debug("{s}:{d} :: refusing to remove a filesystem root [{s}]", .{ @src().file, @src().line, target });
+            return mod.StorageError.InvalidUrl;
+        }
+
+        const stat = std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }) catch |err| {
+            return Self.mapError(err);
+        };
+        if (stat.kind != .directory) return mod.StorageError.NotADirectory;
+
+        // `deleteTree` opens every subdirectory without following links and unlinks
+        // a link as the entry it is, which is what keeps the removal inside the tree.
+        std.Io.Dir.cwd().deleteTree(io, target) catch |err| {
+            log.debug("{s}:{d} :: tree removal failed [{s}] [{t}]", .{ @src().file, @src().line, target, err });
+            return Self.mapError(err);
+        };
+    }
+
     /// Snapshots the immediate children of the addressed directory.
     ///
     /// Each child is addressed beneath this node's own URL, a directory with a
@@ -1804,6 +1843,83 @@ test "file backend lists one level, marking directories" {
     var nothing = try backend.list(io, &empty);
     defer nothing.close();
     try std.testing.expectEqual(@as(?[]const u8, null), try nothing.next());
+}
+
+test "file backend removes a tree without following a link out of it" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "rmtree");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    // Something outside the tree, reachable from inside it only through a link.
+    for ([_][]const u8{ "outside/keep.txt", "tree/own.txt", "tree/nested/deep.txt" }) |name| {
+        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        defer allocator.free(url);
+        var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer asset.deinit();
+        try backend.open(io, &asset);
+        try backend.save(io, &asset);
+    }
+    const outside = try std.fmt.allocPrint(allocator, "{s}/outside", .{temp.path});
+    defer allocator.free(outside);
+    const inner_link = try std.fmt.allocPrint(allocator, "{s}/tree/link", .{temp.path});
+    defer allocator.free(inner_link);
+    const outer_link = try std.fmt.allocPrint(allocator, "{s}/alias", .{temp.path});
+    defer allocator.free(outer_link);
+    try std.Io.Dir.symLinkAbsolute(io, outside, inner_link, .{ .is_directory = true });
+    try std.Io.Dir.symLinkAbsolute(io, outside, outer_link, .{ .is_directory = true });
+
+    // An address naming a link is not a directory to empty, even though following it
+    // would reach one.
+    const alias_url = try std.fmt.allocPrint(allocator, "file://{s}/alias/", .{temp.path});
+    defer allocator.free(alias_url);
+    var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, alias_url);
+    defer alias.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, backend.removeTree(io, &alias));
+
+    const tree_url = try std.fmt.allocPrint(allocator, "file://{s}/tree/", .{temp.path});
+    defer allocator.free(tree_url);
+    var tree = try mod.Node.init(allocator, io, .{ .block = .empty }, tree_url);
+    defer tree.deinit();
+    try backend.removeTree(io, &tree);
+    try std.testing.expect(!try backend.exists(io, &tree));
+
+    // The link inside was unlinked, not descended: what it pointed at survives.
+    const keep_url = try std.fmt.allocPrint(allocator, "file://{s}/outside/keep.txt", .{temp.path});
+    defer allocator.free(keep_url);
+    var keep = try mod.Node.init(allocator, io, .{ .block = .empty }, keep_url);
+    defer keep.deinit();
+    try std.testing.expect(try backend.exists(io, &keep));
+}
+
+test "file backend refuses to remove a root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "rmtree-root");
+    defer temp.deinit();
+
+    // Refused before anything resolves, so none of these can reach the disk.
+    var unrooted = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer unrooted.deinit();
+    var rooted = mod.FileBackend.initRooted(allocator, temp.path);
+    defer rooted.deinit();
+    for ([_][]const u8{ "file:///", "file://~", "file://~/" }) |text| {
+        var node = try mod.Node.init(allocator, io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, unrooted.removeTree(io, &node));
+        try std.testing.expectError(mod.StorageError.InvalidUrl, rooted.removeTree(io, &node));
+    }
+
+    // A rooted backend still refuses the climb out, on the usual terms.
+    var escape = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///../elsewhere/");
+    defer escape.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, rooted.removeTree(io, &escape));
 }
 
 test "file backend creates missing parent directories" {

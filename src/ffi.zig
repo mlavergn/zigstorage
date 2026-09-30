@@ -1098,6 +1098,26 @@ export fn inferise_storage_create_directory(handle: ?*mod.Node, mode: u32, has_m
     return .ok;
 }
 
+/// Removes the directory the node addresses and everything beneath it.
+///
+/// The recursive counterpart to `inferise_storage_remove`, which stays asset-only.
+/// Reports `notFound` when nothing is there and `notADirectory` when the address
+/// names an asset or a symbolic link, which is never followed; a link inside the
+/// tree is unlinked rather than descended. An empty path names a root and is refused
+/// with `invalidUrl`. Not atomic on disk and not durable. `bundle://` and `http://`
+/// report `unsupported`.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_remove_tree(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.Node.removeTree, .{}, Bridge.empty);
+    return .ok;
+}
+
 /// Sets the POSIX mode of the asset or directory the node addresses.
 ///
 /// Only the permission bits are used. Reports `notFound` when nothing is there;
