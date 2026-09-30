@@ -4,7 +4,7 @@ const mod = @import("module.zig");
 
 /// The central type of the library: a URL you operate on directly.
 ///
-/// Everything drives from here. All twelve operations are methods on a node, which
+/// Everything drives from here. Every operation is a method on a node, which
 /// owns the backend its scheme names and hands the work to it — so a caller states
 /// an address and an operation, and never dispatches by scheme by hand. No other
 /// type in the library carries a verb.
@@ -597,6 +597,61 @@ pub const Node = struct {
     pub fn exists(self: *Self) mod.StorageError!bool {
         return switch (self.backend) {
             inline else => |*backend| backend.exists(self.io, self),
+        };
+    }
+
+    /// Creates the directory this address names, and every missing parent above it.
+    ///
+    /// Succeeds when the directory is already there, so a caller preparing a tree
+    /// never has to ask first. A non-null `mode` is applied to the leaf exactly —
+    /// set after creation, so the umask cannot narrow it — and to an existing leaf
+    /// too; the parents take the platform default. Only the permission bits
+    /// (`0o7777`) are applied, and Windows ignores the mode entirely. Fails with
+    /// `NotADirectory` when an asset occupies the address or one of its parents.
+    ///
+    /// `memory://` stores nothing for a directory — they are implicit prefixes there
+    /// — so it only checks that no asset is in the way, and the directory becomes
+    /// observable once something is stored beneath it. `bundle://` and `http://`
+    /// report `Unsupported`.
+    ///
+    /// - `mode`: The POSIX mode for the leaf directory, or null for the default.
+    pub fn createDirectory(self: *Self, mode: ?u32) mod.StorageError!void {
+        return switch (self.backend) {
+            inline else => |*backend| backend.createDirectory(self.io, self, mode),
+        };
+    }
+
+    /// Sets the POSIX mode of the asset or directory this address names.
+    ///
+    /// Only the permission bits (`0o7777`) are applied. Fails with `NotFound` when
+    /// nothing is there. Windows has no POSIX mode, so there it succeeds without
+    /// acting once the address is known to exist; `memory://` does the same on every
+    /// platform, keeping no mode at all. `bundle://` and `http://` report
+    /// `Unsupported`.
+    ///
+    /// - `mode`: The POSIX mode to apply.
+    pub fn setPermissions(self: *Self, mode: u32) mod.StorageError!void {
+        return switch (self.backend) {
+            inline else => |*backend| backend.setPermissions(self.io, self, mode),
+        };
+    }
+
+    /// Opens a snapshot of the immediate children of the directory this address names.
+    ///
+    /// One level only, unlike `enumerate`, and directories are included: a child
+    /// directory is yielded with a trailing separator, so a node built from it
+    /// answers `isDirectory` true. Every URL is built from this node's own address,
+    /// so a `container://` or rooted `file://` directory yields addresses that stay
+    /// in its scheme and beneath its root. The children are collected when the
+    /// listing opens and come back in no guaranteed order. Fails with `NotFound`
+    /// when the directory does not exist — on `memory://`, when nothing is stored
+    /// beneath it — and with `NotADirectory` when an asset occupies the address.
+    /// `bundle://` and `http://` report `Unsupported`.
+    ///
+    /// - Returns: An open listing; the caller must close it.
+    pub fn list(self: *Self) mod.StorageError!mod.NodeIterator {
+        return switch (self.backend) {
+            inline else => |*backend| backend.list(self.io, self),
         };
     }
 

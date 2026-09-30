@@ -89,6 +89,19 @@ zig-out/      generated
   `write`/`append` build it, `save` commits by flushing *then* renaming (no opt-out on
   that order), `close` ends it without committing. There is no `create`. Outside a session
   the same mutators edit in place and `save` is a durability barrier.
+- **Three directory operations go beyond the SPM** (`CONSTRAINTS.md` `IN-10`, the one
+  sanctioned divergence): `createDirectory(mode)` builds the directory and its parents and
+  sets `mode` on the leaf *after* creation, so the umask cannot narrow it;
+  `setPermissions(mode)` is `NotFound` on nothing and a no-op on Windows; `list` is one
+  level, directories included with a trailing slash, collected into a snapshot. `list`
+  builds every child from the node's *own* URL — so `container://` and a rooted `file://`
+  stay in scheme and beneath the root, unlike `enumerate`, which yields real `file://`
+  paths. `memory://` stores nothing for a directory: `createDirectory` only checks no
+  asset is in the chain, the mode is accepted and ignored, and `list` is `NotFound` until
+  something is stored beneath. `bundle://` and `http://` report `Unsupported`. In C,
+  `list` opens with `inferise_storage_list_open` and reads back through the
+  `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
+  as `mode` plus `has_mode`.
 - **`moveTo` follows `mv`** — an existing directory takes the asset inside it, anything
   else is a rename onto the destination — so it answers with a *new* node at wherever the
   asset landed, and the source node is finished. Same scheme only.
@@ -114,7 +127,8 @@ scheme: `http` and `https` are two tags over one type, because the tag is what t
 canonical address is rebuilt from.
 
 - **`memory://`** — a hash map under a reader-writer lock, shared process-wide.
-  Directories are implicit prefixes, so an empty one cannot exist; the store never evicts.
+  Directories are implicit prefixes, so an empty one cannot exist — `createDirectory`
+  stores nothing — and the store never evicts.
   Map, lock and allocator are container-level statics; the *session* is a field, belonging
   to the node that opened it. **The store's allocator is not the node's**: `self.allocator`
   for results the caller frees, `store_allocator` for what the map keeps — getting it wrong
@@ -274,7 +288,7 @@ disabled — fix the code.
   the scoped logger where a file never logs (omitted) and the `std` import in
   `src/backend.zig` (which opens on `module.zig`), and `case-convention` rejects the C
   ABI's snake_case exports (`src/ffi.zig` disables it file-wide).
-- **`_ = self;` on a backend operation is required, not a leftover.** The fourteen
+- **`_ = self;` on a backend operation is required, not a leftover.** The seventeen
   operations dispatch with `inline else`, so every variant's method takes the same shape
   whether or not it reads the instance. Do not "fix" them.
 - **One deliberate ZIGSTYLE deviation**: `init`/`deinit` emit no `@src()` entry trace.
@@ -291,7 +305,7 @@ disabled — fix the code.
   allocator. Supporting them means threading the environment into the client. Until then,
   **on a network requiring a proxy every `http://` operation fails at connect**, mapping to
   `Transient` and inviting a retry that cannot succeed.
-- Compare-and-swap, explicit directory creation, an S3 backend, and every serialization
+- Compare-and-swap, an S3 backend, and every serialization
   format except JSON — deferred in the Swift package and deferred here.
 - **Nothing is installed or distributed.** No committed `.a`, no `.binaryTarget`; every
   artifact stays under the build directory. Revisit when an external consumer exists.

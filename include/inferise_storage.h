@@ -909,6 +909,53 @@ inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *
                                                          void *context,
                                                          inferise_storage_completion completion);
 
+/*
+ * Creates the directory the node addresses, and every missing parent above it.
+ *
+ * Succeeds when the directory is already there. With `has_mode` set, `mode` is
+ * applied to the leaf exactly — after creation, so the umask cannot narrow it —
+ * and to an existing leaf too; only its permission bits (07777) are used, and
+ * Windows ignores it. The parents take the platform default. Reports
+ * NOT_A_DIRECTORY when an asset occupies the address or one of its parents.
+ * memory:// stores nothing for a directory — they are implicit prefixes there — so
+ * it only checks that nothing is in the way, and the directory becomes observable
+ * once something is stored beneath it. bundle:// and http:// report UNSUPPORTED.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `mode`: The POSIX mode for the leaf; read only when `has_mode` is true.
+ * - `has_mode`: Whether `mode` is given.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_create_directory(inferise_storage_node *node,
+                                                         uint32_t mode,
+                                                         bool has_mode,
+                                                         const inferise_storage_options *options,
+                                                         void *context,
+                                                         inferise_storage_completion completion);
+
+/*
+ * Sets the POSIX mode of the asset or directory the node addresses.
+ *
+ * Only the permission bits (07777) are used. Reports NOT_FOUND when nothing is
+ * there. Windows and memory://, which keep no mode, succeed without acting once the
+ * address is known to exist. bundle:// and http:// report UNSUPPORTED.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `mode`: The POSIX mode to apply.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once when the operation finishes.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_set_permissions(inferise_storage_node *node,
+                                                        uint32_t mode,
+                                                        const inferise_storage_options *options,
+                                                        void *context,
+                                                        inferise_storage_completion completion);
+
 /* -------------------------------------------------------------------------- */
 /* Enumeration                                                                 */
 /*                                                                             */
@@ -937,7 +984,30 @@ inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *no
                                                        inferise_storage_iterator **out);
 
 /*
- * Advances the walk by one asset.
+ * Opens a listing of the immediate children of the directory the node addresses.
+ *
+ * One level, unlike inferise_storage_enumerate_open, and directories are included:
+ * a child directory's URL ends in a separator, so a handle built from it reports
+ * inferise_storage_node_is_directory true. Each URL is built from the node's own
+ * address, so it stays in the node's scheme and beneath its root. The children are
+ * collected here, in no guaranteed order, so advancing does no I/O. Read them with
+ * inferise_storage_enumerate_next and release the listing with
+ * inferise_storage_enumerate_close, exactly as a walk. Reports NOT_FOUND when the
+ * directory does not exist — on memory://, when nothing is stored beneath it — and
+ * NOT_A_DIRECTORY when an asset occupies the address. bundle:// and http:// report
+ * UNSUPPORTED.
+ *
+ * - `node`: The directory whose children are listed.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `out`: Where the open listing is written; untouched on failure.
+ * - Returns: OK, or the code for why the listing could not be opened.
+ */
+inferise_storage_error inferise_storage_list_open(inferise_storage_node *node,
+                                                  const inferise_storage_options *options,
+                                                  inferise_storage_iterator **out);
+
+/*
+ * Advances the walk by one asset, or the listing by one child.
  *
  * Exhaustion is reported as success with a null *url and a *length of 0 rather than as
  * an error, so a caller loops until one of them says stop. The URL is borrowed until

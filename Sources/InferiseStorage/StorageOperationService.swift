@@ -196,6 +196,38 @@ enum StorageOperationService {
         return outcome.isPresent
     }
 
+    /// Creates the directory the node addresses, and every missing parent above it.
+    ///
+    /// Succeeds when the directory is already there; a mode, when given, is applied
+    /// to the leaf exactly, after creation, so the umask cannot narrow it.
+    /// - Parameters:
+    ///   - node: The directory to create.
+    ///   - mode: The POSIX mode for the leaf, or nil for the platform default.
+    ///   - options: Per-call configuration.
+    static func createDirectory(_ node: StorageNode, mode: UInt32?, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_create_directory(node.handle, mode ?? 0, mode != nil, optionsPointer, context, completion)
+            }
+        }
+    }
+
+    /// Sets the POSIX mode of the asset or directory the node addresses.
+    ///
+    /// Throws `.notFound` when nothing is there; where the medium keeps no mode it
+    /// succeeds without acting.
+    /// - Parameters:
+    ///   - node: The asset or directory whose mode is set.
+    ///   - mode: The POSIX mode to apply.
+    ///   - options: Per-call configuration.
+    static func setPermissions(_ node: StorageNode, mode: UInt32, options: StorageOptionsModel) async throws(StorageError) {
+        _ = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_set_permissions(node.handle, mode, optionsPointer, context, completion)
+            }
+        }
+    }
+
     /// Reads the whole JSON document, or nil when there is nothing usable.
     ///
     /// Best-effort in the core: a missing, corrupt, or unreadable document arrives

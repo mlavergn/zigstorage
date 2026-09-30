@@ -128,7 +128,11 @@ Three stacked layers, each consuming the one below it:
 
 Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isOpen`,
 `write`, `append`, `truncate`, `save`, `enumerate`, `fetchAttributes`, `remove`, `moveTo`,
-`exists`, `isEmpty`. Replacing an asset is a session — `open` stages, `write`/`append`
+`exists`, `isEmpty`, and three directory operations beyond the SPM — `createDirectory`
+(with its parents, and an optional mode on the leaf), `setPermissions` (a POSIX mode), and
+`list` (the immediate children, directories included). Those three are real on `file://`
+and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` and
+`http://`; they cross C and Swift like the rest. Replacing an asset is a session — `open` stages, `write`/`append`
 build, `save` commits atomically — while the same mutators outside a session edit in
 place. `JsonFormat` sits on top and works unchanged over every backend.
 

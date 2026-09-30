@@ -369,3 +369,51 @@ struct StorageAddedApiTests {
         }
     }
 }
+
+/// Tests for the three directory operations, which cross the boundary like every
+/// other and are observed here through Foundation rather than through the core.
+struct StorageDirectoryTests {
+    /// Reads a path's permission bits through Foundation.
+    /// - Parameter url: The file or directory to inspect.
+    /// - Returns: Its permission bits.
+    private func mode(of url: URL) throws -> Int {
+        let attributes: [FileAttributeKey: Any] = try FileManager.default.attributesOfItem(atPath: url.path)
+        let permissions: NSNumber = try #require(attributes[.posixPermissions] as? NSNumber)
+        return permissions.intValue & 0o7777
+    }
+
+    /// Verifies that a directory is created with its mode, re-moded, and listed.
+    @Test("directories are created, re-moded, and listed across the boundary")
+    func directoryOperationsRoundTrip() async throws {
+        let root: URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zigstorage-directories-\(UUID().uuidString)")
+        defer { StorageServiceTests.discard(root) }
+
+        let base: String = "file://\(root.path)"
+        let made: StorageNode = try StorageNode(#require(URL(string: "\(base)/made/")))
+        try await made.createDirectory(mode: 0o700)
+        #expect(try self.mode(of: root.appendingPathComponent("made")) == 0o700)
+
+        try await made.setPermissions(mode: 0o750)
+        #expect(try self.mode(of: root.appendingPathComponent("made")) == 0o750)
+
+        let children: [StorageNode] = try await StorageNode(#require(URL(string: base))).list()
+        #expect(children.count == 1)
+        #expect(children.first?.isDirectory == true)
+
+        // A directory that was just created lists as empty, not as absent.
+        let empty: [StorageNode] = try await made.list()
+        #expect(empty.isEmpty)
+    }
+
+    /// Verifies that the directory operations' failures map onto the typed error.
+    @Test("directory failures map onto the typed error")
+    func directoryFailuresMap() async throws {
+        let absent: StorageNode = try StorageNode(#require(URL(string: "memory:///swift-directories/\(UUID().uuidString)/")))
+        await #expect(throws: StorageError.notFound) { try await absent.setPermissions(mode: 0o700) }
+        await #expect(throws: StorageError.notFound) { _ = try await absent.list() }
+
+        let remote: StorageNode = try StorageNode(#require(URL(string: "https://example.com/dir/")))
+        await #expect(throws: StorageError.unsupported) { try await remote.createDirectory() }
+    }
+}

@@ -364,6 +364,43 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         try await StorageOperationService.isEmpty(self, options: .none)
     }
 
+    /// Creates the directory this address names, and every missing parent above it.
+    ///
+    /// Succeeds when the directory is already there, so a caller preparing a tree
+    /// never has to ask first. A `mode` is applied to the leaf exactly — after
+    /// creation, so the umask cannot narrow it — and to an existing leaf too; only
+    /// its permission bits are used, and Windows ignores it. Throws `.notADirectory`
+    /// when an asset occupies the address or a parent. `memory://` stores nothing for
+    /// a directory, so there the directory becomes observable once something is
+    /// stored beneath it; `bundle://` and `http://` throw `.unsupported`.
+    /// - Parameter mode: The POSIX mode for the leaf, or nil for the platform default.
+    public func createDirectory(mode: UInt32? = nil) async throws(StorageError) {
+        try await StorageOperationService.createDirectory(self, mode: mode, options: .none)
+    }
+
+    /// Sets the POSIX mode of the asset or directory this address names.
+    ///
+    /// Only the permission bits are used. Throws `.notFound` when nothing is there.
+    /// Windows and `memory://`, which keep no mode, succeed without acting;
+    /// `bundle://` and `http://` throw `.unsupported`.
+    /// - Parameter mode: The POSIX mode to apply.
+    public func setPermissions(mode: UInt32) async throws(StorageError) {
+        try await StorageOperationService.setPermissions(self, mode: mode, options: .none)
+    }
+
+    /// Lists the immediate children of the directory this address names.
+    ///
+    /// One level, unlike `enumerate()`, and directories are included: a child
+    /// directory's node answers `isDirectory` true, so a caller can descend by
+    /// listing it in turn. Each child stays in this node's scheme. Returned whole
+    /// and in no guaranteed order. Throws `.notFound` when the directory does not
+    /// exist, `.notADirectory` when an asset occupies the address, and
+    /// `.unsupported` on `bundle://` and `http://`.
+    /// - Returns: A node for each immediate child.
+    public func list() async throws(StorageError) -> [StorageNode] {
+        try StorageEnumerationService.list(self, options: .none)
+    }
+
     /// Copies a borrowed string out of the core.
     ///
     /// Every address accessor returns a pointer into the node, valid until the node is

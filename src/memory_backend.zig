@@ -617,6 +617,122 @@ pub const MemoryBackend = struct {
         return Self.hasPrefixLocked(prefix);
     }
 
+    /// Checks that a directory could stand at the address, storing nothing.
+    ///
+    /// Directories are implicit prefixes here, so an empty one cannot exist and there
+    /// is nothing to create: the directory becomes observable — to `exists`, `list`
+    /// and a nesting `move` — once something is stored beneath it, which a session
+    /// already does at any keypath. What *can* be wrong is an asset in the way, at
+    /// the address or at one of its parents, which is `NotADirectory` as it would be
+    /// on disk. The mode is accepted and ignored, since this store keeps none.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to create.
+    /// - `mode`: Accepted for the shared shape, and ignored.
+    pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
+        _ = self;
+        _ = mode;
+        const leaf = std.mem.trimEnd(u8, node.path(), "/");
+
+        try Self.lockShared(io);
+        defer Self.lock.unlockShared(io);
+
+        var entries = Self.cache.valueIterator();
+        while (entries.next()) |entry| {
+            // An asset whose path is the leaf, or a whole-component prefix of it,
+            // stands where a directory in the chain would have to be.
+            if (!std.mem.startsWith(u8, leaf, entry.path)) continue;
+            if (leaf.len == entry.path.len or leaf[entry.path.len] == '/') {
+                log.debug("{s}:{d} :: an asset occupies the directory chain [{s}] [{s}]", .{
+                    @src().file, @src().line, node.urlString(), entry.path,
+                });
+                return mod.StorageError.NotADirectory;
+            }
+        }
+    }
+
+    /// Accepts a mode for an asset or directory that exists, storing nothing.
+    ///
+    /// This store keeps no permissions, so the only answer with content is whether
+    /// anything is there: `NotFound` when it is not, on the same terms as `exists`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory whose mode is set.
+    /// - `mode`: Accepted for the shared shape, and ignored.
+    pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
+        _ = mode;
+        if (!try self.exists(io, node)) return mod.StorageError.NotFound;
+    }
+
+    /// Snapshots the immediate children of the keypath the address names.
+    ///
+    /// A child directory is inferred from a stored path that runs on past the next
+    /// separator, and is yielded once however much lies beneath it. Taken under the
+    /// shared lock and released before the first `next`, like `enumerate`. Fails
+    /// with `NotADirectory` when an asset is stored at the address itself — the exact
+    /// key wins, as in `move` — and with `NotFound` when nothing is stored beneath it,
+    /// which is the only way a directory can be absent here.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose children are listed.
+    /// - Returns: An open listing; the caller must close it.
+    pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
+        // Built here rather than by `directoryPrefix`, because the root keypath has
+        // to match every stored path rather than none of them.
+        const leaf = std.mem.trimEnd(u8, node.path(), "/");
+        const prefix = if (leaf.len == 0)
+            try self.allocator.dupe(u8, "")
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}/", .{leaf});
+        defer self.allocator.free(prefix);
+
+        // Keyed by the child's URL so a directory with many entries beneath it is
+        // yielded once; the map owns nothing, the list below owns every URL.
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.allocator);
+        var urls: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (urls.items) |url| self.allocator.free(url);
+            urls.deinit(self.allocator);
+        }
+
+        {
+            try Self.lockShared(io);
+            defer Self.lock.unlockShared(io);
+
+            var entries = Self.cache.valueIterator();
+            while (entries.next()) |entry| {
+                if (std.mem.eql(u8, entry.path, leaf)) return mod.StorageError.NotADirectory;
+                if (!std.mem.startsWith(u8, entry.path, prefix)) continue;
+
+                const rest = entry.path[prefix.len..];
+                const cut = std.mem.indexOfScalar(u8, rest, '/');
+                const name = rest[0 .. cut orelse rest.len];
+                if (name.len == 0) continue;
+                const url = try mod.NodeUrl.childUrl(self.allocator, node.urlString(), name, cut != null);
+                const slot = seen.getOrPut(self.allocator, url) catch |err| {
+                    self.allocator.free(url);
+                    return err;
+                };
+                if (slot.found_existing) {
+                    self.allocator.free(url);
+                    continue;
+                }
+                urls.append(self.allocator, url) catch |err| {
+                    _ = seen.remove(url);
+                    self.allocator.free(url);
+                    return err;
+                };
+            }
+        }
+
+        if (urls.items.len == 0) return mod.StorageError.NotFound;
+        return .{ .snapshot = .{
+            .allocator = self.allocator,
+            .urls = try urls.toOwnedSlice(self.allocator),
+        } };
+    }
+
     /// Releases every stored asset.
     ///
     /// Frees both the keys and the entries behind them, so every slice any node read
@@ -1122,4 +1238,44 @@ test "memory backend etags survive a reset" {
     // The etag is a wall-clock reading rather than a counter, so emptying the
     // store cannot hand back a value a caller has already seen.
     try std.testing.expect(!std.mem.eql(u8, before, node.etag.?));
+}
+
+test "memory backend models a directory as the prefix beneath it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var backend = mod.MemoryBackend.init(allocator);
+    defer backend.deinit();
+
+    var directory = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/modelled/");
+    defer directory.deinit();
+
+    // Nothing is stored for a directory, so creating one leaves nothing to find
+    // until something lands beneath it — the documented edge of this model.
+    try backend.createDirectory(io, &directory, 0o700);
+    try std.testing.expect(!try backend.exists(io, &directory));
+    try std.testing.expectError(mod.StorageError.NotFound, backend.list(io, &directory));
+    try std.testing.expectError(mod.StorageError.NotFound, backend.setPermissions(io, &directory, 0o700));
+
+    for ([_][]const u8{ "a.bin", "sub/b.bin", "sub/c.bin" }) |name| {
+        // SAFETY: `bufPrint` writes the URL before anything reads it, and only the
+        // slice it returns is used.
+        var buffer: [96]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buffer, "memory:///backend/modelled/{s}", .{name});
+        var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer asset.deinit();
+        try backend.open(io, &asset);
+        try backend.save(io, &asset);
+    }
+
+    // Two assets beneath `sub/` still make one child directory.
+    var listing = try backend.list(io, &directory);
+    defer listing.close();
+    var seen: usize = 0;
+    while (try listing.next()) |url| {
+        try std.testing.expect(std.mem.eql(u8, url, "memory://localhost/backend/modelled/a.bin") or
+            std.mem.eql(u8, url, "memory://localhost/backend/modelled/sub/"));
+        seen += 1;
+    }
+    try std.testing.expectEqual(2, seen);
+    try backend.setPermissions(io, &directory, 0o700);
 }

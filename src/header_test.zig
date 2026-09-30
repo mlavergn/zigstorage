@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = std.log.scoped(.zigstorage_header_test);
 const mod = @import("zigstorage");
 
 /// The hand-written C header, as a C compiler sees it.
@@ -387,4 +388,90 @@ test "c surface carries a request timeout onto the node's backend" {
     var probe: Capture = .{};
     _ = c.inferise_storage_exists(node, &options, &probe, Capture.receive);
     try std.testing.expectEqual(@as(u64, 2_500), handle.backend.https.timeout_ms);
+}
+
+test "c surface creates a directory, sets its mode, and lists it" {
+    if (mod.is_windows) return error.SkipZigTest;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // SAFETY: filled by `io.random` on the next line, before anything reads it.
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    const root = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-ffi-dir-{x}", .{std.mem.readInt(u64, &seed, .little)});
+    defer allocator.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| {
+        log.warn("{s}:{d} :: leaked temp dir [{s}] [{t}]", .{ @src().file, @src().line, root, err });
+    };
+
+    const url = try std.fmt.allocPrintSentinel(allocator, "file://{s}/made/", .{root}, 0);
+    defer allocator.free(url);
+    const node = c.inferise_storage_node_create(url.ptr);
+    try std.testing.expect(node != null);
+    defer c.inferise_storage_node_free(node);
+
+    // Submissions run concurrently, so each is drained before the next is sent:
+    // re-initialising after a deinit is how these tests order two operations.
+    var created: Capture = .{};
+    _ = c.inferise_storage_create_directory(node, 0o700, true, null, &created, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, created.code);
+
+    const leaf = try std.fmt.allocPrint(allocator, "{s}/made", .{root});
+    defer allocator.free(leaf);
+    const stat = try std.Io.Dir.cwd().statFile(io, leaf, .{});
+    try std.testing.expectEqual(@as(u32, 0o700), @as(u32, stat.permissions.toMode()) & 0o7777);
+
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    var permitted: Capture = .{};
+    _ = c.inferise_storage_set_permissions(node, 0o750, null, &permitted, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, permitted.code);
+    const after = try std.Io.Dir.cwd().statFile(io, leaf, .{});
+    try std.testing.expectEqual(@as(u32, 0o750), @as(u32, after.permissions.toMode()) & 0o7777);
+
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    const parent_url = try std.fmt.allocPrintSentinel(allocator, "file://{s}", .{root}, 0);
+    defer allocator.free(parent_url);
+    const parent = c.inferise_storage_node_create(parent_url.ptr);
+    defer c.inferise_storage_node_free(parent);
+
+    var listing: ?*c.inferise_storage_iterator = null;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_list_open(parent, null, &listing))));
+    defer c.inferise_storage_enumerate_close(listing);
+
+    var bytes: [*c]const u8 = null;
+    var length: usize = 0;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_enumerate_next(listing, &bytes, &length))));
+    // The child directory crosses as a directory address.
+    try std.testing.expect(std.mem.endsWith(u8, bytes[0..length], "/made/"));
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_enumerate_next(listing, &bytes, &length))));
+    try std.testing.expectEqual(0, length);
+}
+
+test "c surface reports the directory operations' failures" {
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const node = c.inferise_storage_node_create("memory:///ffi/directories/absent/");
+    defer c.inferise_storage_node_free(node);
+
+    var permitted: Capture = .{};
+    _ = c.inferise_storage_set_permissions(node, 0o700, null, &permitted, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_NOT_FOUND, permitted.code);
+
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    var listing: ?*c.inferise_storage_iterator = null;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_NOT_FOUND, @as(c_int, @intCast(c.inferise_storage_list_open(node, null, &listing))));
+    try std.testing.expect(listing == null);
+
+    const remote = c.inferise_storage_node_create("https://example.com/dir/");
+    defer c.inferise_storage_node_free(remote);
+    var refused: Capture = .{};
+    _ = c.inferise_storage_create_directory(remote, 0, false, null, &refused, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_UNSUPPORTED, refused.code);
 }

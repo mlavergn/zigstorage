@@ -96,6 +96,44 @@ pub const Conformance = struct {
         try context.enumerateFindsAssetsUnderPrefix();
         try context.enumerateDoesNotMatchSiblingNamePrefix();
         try context.directoryAddressIsRejected();
+        try context.createDirectoryToleratesAnExistingOne();
+        try context.createDirectoryRefusesAnAssetInTheWay();
+        try context.aCreatedDirectoryHoldsWhatIsStoredBeneathIt();
+        try context.setPermissionsRequiresPresence();
+        try context.listYieldsImmediateChildren();
+        try context.listDoesNotMatchSiblingNamePrefix();
+        try context.listedAddressesRoundTrip();
+        try context.listMissingIsNotFound();
+        try context.listAnAssetIsNotADirectory();
+    }
+
+    /// Asserts that a backend with no directories refuses all three directory
+    /// operations with `Unsupported`.
+    ///
+    /// The counterpart to `runAll` for `bundle://` and `http://`, which cannot run the
+    /// full suite — one is read-only and the other has no listing — but must still
+    /// answer these three the same way wherever they are asked. Every spelling is
+    /// tried, a mode and none, a directory address and an asset one, so no argument
+    /// can slip a backend past the refusal. Fails with whatever the backend or an
+    /// assertion reported.
+    ///
+    /// - `Backend`: The backend type under test.
+    /// - `backend`: The backend under test.
+    /// - `allocator`: Allocator to draw from.
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `prefix`: URL prefix such that `prefix ++ "/name"` addresses the backend.
+    pub fn runDirectoryUnsupported(comptime Backend: type, backend: *Backend, allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) !void {
+        for ([_][]const u8{ "dir/", "asset.json" }) |name| {
+            const url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, name });
+            defer allocator.free(url);
+            var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+            defer node.deinit();
+
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.createDirectory(io, &node, null));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.createDirectory(io, &node, 0o700));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.setPermissions(io, &node, 0o600));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.list(io, &node));
+        }
     }
 
     /// Binds the whole case set to one backend under test.
@@ -1069,6 +1107,223 @@ pub const Conformance = struct {
                 try std.testing.expectError(
                     mod.StorageError.NotADirectory,
                     self.backend.open(self.io, &directory),
+                );
+            }
+
+            /// Opens a listing of `name` and collects every URL it yields.
+            ///
+            /// A listing's order is not part of the contract, so the cases assert on
+            /// the collected set rather than on a sequence.
+            ///
+            /// - `name`: The directory's name within the case's prefix.
+            /// - Returns: The yielded URLs, each owned by the caller, in the slice the
+            ///   caller frees.
+            fn collectListing(self: Case, name: []const u8) ![][]const u8 {
+                var directory = try self.node(name);
+                defer directory.deinit();
+
+                var listing = try self.backend.list(self.io, &directory);
+                defer listing.close();
+
+                var urls: std.ArrayList([]const u8) = .empty;
+                errdefer {
+                    for (urls.items) |url| self.allocator.free(url);
+                    urls.deinit(self.allocator);
+                }
+                while (try listing.next()) |url| {
+                    const copy = try self.allocator.dupe(u8, url);
+                    errdefer self.allocator.free(copy);
+                    try urls.append(self.allocator, copy);
+                }
+                return urls.toOwnedSlice(self.allocator);
+            }
+
+            /// Releases what `collectListing` handed back.
+            ///
+            /// - `urls`: The collected URLs.
+            fn freeListing(self: Case, urls: [][]const u8) void {
+                for (urls) |url| self.allocator.free(url);
+                self.allocator.free(urls);
+            }
+
+            /// Asserts that creating a directory that is already there succeeds.
+            ///
+            /// A caller preparing a tree should not have to ask first, and asking first
+            /// could never be race-free anyway. The mode is accepted either way; whether
+            /// it is kept is the medium's business and is asserted where there is one.
+            fn createDirectoryToleratesAnExistingOne(self: Case) !void {
+                var directory = try self.node("mkdir/deep/leaf/");
+                defer directory.deinit();
+
+                try self.backend.createDirectory(self.io, &directory, null);
+                try self.backend.createDirectory(self.io, &directory, null);
+                try self.backend.createDirectory(self.io, &directory, 0o755);
+            }
+
+            /// Asserts that a directory will not be created where an asset stands,
+            /// at the address itself or at any parent.
+            ///
+            /// A directory and an asset cannot share an address, and reporting the
+            /// collision is what stops a caller building a tree it can never populate.
+            fn createDirectoryRefusesAnAssetInTheWay(self: Case) !void {
+                var asset = try self.seed("mkdir-occupied.bin", "x");
+                defer asset.deinit();
+
+                var leaf = try self.node("mkdir-occupied.bin/");
+                defer leaf.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotADirectory,
+                    self.backend.createDirectory(self.io, &leaf, null),
+                );
+
+                var below = try self.node("mkdir-occupied.bin/below/");
+                defer below.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotADirectory,
+                    self.backend.createDirectory(self.io, &below, null),
+                );
+            }
+
+            /// Asserts that a created directory takes an asset and then lists it.
+            ///
+            /// Only what every backend guarantees: `memory://` stores nothing for an
+            /// empty directory, so the directory is asserted once something is beneath
+            /// it rather than the moment it is created.
+            fn aCreatedDirectoryHoldsWhatIsStoredBeneathIt(self: Case) !void {
+                var directory = try self.node("mkdir-tree/");
+                defer directory.deinit();
+                try self.backend.createDirectory(self.io, &directory, null);
+
+                var leaf = try self.seed("mkdir-tree/leaf.bin", "leaf");
+                defer leaf.deinit();
+                try std.testing.expect(try self.backend.exists(self.io, &directory));
+
+                const urls = try self.collectListing("mkdir-tree/");
+                defer self.freeListing(urls);
+                try std.testing.expectEqual(1, urls.len);
+                try std.testing.expect(std.mem.endsWith(u8, urls[0], "/mkdir-tree/leaf.bin"));
+            }
+
+            /// Asserts that setting a mode needs something to set it on.
+            ///
+            /// Absent is `NotFound`, as for every other operation on something that is
+            /// not there; an asset and a directory both take one.
+            fn setPermissionsRequiresPresence(self: Case) !void {
+                var missing = try self.node("chmod-missing.bin");
+                defer missing.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.setPermissions(self.io, &missing, 0o600),
+                );
+
+                var asset = try self.seed("chmod/asset.bin", "x");
+                defer asset.deinit();
+                try self.backend.setPermissions(self.io, &asset, 0o600);
+
+                var directory = try self.node("chmod/");
+                defer directory.deinit();
+                try self.backend.setPermissions(self.io, &directory, 0o700);
+            }
+
+            /// Asserts that a listing is one level deep and marks its directories.
+            ///
+            /// The difference from `enumerate` is the whole point: the immediate
+            /// children, a subdirectory once however much is beneath it, and never
+            /// anything further down. A child directory is spelled so that a node
+            /// built from it answers `isDirectory` — which is what lets a caller
+            /// descend by listing it in turn.
+            fn listYieldsImmediateChildren(self: Case) !void {
+                var one = try self.seed("ls/one.bin", "1");
+                defer one.deinit();
+                var two = try self.seed("ls/sub/two.bin", "2");
+                defer two.deinit();
+                var three = try self.seed("ls/sub/deeper/three.bin", "3");
+                defer three.deinit();
+
+                // With and without the trailing slash, which name the same directory.
+                for ([_][]const u8{ "ls/", "ls" }) |name| {
+                    const urls = try self.collectListing(name);
+                    defer self.freeListing(urls);
+                    try std.testing.expectEqual(2, urls.len);
+
+                    var assets: usize = 0;
+                    var directories: usize = 0;
+                    for (urls) |url| {
+                        var child = try mod.Node.init(self.allocator, self.io, .{ .block = .empty }, url);
+                        defer child.deinit();
+                        if (child.isDirectory()) {
+                            try std.testing.expect(std.mem.endsWith(u8, url, "/ls/sub/"));
+                            directories += 1;
+                        } else {
+                            try std.testing.expect(std.mem.endsWith(u8, url, "/ls/one.bin"));
+                            assets += 1;
+                        }
+                    }
+                    try std.testing.expectEqual(1, assets);
+                    try std.testing.expectEqual(1, directories);
+                }
+            }
+
+            /// Asserts that a listing matches on the path separator.
+            ///
+            /// The same guarantee `enumerate` makes: `lsp.bin` shares a name prefix
+            /// with `lsp/` without being inside it.
+            fn listDoesNotMatchSiblingNamePrefix(self: Case) !void {
+                var inside = try self.seed("lsp/inside.bin", "in");
+                defer inside.deinit();
+                var sibling = try self.seed("lsp.bin", "out");
+                defer sibling.deinit();
+
+                const urls = try self.collectListing("lsp/");
+                defer self.freeListing(urls);
+                try std.testing.expectEqual(1, urls.len);
+                try std.testing.expect(std.mem.endsWith(u8, urls[0], "/lsp/inside.bin"));
+            }
+
+            /// Asserts that a listed address reaches the asset it names.
+            ///
+            /// A listing is only useful if what it yields can be addressed again, by
+            /// this backend, without the caller rebuilding anything.
+            fn listedAddressesRoundTrip(self: Case) !void {
+                var asset = try self.seed("ls-trip/asset.bin", Self.payload);
+                defer asset.deinit();
+
+                const urls = try self.collectListing("ls-trip/");
+                defer self.freeListing(urls);
+                try std.testing.expectEqual(1, urls.len);
+
+                var listed = try mod.Node.init(self.allocator, self.io, .{ .block = .empty }, urls[0]);
+                defer listed.deinit();
+                try std.testing.expect(listed.eql(&asset));
+                const bytes = try self.readAll(&listed);
+                defer self.allocator.free(bytes);
+                try std.testing.expectEqualStrings(Self.payload, bytes);
+            }
+
+            /// Asserts that listing a directory that is not there fails with
+            /// `NotFound`.
+            ///
+            /// An empty listing would make a typo'd address look like an empty
+            /// directory.
+            fn listMissingIsNotFound(self: Case) !void {
+                var directory = try self.node("ls-absent/");
+                defer directory.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotFound,
+                    self.backend.list(self.io, &directory),
+                );
+            }
+
+            /// Asserts that listing an asset fails with `NotADirectory`.
+            ///
+            /// An asset has no children, and saying so is different from saying it is
+            /// not there.
+            fn listAnAssetIsNotADirectory(self: Case) !void {
+                var asset = try self.seed("ls-asset.bin", "x");
+                defer asset.deinit();
+                try std.testing.expectError(
+                    mod.StorageError.NotADirectory,
+                    self.backend.list(self.io, &asset),
                 );
             }
         };

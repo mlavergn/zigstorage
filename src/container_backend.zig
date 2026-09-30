@@ -411,6 +411,53 @@ pub const ContainerBackend = struct {
         return self.file.exists(io, &resolved);
     }
 
+    /// Creates the resolved directory and every missing parent beneath the container.
+    ///
+    /// Resolved through the container's confinement first, so no spelling of the
+    /// address can create anything outside it; the file backend does the rest,
+    /// including setting `mode` on the leaf after creation.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to create.
+    /// - `mode`: The POSIX mode for the leaf, or null for the platform default.
+    pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.createDirectory(io, &resolved, mode);
+    }
+
+    /// Sets the POSIX mode of the resolved asset or directory.
+    ///
+    /// Resolves the address and hands the work to the file backend, which is the
+    /// whole of what this scheme adds: the directory is derived rather than
+    /// spelled, and everything below it is an ordinary file operation.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory whose mode is set.
+    /// - `mode`: The POSIX mode to apply.
+    pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.setPermissions(io, &resolved, mode);
+    }
+
+    /// Snapshots the immediate children of the resolved directory, as `container://`
+    /// addresses.
+    ///
+    /// Unlike `enumerate`, which yields the real `file://` paths it walks, each child
+    /// is addressed beneath the caller's own `container://` URL: one level has no
+    /// mapping to invent, and an address in this scheme is what keeps a node built
+    /// from it inside the container.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose children are listed.
+    /// - Returns: An open listing; the caller must close it.
+    pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.listChildren(io, &resolved, node.urlString());
+    }
+
     /// Resolves a container address to the `file://` node addressing the same asset.
     ///
     /// A throwaway carrier for the address: the file backend this one owns does
@@ -849,6 +896,48 @@ test "container backend enumerate yields file urls" {
     // The container node resolves to a real path, so the walk reports `file://`.
     try std.testing.expect(std.mem.startsWith(u8, url, "file://"));
     try std.testing.expect(std.mem.endsWith(u8, url, "one.json"));
+}
+
+test "container backend lists children as container addresses" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "container-list");
+    defer temp.deinit();
+
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    defer backend.deinit();
+
+    var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///tree/branch/");
+    defer nested.deinit();
+    try backend.createDirectory(io, &nested, null);
+
+    var tree = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///tree/");
+    defer tree.deinit();
+    var listing = try backend.list(io, &tree);
+    defer listing.close();
+
+    // Unlike `enumerate`, one level is addressed in the container's own terms, so
+    // a node built from it stays confined.
+    const url = (try listing.next()).?;
+    try std.testing.expectEqualStrings("container://localhost/tree/branch/", url);
+    try std.testing.expectEqual(@as(?[]const u8, null), try listing.next());
+}
+
+test "container backend confines the directory operations" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp/zigstorage-pinned");
+    defer backend.deinit();
+
+    // The same climb the byte operations refuse, refused before anything is created,
+    // chmodded or read outside the container.
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///../../tmp/escaped/");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.createDirectory(io, &node, 0o700));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.setPermissions(io, &node, 0o700));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.list(io, &node));
 }
 
 test "container backend derives the container directory from the environment" {

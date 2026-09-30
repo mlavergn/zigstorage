@@ -1075,6 +1075,47 @@ export fn inferise_storage_stream(handle: ?*mod.Node, request: ?*const ReadReque
     return .ok;
 }
 
+/// Creates the directory the node addresses, and every missing parent above it.
+///
+/// Succeeds when the directory is already there. With `has_mode` set, `mode` is
+/// applied to the leaf exactly — after creation, so the umask cannot narrow it —
+/// and to an existing leaf too; only its permission bits are used, and Windows
+/// ignores it. Reports `notADirectory` when an asset occupies the address or a
+/// parent. `memory://` stores nothing for a directory, so there it only checks that
+/// nothing is in the way; `bundle://` and `http://` report `unsupported`.
+///
+/// - `handle`: The node the operation runs against.
+/// - `mode`: The POSIX mode for the leaf; read only when `has_mode` is set.
+/// - `has_mode`: Whether `mode` is given, standing in for Zig's optional.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_create_directory(handle: ?*mod.Node, mode: u32, has_mode: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    const leaf_mode: ?u32 = if (has_mode) mode else null;
+    call.submit(mod.Node.createDirectory, .{leaf_mode}, Bridge.empty);
+    return .ok;
+}
+
+/// Sets the POSIX mode of the asset or directory the node addresses.
+///
+/// Only the permission bits are used. Reports `notFound` when nothing is there;
+/// Windows and `memory://`, which keep no mode, succeed without acting once the
+/// address is known to exist. `bundle://` and `http://` report `unsupported`.
+///
+/// - `handle`: The node the operation runs against.
+/// - `mode`: The POSIX mode to apply.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_set_permissions(handle: ?*mod.Node, mode: u32, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.Node.setPermissions, .{mode}, Bridge.empty);
+    return .ok;
+}
+
 // -----------------------------------------------------------------------------
 // Enumeration
 //
@@ -1110,7 +1151,39 @@ export fn inferise_storage_enumerate_open(handle: ?*mod.Node, options: ?*const O
     return .ok;
 }
 
-/// Advances the walk by one asset.
+/// Opens a listing of the immediate children of the directory the node addresses.
+///
+/// One level, unlike `inferise_storage_enumerate_open`, and directories are
+/// included: a child directory's URL ends in a separator, so a handle built from it
+/// reports `inferise_storage_node_is_directory` true. Each URL is built from the
+/// node's own address, so it stays in the node's scheme and beneath its root. The
+/// children are collected here, in no guaranteed order, and are read back with
+/// `inferise_storage_enumerate_next` and released with
+/// `inferise_storage_enumerate_close` exactly as a walk is. Reports `notFound`
+/// when the directory does not exist and `notADirectory` when an asset occupies the
+/// address; `bundle://` and `http://` report `unsupported`.
+///
+/// - `handle`: The directory whose children are listed.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `out`: Where the open listing is written; the caller must close it.
+/// - Returns: `ok`, or the code for why the listing could not be opened.
+export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
+    const node = handle orelse return .invalidState;
+    if (acquireRuntime() == null) return .invalidState;
+    defer releaseRuntime();
+    const out_iterator = out orelse return .invalidState;
+
+    const allocator = Runtime.allocator();
+    const iterator = allocator.create(mod.NodeIterator) catch return .outOfMemory;
+    iterator.* = openListing(node, options) catch |err| {
+        allocator.destroy(iterator);
+        return ErrorCode.from(err);
+    };
+    out_iterator.* = iterator;
+    return .ok;
+}
+
+/// Advances the walk by one asset, or the listing by one child.
 ///
 /// Exhaustion is reported as success with a null `url` and a `length` of zero rather
 /// than as an error, so a caller loops until one of them says stop. The URL is
@@ -1653,6 +1726,19 @@ fn openWalk(node: *mod.Node, options: ?*const Options) mod.StorageError!mod.Node
     // submitted operations — there is no shared state left to avoid touching.
     try applyOverrides(node, options);
     return node.enumerate();
+}
+
+/// Opens a listing, honouring any per-call override.
+///
+/// The listing counterpart of `openWalk`, split out for the same reason: the
+/// failure paths must release the runtime exactly once.
+///
+/// - `node`: The directory whose children are listed.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - Returns: An open listing; the caller must close it.
+fn openListing(node: *mod.Node, options: ?*const Options) mod.StorageError!mod.NodeIterator {
+    try applyOverrides(node, options);
+    return node.list();
 }
 
 /// Copies an optional C string.

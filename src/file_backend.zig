@@ -697,6 +697,119 @@ pub const FileBackend = struct {
         return try Self.statPath(io, path) != null;
     }
 
+    /// Creates the addressed directory and every missing parent above it.
+    ///
+    /// Succeeds when the directory is already there. The parents take the platform
+    /// default; a non-null `mode` is set on the leaf *after* creation, and on an
+    /// existing leaf too, so the umask cannot narrow it. Fails with `NotADirectory`
+    /// when a file occupies the address or one of its parents.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to create.
+    /// - `mode`: The POSIX mode for the leaf, or null for the platform default.
+    pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+        const target = Self.withoutTrailingSeparator(path);
+
+        if (try Self.statPath(io, target)) |stat| {
+            if (stat.kind != .directory) {
+                log.debug("{s}:{d} :: an asset occupies the directory address [{s}]", .{
+                    @src().file, @src().line, target,
+                });
+                return mod.StorageError.NotADirectory;
+            }
+        } else {
+            std.Io.Dir.cwd().createDirPath(io, target) catch |err| {
+                log.debug("{s}:{d} :: cannot create directory [{s}] [{t}]", .{
+                    @src().file, @src().line, target, err,
+                });
+                return Self.mapError(err);
+            };
+        }
+
+        const bits = mode orelse return;
+        try Self.applyMode(io, target, bits);
+    }
+
+    /// Sets the POSIX mode of the addressed file or directory.
+    ///
+    /// Fails with `NotFound` when nothing is there. On Windows, which has no POSIX
+    /// mode, it succeeds without acting once the address is known to exist.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset or directory whose mode is set.
+    /// - `mode`: The POSIX mode to apply; only the permission bits are used.
+    pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+
+        if (try Self.statPath(io, path) == null) return mod.StorageError.NotFound;
+        try Self.applyMode(io, path, mode);
+    }
+
+    /// Snapshots the immediate children of the addressed directory.
+    ///
+    /// Each child is addressed beneath this node's own URL, a directory with a
+    /// trailing separator. Fails with `NotFound` when the directory is absent and
+    /// `NotADirectory` when a file occupies the address.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose children are listed.
+    /// - Returns: An open listing; the caller must close it.
+    pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
+        return self.listChildren(io, node, node.urlString());
+    }
+
+    /// Snapshots the immediate children of the directory `node` resolves to,
+    /// addressing each beneath `base_url`.
+    ///
+    /// Public because `container://` and `bundle://` resolve to a `file://` node but
+    /// must hand back addresses in their own scheme — the same terms on which
+    /// `mapError` and `isConfined` are shared. Deriving the children from the address
+    /// rather than the path is also what keeps a rooted backend's listing beneath its
+    /// root instead of spelling the real path.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The `file://` directory whose children are read.
+    /// - `base_url`: The canonical address each child's URL is built beneath.
+    /// - Returns: An open listing; the caller must close it.
+    pub fn listChildren(self: *Self, io: std.Io, node: *mod.Node, base_url: []const u8) mod.StorageError!mod.NodeIterator {
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+
+        var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| {
+            return Self.mapError(err);
+        };
+        defer dir.close(io);
+
+        var urls: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (urls.items) |url| self.allocator.free(url);
+            urls.deinit(self.allocator);
+        }
+
+        var entries = dir.iterate();
+        while (true) {
+            const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
+            const is_directory = switch (entry.kind) {
+                .directory => true,
+                // Resolved through, so a link to a directory lists as the directory
+                // it reaches and a node built from it can be listed in turn.
+                .sym_link, .unknown => Self.entryIsDirectory(io, dir, entry.name),
+                else => false,
+            };
+            const url = try mod.NodeUrl.childUrl(self.allocator, base_url, entry.name, is_directory);
+            errdefer self.allocator.free(url);
+            try urls.append(self.allocator, url);
+        }
+
+        return .{ .snapshot = .{
+            .allocator = self.allocator,
+            .urls = try urls.toOwnedSlice(self.allocator),
+        } };
+    }
+
     /// Reports whether a relative address stays inside a root.
     ///
     /// **The containment rule every rooted scheme shares.** `container://` and any
@@ -875,6 +988,55 @@ pub const FileBackend = struct {
         };
         defer file.close(io);
         return file.stat(io) catch |err| Self.mapError(err);
+    }
+
+    /// Sets a path's POSIX mode, or does nothing on Windows, which has none.
+    ///
+    /// Only the permission bits (`0o7777`) are applied, so a caller passing a full
+    /// `st_mode` cannot smuggle a file-type bit into the call.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The filesystem path whose mode is set.
+    /// - `mode`: The POSIX mode to apply.
+    fn applyMode(io: std.Io, path: []const u8, mode: u32) mod.StorageError!void {
+        // A comptime branch rather than an early return, so the POSIX spelling of
+        // the permissions is never analysed on a target whose type lacks it.
+        if (mod.is_windows) {
+            log.debug("{s}:{d} :: no POSIX mode on Windows [{s}]", .{ @src().file, @src().line, path });
+        } else {
+            const bits: std.posix.mode_t = @intCast(mode & 0o7777);
+            std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(bits), .{}) catch |err| {
+                log.debug("{s}:{d} :: cannot set mode [{s}] [{t}]", .{ @src().file, @src().line, path, err });
+                return Self.mapError(err);
+            };
+        }
+    }
+
+    /// Reports whether a directory entry resolves to a directory, following links.
+    ///
+    /// A link that cannot be followed — dangling, or unreadable — answers false, so
+    /// it lists as an asset rather than failing the whole listing.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `dir`: The directory holding the entry.
+    /// - `name`: The entry's name within `dir`.
+    /// - Returns: Whether the entry resolves to a directory.
+    fn entryIsDirectory(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+        const stat = dir.statFile(io, name, .{}) catch return false;
+        return stat.kind == .directory;
+    }
+
+    /// Drops trailing separators from a filesystem path, keeping a bare root.
+    ///
+    /// A directory address carries its trailing slash into the resolved path, which
+    /// the directory-creating calls need not see.
+    ///
+    /// - `path`: The resolved filesystem path.
+    /// - Returns: The path without trailing separators, borrowed from `path`.
+    fn withoutTrailingSeparator(path: []const u8) []const u8 {
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        if (trimmed.len == 0) return path[0..@min(path.len, 1)];
+        return trimmed;
     }
 
     /// Creates the parent directory chain for `path`.
@@ -1478,6 +1640,170 @@ test "file backend passes the conformance suite" {
     const prefix = try temp.urlPrefix(&buffer);
 
     try mod.Conformance.runAll(mod.FileBackend, &backend, allocator, io, prefix);
+}
+
+/// Reads the permission bits of `path` straight from the filesystem.
+///
+/// The library exposes no mode attribute, so the tests of `createDirectory` and
+/// `setPermissions` observe what they did through `std` instead.
+///
+/// - `io`: I/O implementation the operation runs under.
+/// - `path`: The filesystem path to stat.
+/// - Returns: The path's permission bits.
+fn modeOf(io: std.Io, path: []const u8) !u32 {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    return @as(u32, stat.permissions.toMode()) & 0o7777;
+}
+
+test "file backend creates a directory tree with an exact leaf mode" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "mkdir");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    const url = try std.fmt.allocPrint(allocator, "file://{s}/one/two/three/", .{temp.path});
+    defer allocator.free(url);
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+    defer node.deinit();
+
+    // A mode the default umask would narrow, so passing proves it was set rather
+    // than merely requested at creation.
+    try backend.createDirectory(io, &node, 0o770);
+    const leaf = try std.fmt.allocPrint(allocator, "{s}/one/two/three", .{temp.path});
+    defer allocator.free(leaf);
+    try std.testing.expectEqual(@as(u32, 0o770), try modeOf(io, leaf));
+    try std.testing.expect(try backend.exists(io, &node));
+
+    // Already there is success, and the mode is still applied.
+    try backend.createDirectory(io, &node, 0o700);
+    try std.testing.expectEqual(@as(u32, 0o700), try modeOf(io, leaf));
+    try backend.createDirectory(io, &node, null);
+    try std.testing.expectEqual(@as(u32, 0o700), try modeOf(io, leaf));
+}
+
+test "file backend refuses a directory where an asset stands" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "mkdir-file");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    const file_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied", .{temp.path});
+    defer allocator.free(file_url);
+    var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
+    defer file.deinit();
+    try backend.open(io, &file);
+    try backend.save(io, &file);
+
+    const leaf_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied/", .{temp.path});
+    defer allocator.free(leaf_url);
+    var leaf = try mod.Node.init(allocator, io, .{ .block = .empty }, leaf_url);
+    defer leaf.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, backend.createDirectory(io, &leaf, null));
+
+    const nested_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied/below/", .{temp.path});
+    defer allocator.free(nested_url);
+    var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, nested_url);
+    defer nested.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, backend.createDirectory(io, &nested, null));
+}
+
+test "file backend sets the mode of an asset and a directory" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "chmod");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    const file_url = try std.fmt.allocPrint(allocator, "file://{s}/secret.txt", .{temp.path});
+    defer allocator.free(file_url);
+    var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
+    defer file.deinit();
+    try backend.open(io, &file);
+    try backend.append(io, &file, "hidden");
+    try backend.save(io, &file);
+
+    try backend.setPermissions(io, &file, 0o600);
+    const file_path = try std.fmt.allocPrint(allocator, "{s}/secret.txt", .{temp.path});
+    defer allocator.free(file_path);
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, file_path));
+
+    const dir_url = try std.fmt.allocPrint(allocator, "file://{s}/", .{temp.path});
+    defer allocator.free(dir_url);
+    var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
+    defer dir.deinit();
+    try backend.setPermissions(io, &dir, 0o750);
+    try std.testing.expectEqual(@as(u32, 0o750), try modeOf(io, temp.path));
+    // Restored so the fixture's teardown is not at the mercy of the mode.
+    try backend.setPermissions(io, &dir, 0o700);
+
+    const missing_url = try std.fmt.allocPrint(allocator, "file://{s}/absent.txt", .{temp.path});
+    defer allocator.free(missing_url);
+    var missing = try mod.Node.init(allocator, io, .{ .block = .empty }, missing_url);
+    defer missing.deinit();
+    try std.testing.expectError(mod.StorageError.NotFound, backend.setPermissions(io, &missing, 0o600));
+}
+
+test "file backend lists one level, marking directories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "list");
+    defer temp.deinit();
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    for ([_][]const u8{ "top.txt", "sub/inner.txt" }) |name| {
+        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        defer allocator.free(url);
+        var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer asset.deinit();
+        try backend.open(io, &asset);
+        try backend.save(io, &asset);
+    }
+    const empty_url = try std.fmt.allocPrint(allocator, "file://{s}/empty/", .{temp.path});
+    defer allocator.free(empty_url);
+    var empty = try mod.Node.init(allocator, io, .{ .block = .empty }, empty_url);
+    defer empty.deinit();
+    try backend.createDirectory(io, &empty, null);
+
+    const dir_url = try std.fmt.allocPrint(allocator, "file://{s}", .{temp.path});
+    defer allocator.free(dir_url);
+    var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
+    defer dir.deinit();
+
+    var listing = try backend.list(io, &dir);
+    defer listing.close();
+
+    var files: usize = 0;
+    var directories: usize = 0;
+    while (try listing.next()) |url| {
+        var child = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+        defer child.deinit();
+        // Not recursive: the nested asset never appears.
+        try std.testing.expect(std.mem.indexOf(u8, url, "inner.txt") == null);
+        if (child.isDirectory()) directories += 1 else files += 1;
+    }
+    try std.testing.expectEqual(1, files);
+    try std.testing.expectEqual(2, directories);
+
+    // A freshly created directory lists as empty rather than absent.
+    var nothing = try backend.list(io, &empty);
+    defer nothing.close();
+    try std.testing.expectEqual(@as(?[]const u8, null), try nothing.next());
 }
 
 test "file backend creates missing parent directories" {

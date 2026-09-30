@@ -61,4 +61,38 @@ enum StorageEnumerationService {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    /// Lists the immediate children of `node`, directories included.
+    ///
+    /// The core collects one level when the listing opens, so reading it back does
+    /// no further I/O and the whole of it is returned at once. The listing is closed
+    /// on every path out, including a child whose address cannot be rebuilt.
+    /// - Parameters:
+    ///   - node: The directory whose children are listed.
+    ///   - options: Per-call configuration.
+    /// - Returns: A node for each child, in no guaranteed order.
+    static func list(_ node: StorageNode, options: StorageOptionsModel) throws(StorageError) -> [StorageNode] {
+        var iterator: OpaquePointer?
+        let opened: inferise_storage_error = options.withCOptions { optionsPointer in
+            inferise_storage_list_open(node.handle, optionsPointer, &iterator)
+        }
+        guard opened == INFERISE_STORAGE_OK, let iterator else {
+            throw StorageError.from(opened)
+        }
+        defer { inferise_storage_enumerate_close(iterator) }
+
+        var children: [StorageNode] = []
+        while true {
+            var bytes: UnsafePointer<UInt8>?
+            var length: Int = 0
+            let code: inferise_storage_error = inferise_storage_enumerate_next(iterator, &bytes, &length)
+            guard code == INFERISE_STORAGE_OK else { throw StorageError.from(code) }
+            guard let bytes, length > 0 else { break }
+
+            let text: String = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
+            guard let url = URL(string: text) else { throw StorageError.invalidURL }
+            try children.append(StorageNode(url))
+        }
+        return children
+    }
 }

@@ -687,6 +687,50 @@ pub const HttpBackend = struct {
         return true;
     }
 
+    /// Refuses to create a directory on a remote endpoint, which has none.
+    ///
+    /// An object store has no directory objects to create, and a trailing slash is
+    /// an ordinary address here, so there is nothing this could honestly mean.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be created.
+    /// - `mode`: The mode it would have taken.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
+        _ = .{ self, io, mode };
+        log.debug("{s}:{d} :: http has no directories [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Refuses to set a POSIX mode over HTTP, which has no verb for one.
+    ///
+    /// Permissions on a remote object are the server's policy rather than a mode a
+    /// client sets, so reporting is honest where inventing a header would not be.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset whose mode would change.
+    /// - `mode`: The mode it would have taken.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
+        _ = .{ self, io, mode };
+        log.debug("{s}:{d} :: http cannot set a mode [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Refuses to list a remote endpoint, for the reason `enumerate` does.
+    ///
+    /// There is no standard listing verb, and one level of a listing is still a
+    /// listing.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose children would be listed.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: http cannot list [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Maps an HTTP status onto the storage error set.
     ///
     /// The backend's boundary: every status a server can answer with becomes one of
@@ -1150,6 +1194,16 @@ test "http cannot enumerate" {
     defer node.deinit();
 
     try std.testing.expectError(mod.StorageError.Unsupported, node.enumerate());
+}
+
+test "http refuses the directory operations" {
+    const allocator = std.testing.allocator;
+
+    var backend = mod.HttpBackend.init(allocator);
+    defer backend.deinit();
+
+    // Decided before any request would be built, so no server is needed.
+    try mod.Conformance.runDirectoryUnsupported(mod.HttpBackend, &backend, allocator, std.testing.io, "https://example.com");
 }
 
 test "http sends nothing while a session is being built" {

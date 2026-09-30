@@ -305,6 +305,47 @@ pub const BundleBackend = struct {
         return Self.readOnly("move");
     }
 
+    /// Refuses to create a directory inside a bundle.
+    ///
+    /// A bundle is read-only at runtime, so this gets the answer every other
+    /// mutation gets here.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be created.
+    /// - `mode`: The mode it would have taken.
+    pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
+        _ = .{ self, io, node, mode };
+        return Self.readOnly("createDirectory");
+    }
+
+    /// Refuses to change the mode of a bundled resource.
+    ///
+    /// A bundle ships inside the application; changing a resource's mode is a
+    /// mutation like any other, and gets the same answer.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The resource whose mode would change.
+    /// - `mode`: The mode it would have taken.
+    pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
+        _ = .{ self, io, node, mode };
+        return Self.readOnly("setPermissions");
+    }
+
+    /// Refuses to list a bundle directory.
+    ///
+    /// Bundle search flattens nested addresses onto the resource root, so one level
+    /// of a bundle is not something the medium answers for without inventing the
+    /// hierarchy; `enumerate` walks what a lookup resolved to instead.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory whose children would be listed.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: bundle cannot list [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Succeeds without acting: a bundle can hold nothing to commit.
     ///
     /// On the same terms as `memory://` — a bundle is immutable at runtime, so no
@@ -687,6 +728,15 @@ test "bundle backend rejects every mutation" {
     try std.testing.expectError(mod.StorageError.Unsupported, backend.truncate(io, &node, 0));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.remove(io, &node));
     try std.testing.expectError(mod.StorageError.Unsupported, backend.move(io, &node, &node));
+}
+
+test "bundle backend refuses the directory operations" {
+    const allocator = std.testing.allocator;
+
+    var backend = mod.BundleBackend.init(allocator);
+    defer backend.deinit();
+
+    try mod.Conformance.runDirectoryUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
 }
 
 test "bundle backend rejects an unknown bundle identifier" {

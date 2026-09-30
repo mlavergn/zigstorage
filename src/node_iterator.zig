@@ -91,9 +91,11 @@ const DiskWalk = struct {
     }
 };
 
-/// The matching keys as they stood when the walk opened.
+/// The matching URLs as they stood when the walk opened.
 ///
-/// Taken under a shared lock that is released before the first `next` — the lock is
+/// Two producers fill one: `memory://`'s `enumerate`, and every scheme's `list`,
+/// whose one level of children is bounded enough to collect up front. For
+/// `memory://` the snapshot is taken under a shared lock that is released before the first `next` — the lock is
 /// never held across an `Io` operation, and a caller that abandons the walk cannot
 /// stall writers. The consequence, matching the Swift package, is that the walk
 /// reflects the store as it was at `open`.
@@ -132,7 +134,8 @@ const Snapshot = struct {
 /// A walk in progress over the assets beneath a `Node`.
 ///
 /// Two shapes, not four: a scheme that resolves to real paths walks the filesystem,
-/// and `memory://` walks a snapshot. `container://` and `bundle://` resolve to real
+/// and `memory://` walks a snapshot. A `list` is always a snapshot, whatever the
+/// scheme, since it reads one directory level rather than a tree. `container://` and `bundle://` resolve to real
 /// paths, so they are disk walks with nothing of their own to add — keying this
 /// union by scheme would carry four tags for two behaviours.
 ///
@@ -149,8 +152,9 @@ pub const NodeIterator = union(enum) {
 
     /// Advances the walk by one asset.
     ///
-    /// Yields every asset beneath the address the walk was opened on, recursively and
-    /// in no guaranteed order. The URL is borrowed rather than owned, and a disk walk
+    /// Opened by `enumerate`, yields every asset beneath the address, recursively;
+    /// opened by `list`, yields each immediate child, directories included. Either
+    /// way in no guaranteed order. The URL is borrowed rather than owned, and a disk walk
     /// reuses one buffer for it, so a caller keeping a URL past the following call
     /// must copy it. Reading the underlying directory can fail part-way through a
     /// disk walk; a snapshot walk cannot fail.
