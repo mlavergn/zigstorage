@@ -1087,6 +1087,14 @@ pub const FileBackend = struct {
     /// - `path`: Path whose parent directories are created.
     fn ensureParent(io: std.Io, path: []const u8) mod.StorageError!void {
         const parent = std.fs.path.dirname(path) orelse return;
+        // `createDirPath` examines a component that already exists without
+        // following links, so a parent that is a link to a directory — macOS's
+        // `/tmp` — would read as `NotDir`. A parent that resolves to a directory
+        // needs nothing; a dangling link or a link to an asset still falls
+        // through and is refused there.
+        if (std.Io.Dir.cwd().statFile(io, parent, .{})) |stat| {
+            if (stat.kind == .directory) return;
+        } else |_| {}
         std.Io.Dir.cwd().createDirPath(io, parent) catch |err| {
             log.debug("{s}:{d} :: cannot create parent [{s}] [{t}]", .{
                 @src().file, @src().line, parent, err,
@@ -1946,6 +1954,42 @@ test "file backend creates missing parent directories" {
     const bytes = try backend.read(io, &node, .all);
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("made it", bytes);
+}
+
+test "file backend stores beneath a parent that is a link to a directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "linked-parent");
+    defer temp.deinit();
+
+    const target = try std.fmt.allocPrint(allocator, "{s}/target", .{temp.path});
+    defer allocator.free(target);
+    try std.Io.Dir.cwd().createDirPath(io, target);
+    const link = try std.fmt.allocPrint(allocator, "{s}/link", .{temp.path});
+    defer allocator.free(link);
+    try std.Io.Dir.symLinkAbsolute(io, target, link, .{ .is_directory = true });
+
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    const url = try std.fmt.allocPrint(allocator, "file://{s}/file.bin", .{link});
+    defer allocator.free(url);
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+    defer node.deinit();
+
+    try backend.open(io, &node);
+    try backend.append(io, &node, "through the link");
+    try backend.save(io, &node);
+
+    const written = try std.fmt.allocPrint(allocator, "file://{s}/file.bin", .{target});
+    defer allocator.free(written);
+    var landed = try mod.Node.init(allocator, io, .{ .block = .empty }, written);
+    defer landed.deinit();
+    const bytes = try backend.read(io, &landed, .all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("through the link", bytes);
 }
 
 test "file backend leaves no temp files behind after create" {
