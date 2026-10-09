@@ -16,9 +16,6 @@
 # The released version, read from build.zig.zon (the source of truth).
 VERSION := $(shell sed -n -E 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' build.zig.zon)
 
-# The static library the Swift package links against.
-LIBRARY := zig-out/lib/libinferise_storage.a
-
 # Swift sources to format and lint.
 SWIFT_SOURCES := Sources Tests
 
@@ -37,11 +34,11 @@ DOCS_PORT := 8080
 export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
 
 .PHONY: all validate \
-        build build-zig build-swift repack release \
+        build build-zig build-swift release \
         linux windows targets error \
         test test-zig test-swift \
         format format-zig format-swift lint lint-zig lint-swift \
-        demo web cli-demo run-demo run-demo-swift \
+        cli web run-demo-swift \
         docs docs-zig docs-swift tag substyle subwiki subpull \
         st open github clone claude help clean
 
@@ -64,10 +61,10 @@ validate: clean format lint build test
 # Build both toolchains. The Zig library must exist before Swift links it.
 build: build-zig build-swift
 
-# Build the Zig library, then repair the archive (see `repack`).
+# Build the Zig library. `zig build` installs the archive already re-laid for
+# Apple's linker (zigbuildx's `Archive`), so nothing here repairs it.
 build-zig:
 	zig build
-	@$(MAKE) --no-print-directory repack
 
 # Build the Swift wrapper against the freshly built library.
 build-swift: build-zig
@@ -76,22 +73,6 @@ build-swift: build-zig
 # Build the Zig library optimized.
 release:
 	zig build -Doptimize=ReleaseSafe
-
-# Re-archive the static library so Apple's linker accepts it.
-#
-# Zig 0.16 writes archive members that are not 8-byte aligned, which ld refuses
-# ("not 8-byte aligned in ..."). Whether it trips depends on the object's size,
-# so it appears and disappears as the library grows. `libtool` pads correctly;
-# `ar x` restores mode 000, hence the chmod. Darwin only — other platforms link
-# the archive as-is.
-repack:
-	@if [ "$$(uname)" = "Darwin" ] && [ -f $(LIBRARY) ]; then \
-		rm -rf zig-out/repack && mkdir -p zig-out/repack && \
-		( cd zig-out/repack && ar x ../lib/libinferise_storage.a ) && \
-		chmod 644 zig-out/repack/*.o && \
-		libtool -static -o $(LIBRARY) zig-out/repack/*.o && \
-		rm -rf zig-out/repack; \
-	fi
 
 # ---------------------------------------------
 # Cross-compilation
@@ -105,12 +86,12 @@ repack:
 # platform mistake in `cli/` or `web/` is caught at all.
 linux:
 	zig build -Dtarget=x86_64-linux
-	zig build web cli-demo -Dtarget=x86_64-linux
+	zig build cli-exe web-exe -Dtarget=x86_64-linux
 
 # Compile for Windows.
 windows:
 	zig build -Dtarget=x86_64-windows
-	zig build web cli-demo -Dtarget=x86_64-windows
+	zig build cli-exe web-exe -Dtarget=x86_64-windows
 
 # List every target Zig can build for.
 targets:
@@ -182,22 +163,14 @@ lint-swift:
 # one in the user range, so several can run side by side. Set it to pin one.
 WEB_PORT ?=
 
+# Build and run the command-line walkthrough.
+cli:
+	zig build cli
+
 # Build and serve the web demo, which exercises CRUD, listing, and the JSON store
 # over `memory://`. Runs until interrupted.
-demo:
-	ZIGSTORAGE_WEB_PORT=$(WEB_PORT) zig build demo
-
-# Build the web demo without serving it.
 web:
-	zig build web
-
-# Build the command-line walkthrough without running it.
-cli-demo:
-	zig build cli-demo
-
-# Build and run the command-line walkthrough.
-run-demo:
-	zig build run-demo
+	ZIGSTORAGE_WEB_PORT=$(WEB_PORT) zig build web
 
 # Build and run the Swift walkthrough, mirroring the Zig one.
 run-demo-swift: build-swift
@@ -218,20 +191,12 @@ docs: docs-zig
 
 # Build the Zig API docs and serve them. Runs in the foreground; Ctrl-C stops it.
 #
-# Autodoc renders public declarations only, so the private helpers — which carry
-# the same headerdoc as everything else — would be absent. The wasm side already
-# supports including them (`namespace_members(parent, include_private)`); it is
-# the shipped front-end that asks for public members at two hardcoded call sites.
-# Flipping those in *our own emitted copy* is the Zig counterpart of the Swift
-# target's `--symbol-graph-minimum-access-level internal`. The toolchain is never
-# touched, and `zig build docs` rewrites the file each time, so the patch cannot
-# drift.
+# The docs include private declarations: `zig build docs` patches its own
+# emitted copy of autodoc's front end through `zigbuildx.Docs.includePrivate`,
+# the Zig counterpart of the Swift target's
+# `--symbol-graph-minimum-access-level internal`.
 docs-zig:
 	zig build docs
-	@sed -i.bak \
-		-e 's/type_fn_members(decl_index, false)/type_fn_members(decl_index, true)/' \
-		-e 's/namespaceMembers(decl_index, false)/namespaceMembers(decl_index, true)/' \
-		zig-out/docs/main.js && rm -f zig-out/docs/main.js.bak
 	open "http://127.0.0.1:$(DOCS_PORT)" &
 	python3 -m http.server -b 127.0.0.1 $(DOCS_PORT) -d zig-out/docs
 

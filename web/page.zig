@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// The single page the demo serves, embedded rather than read from disk.
 ///
-/// Embedded so the executable is the whole demo: `make demo` builds one binary
+/// Embedded so the executable is the whole demo: `make web` builds one binary
 /// that serves a working page with no working directory, no asset path, and
 /// nothing to install. The page talks to the same JSON API a non-browser client
 /// would, so what it exercises is the API rather than a private back channel.

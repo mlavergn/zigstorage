@@ -37,7 +37,7 @@ pub const std_options: std.Options = .{
     .logFn = mod.Logger.logFn,
 };
 
-/// Runs the `make demo` walkthrough over a scratch directory it cleans up after.
+/// Runs the `make cli` walkthrough over a scratch directory it cleans up after.
 ///
 /// Exercises a write session, the in-place mutations, an attribute fetch, a
 /// recursive walk, and the JSON format layer, printing what each one produced.

@@ -6,3 +6,4 @@ styleguide/
 .build/
 .vscode/
 
+zig-pkg/

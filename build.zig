@@ -1,5 +1,8 @@
 const std = @import("std");
 
+/// Build system extensions: `Archive` re-lays the static library for Apple's linker.
+const zigbuildx = @import("zigbuildx");
+
 /// The package version, read from `build.zig.zon` so nothing else declares one.
 const package_version: []const u8 = @import("build.zig.zon").version;
 
@@ -10,9 +13,18 @@ const package_version: []const u8 = @import("build.zig.zon").version;
 /// library through.
 ///
 /// - `b`: The build graph the artifacts and steps are added to.
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+pub fn build(b: *std.Build) !void {
+    // The macOS floor matches Package.swift's `.macOS(.v26)`. Without it the
+    // archive is stamped with the build host's version, and the Swift package's
+    // linker warns it was "built for newer 'macOS' version" than it links for.
+    const target = try zigbuildx.Xcode.standardTargetOptions(b, "26.0");
     const optimize = b.standardOptimizeOption(.{});
+
+    // The floor makes the target non-native, and Zig then searches no SDK for
+    // frameworks; `xcode` supplies the path to every module linking one.
+    // Resolvable only where `xcrun` exists.
+    var xcode = try zigbuildx.Xcode.init(b.allocator, b.graph.io);
+    if (target.result.os.tag.isDarwin() and b.graph.host.result.os.tag == .macos) try xcode.resolve();
 
     // Compile-time constants handed to the library. `version` originates in
     // build.zig.zon and is surfaced again through the C-FFI in Phase 7.
@@ -40,14 +52,18 @@ pub fn build(b: *std.Build) void {
     // `bundle://` resolves through CoreFoundation, which exists only on Darwin.
     // Both are linked on the module, not the compile step — 0.16 moved it.
     if (target.result.os.tag != .windows) lib_mod.link_libc = true;
-    if (target.result.os.tag.isDarwin()) lib_mod.linkFramework("CoreFoundation", .{});
+    if (target.result.os.tag.isDarwin()) xcode.linkFramework(lib_mod, "CoreFoundation");
 
     const lib = b.addLibrary(.{
         .name = "inferise_storage",
         .root_module = lib_mod,
         .linkage = .static,
     });
-    b.installArtifact(lib);
+    // Not `b.installArtifact`: 0.16 can emit an archive member that is not 8-byte
+    // aligned, which Apple's linker skips, and the installed archive is what the
+    // Swift package links. `Archive` re-lays it on Darwin and is a plain install
+    // everywhere else.
+    zigbuildx.Archive.install(b, lib);
 
     // -------------------------------------------------------------------------
     // pkg-config
@@ -100,16 +116,17 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_mod,
     });
 
-    // `make run-demo` runs the walkthrough; `make demo` serves the web demo below.
+    // `cli` builds and runs the walkthrough. `cli-exe` only compiles it, and exists
+    // for the cross-compile checks, which cannot run what they build.
     const install_demo = b.addInstallArtifact(demo_exe, .{});
-    const cli_demo_step = b.step("cli-demo", "Build the command-line walkthrough");
-    cli_demo_step.dependOn(&install_demo.step);
+    const cli_exe_step = b.step("cli-exe", "Build the command-line walkthrough");
+    cli_exe_step.dependOn(&install_demo.step);
 
     const run_demo = b.addRunArtifact(demo_exe);
     run_demo.step.dependOn(&install_demo.step);
     if (b.args) |args| run_demo.addArgs(args);
-    const run_demo_step = b.step("run-demo", "Build and run the command-line walkthrough");
-    run_demo_step.dependOn(&run_demo.step);
+    const cli_step = b.step("cli", "Build and run the command-line walkthrough");
+    cli_step.dependOn(&run_demo.step);
 
     // -------------------------------------------------------------------------
     // Web demo
@@ -137,13 +154,13 @@ pub fn build(b: *std.Build) void {
     run_web.step.dependOn(&install_web.step);
     if (b.args) |args| run_web.addArgs(args);
 
-    // `demo` runs it rather than only building it: a server nobody started is not
-    // a demo, and the walkthrough is still one step away as `run-demo`.
-    const demo_step = b.step("demo", "Build and serve the web demo");
-    demo_step.dependOn(&run_web.step);
+    // `web` runs it rather than only building it: a server nobody started is not
+    // a demo. `web-exe` only compiles it, for the cross-compile checks.
+    const web_step = b.step("web", "Build and serve the web demo");
+    web_step.dependOn(&run_web.step);
 
-    const web_step = b.step("web", "Build the web demo executable");
-    web_step.dependOn(&install_web.step);
+    const web_exe_step = b.step("web-exe", "Build the web demo executable");
+    web_exe_step.dependOn(&install_web.step);
 
     // -------------------------------------------------------------------------
     // Tests
@@ -206,15 +223,18 @@ pub fn build(b: *std.Build) void {
     });
     docs_mod.addOptions("build_options", options);
     if (target.result.os.tag != .windows) docs_mod.link_libc = true;
-    if (target.result.os.tag.isDarwin()) docs_mod.linkFramework("CoreFoundation", .{});
+    if (target.result.os.tag.isDarwin()) xcode.linkFramework(docs_mod, "CoreFoundation");
     const docs_lib = b.addLibrary(.{
         .name = "inferise_storage",
         .root_module = docs_mod,
         .linkage = .static,
     });
 
+    // Autodoc lists public declarations only; `includePrivate` patches the
+    // emitted front end so the private helpers, which carry the same doc
+    // comments, appear too. Only this copy changes, never the toolchain.
     const install_docs = b.addInstallDirectory(.{
-        .source_dir = docs_lib.getEmittedDocs(),
+        .source_dir = zigbuildx.Docs.includePrivate(b, docs_lib.getEmittedDocs()),
         .install_dir = .prefix,
         .install_subdir = "docs",
     });

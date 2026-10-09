@@ -41,14 +41,14 @@ make validate    # clean, format, lint, build, test — both toolchains
 make test        # zig build test, then swift test
 make linux       # cross-compile check
 make windows     # cross-compile check
-make demo        # serve the web demo on a random loopback port
-make run-demo    # build and run the command-line walkthrough
+make cli         # build and run the command-line walkthrough
+make web         # serve the web demo on a random loopback port
 ```
 
-`make demo` exercises the library by hand over HTTP — create, read, update, delete and
+`make web` exercises the library by hand over HTTP — create, read, update, delete and
 list byte assets, plus a JSON store where each top-level key belongs to a different
 caller. It stores everything in `memory://`, so a run leaves nothing on disk, and it opens
-a browser at the address it prints. Pin the port with `make demo WEB_PORT=9000`, and set
+a browser at the address it prints. Pin the port with `make web WEB_PORT=9000`, and set
 `ZIGSTORAGE_WEB_OPEN=0` to suppress the browser.
 
 The demo can also reach the real filesystem, to exercise `file://`. That is **off until

@@ -27,9 +27,8 @@ make validate              # the gate: clean, format, lint, build, test, both to
 make test                  # zig build test, then swift test
 make test-zig              # Zig tests only
 make linux / make windows  # cross-compile checks
-make demo                  # serve the web demo (WEB_PORT=9000 to pin the port)
-make run-demo              # the command-line walkthrough
-make web / make cli-demo   # build either demo without running it
+make cli                   # build and run the command-line walkthrough
+make web                   # build and serve the web demo (WEB_PORT=9000 to pin the port)
 make docs                  # generated docs on DOCS_PORT (8080 by default)
 ```
 
@@ -37,7 +36,9 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 - **`make linux` and `make windows` are not in `validate`.** Run them by hand at every
   milestone; they are the only Linux/Windows coverage there is.
 - **Neither demo is in `validate`**, and `zig build` alone compiles neither `cli/` nor
-  `web/`. Build them by hand after touching either directory. Their *tests* run in
+  `web/`. Run them by hand after touching either directory — `make cli` / `make web`
+  build and run; there is no build-only Make target (`make linux` / `make windows`
+  compile them through the `cli-exe` / `web-exe` steps). Their *tests* run in
   `make test-zig`, but a test is not a compile of the executable.
 - **`swift build` alone does not work, by design.** The Swift package finds the static
   library through a pkg-config file `zig build` writes into `zig-out/lib/pkgconfig`, and
@@ -48,16 +49,20 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 - `zlint` and the Swift tools are invoked by absolute path under `/usr/local/inferise/`.
 - **`build.zig.zon`'s `.version` is the single source of truth**, read by `build.zig`, the
   FFI and `make tag`, so nothing can drift.
-- **Never link `zig-out/lib/*.a` without going through `make`.** `zig build` on Darwin
-  can emit an archive whose member is not 8-byte aligned, which Apple's linker rejects;
-  `make build-zig` re-archives with `libtool` (the `repack` target). Whether it trips
+- **The static library is installed through `zigbuildx.Archive.install`, never
+  `b.installArtifact`.** Zig 0.16 can emit an archive whose member is not 8-byte aligned,
+  which Apple's linker skips; `Archive` extracts and re-archives it with `libtool` as a
+  build step, so a plain `zig build` installs an archive Swift can link. Whether it trips
   depends on object size, so it appears and vanishes as the library grows.
+- **`zigbuildx` is the one Zig package dependency, and it is build-only** — imported from
+  `build.zig` and nowhere else, pinned by `.url` + `.hash`, never `.path`. Moving it to a
+  newer version is `zig fetch --save` and nothing else.
 
 ## Module layout
 
 ```
 src/          the Zig library — one primary type per file, imports via module.zig
-cli/          command-line walkthrough (make run-demo)
+cli/          command-line walkthrough (make cli)
 web/          web demo: a server whose every route is one call into Node or JsonFormat
 include/      hand-written C header, module map, pkg-config template
 Sources/      the Swift wrapper over the FFI

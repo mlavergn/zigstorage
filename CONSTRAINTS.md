@@ -164,8 +164,10 @@ condition that holds **before and after** every operation.
 - Language / runtime baseline: `Zig 0.16.0, standard library only; std.Io preferred over
   std.posix. libc on every POSIX target — Runtime.processEnviron requires it. Swift 6.x
   (tools 6.2, macOS 26), Foundation only. Python 3 stdlib for scripts/http_fixture.py.`
-- Permitted external Zig packages: `NONE. build.zig.zon's .dependencies is empty and stays
-  empty.`
+- Permitted external Zig packages: `zigbuildx ONLY — pinned by .url and .hash in
+  build.zig.zon, never by .path; imported from build.zig ONLY, never from src/, cli/ or web/;
+  supplies the build system extensions build.zig uses — Archive (re-lays the static library
+  so Apple's linker accepts it). The library itself takes no package dependency.`
 - Permitted system frameworks: `CoreFoundation, on Darwin only, for bundle://.`
 - Permitted Swift package dependencies: `swift-docc-plugin — dev-only command plugin for
   make docs-swift; no target links it.`
@@ -187,9 +189,9 @@ condition that holds **before and after** every operation.
   zero violations; fix the code.
 - `LIM-5` — No installed or distributed artifact: no committed `.a`, no `.binaryTarget`, no
   install step, nothing outside the build tree.
-- `LIM-6` — No build driven outside the Makefile, and never link `zig-out/lib/*.a` without
-  going through it. `zig build` on Darwin can emit a misaligned archive member; `repack` is
-  what fixes it.
+- `LIM-6` — No build driven outside the Makefile, and never install the static library with
+  a bare `b.installArtifact`. Zig 0.16 can emit a misaligned archive member Apple's linker
+  skips; `zigbuildx.Archive.install` is what re-lays it.
 - `LIM-7` — No "cleaning up" a required no-op: `_ = self;` on a backend operation is what
   lets `inline else` dispatch every variant through one shape.
 - `LIM-8` — No vtable or hand-written scheme dispatch beside the union, and no scheme
