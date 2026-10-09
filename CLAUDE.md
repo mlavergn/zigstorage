@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM: byte storage over
+Zig Storage is a Zig 0.17.0 port of the Swift `InferiseStorage` SPM: byte storage over
 scheme-routed backends (`memory`, `file`, `container`, `bundle`, `http`/`https`) behind
 one interface, with a JSON format layer on top. Three stacked layers — the Zig library,
 a C-FFI, and a Swift wrapper restoring the SPM's `async` API.
@@ -49,11 +49,12 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 - `zlint` and the Swift tools are invoked by absolute path under `/usr/local/inferise/`.
 - **`build.zig.zon`'s `.version` is the single source of truth**, read by `build.zig`, the
   FFI and `make tag`, so nothing can drift.
-- **The static library is installed through `zigbuildx.Archive.install`, never
-  `b.installArtifact`.** Zig 0.16 can emit an archive whose member is not 8-byte aligned,
-  which Apple's linker skips; `Archive` extracts and re-archives it with `libtool` as a
-  build step, so a plain `zig build` installs an archive Swift can link. Whether it trips
-  depends on object size, so it appears and vanishes as the library grows.
+- **The static library is installed with plain `b.installArtifact`.** Zig 0.17
+  8-byte-aligns archive members, so Apple's linker takes the archive as built; the
+  `zigbuildx.Archive` re-lay that 0.16 needed is gone.
+- **The pkg-config file locates the library through `${pcfiledir}`.** The install prefix
+  exists only once a step runs, so `build.zig` cannot write it; the include directory is
+  the absolute source root, resolved when `build.zig` runs.
 - **`zigbuildx` is the one Zig package dependency, and it is build-only** — imported from
   `build.zig` and nowhere else, pinned by `.url` + `.hash`, never `.path`. Moving it to a
   newer version is `zig fetch --save` and nothing else.
@@ -132,7 +133,7 @@ zig-out/      generated
   server can read it.
 - Allocation comes from `self.allocator`; results are freed with the allocator the node
   was built with. `Environ` is an explicit capability on `Node.init` because `std.Io`
-  exposes none — and 0.16 leaves no alternative, `getenv` and friends being gone.
+  exposes none — and 0.17 leaves no alternative, `getenv` and friends being gone.
 
 ### The five backends
 
@@ -218,7 +219,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
   bracket every entry point; `inferise_storage_deinit` clears the pointer then drains.
 - **The FFI hands nodes the real process environment through a hand-declared libc block**
   (`Runtime.processEnviron`): `_NSGetEnviron` on Darwin, `environ` elsewhere, nothing on
-  Windows. 0.16 produces an `Environ` only from `std.process.Init`, which a library never
+  Windows. 0.17 produces an `Environ` only from `std.process.Init`, which a library never
   sees. **This makes libc a dependency on every POSIX target**, linked in `build.zig`.
 - Per-call `Options` are written onto **the node's own backend** by `applyOverrides`, safe
   only because a node owns its backend. Values are copied, since a session spans calls.
@@ -265,7 +266,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
 ### Documentation and style
 
 Follow `styleguide/ZIGSTYLE.md`; read `ZIGMIGRATE.md` before using any `std` API not
-verified against 0.16.0, and never leave a deprecation warning behind. Swift follows
+verified against 0.17.0, and never leave a deprecation warning behind. Swift follows
 `SWIFTSTYLE.md`; SwiftLint runs `--strict` with zero violations and its rules are never
 disabled — fix the code.
 
@@ -273,7 +274,7 @@ disabled — fix the code.
   every parameter; a type's doc is where its design rationale goes. Mechanism belongs in
   a `//` comment beside the code.
 - **A URL path and a filesystem path take different splitters.** `node.path()` always
-  uses `/`, so split it with `std.fs.path.basenamePosix`; a path from `absolutePath` takes
+  uses `/`, so split it with `std.Io.Dir.path.basenamePosix`; a path from `absolutePath` takes
   the platform-aware `dirname`. Both appear within a few lines of each other in
   `FileBackend.move`.
 

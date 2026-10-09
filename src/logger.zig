@@ -99,7 +99,7 @@ pub const Logger = struct {
     /// - `args`: Arguments to call it with.
     pub fn logFn(comptime message_level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
         const mapped: LogLevel = .fromStd(message_level);
-        if (@intFromEnum(mapped) < @intFromEnum(Self.level())) return;
+        if (@backingInt(mapped) < @backingInt(Self.level())) return;
 
         const installed = Self.callback.load(.acquire) orelse {
             std.log.defaultLog(message_level, scope, format, args);
@@ -180,7 +180,7 @@ test "logger truncates an overlong message to what was actually rendered" {
     mod.Logger.setLevel(.debug);
 
     // Comfortably wider than the render buffer, so the message has to be cut.
-    const overlong = "x" ** (Logger.message_max * 2);
+    const overlong: []const u8 = &@as([Logger.message_max * 2]u8, @splat('x'));
     mod.Logger.logFn(.debug, .zigstorage_logger_capture, "{s}", .{overlong});
 
     // Every delivered byte came from the message, and the result is a prefix of

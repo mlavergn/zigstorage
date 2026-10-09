@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 // Compile-time invariants
 
 /// Whether this is a debug build. Drives the default log level, among others.
-pub const is_debug: bool = builtin.mode == .Debug;
+pub const is_debug: bool = builtin.mode == .debug;
 
 /// True where `bundle://` can be served through CoreFoundation. Elsewhere the
 /// bundle backend keeps its shape and reports `Unsupported`.

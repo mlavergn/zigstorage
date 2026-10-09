@@ -51,7 +51,7 @@ const ResourceKey = struct {
     fn parse(path: []const u8) mod.StorageError!Self {
         if (path.len == 0) return mod.StorageError.InvalidUrl;
 
-        const separator = std.mem.lastIndexOfScalar(u8, path, '/');
+        const separator = std.mem.findScalarLast(u8, path, '/');
         const filename = if (separator) |index| path[index + 1 ..] else path;
         if (filename.len == 0) return mod.StorageError.InvalidUrl;
 
@@ -59,7 +59,7 @@ const ResourceKey = struct {
             break :blk if (index == 0) null else path[0..index];
         } else null;
 
-        const dot = std.mem.lastIndexOfScalar(u8, filename, '.');
+        const dot = std.mem.findScalarLast(u8, filename, '.');
         if (dot == null or dot.? == 0) {
             return .{ .name = filename, .extension = null, .subdirectory = subdirectory };
         }
@@ -439,7 +439,7 @@ pub const BundleBackend = struct {
         var buffer: [Self.path_max]u8 = undefined;
         const resolved = try self.resolve(node, &buffer);
 
-        const url = try std.fmt.allocPrint(self.allocator, "file://{s}", .{resolved});
+        const url = try self.allocator.print("file://{s}", .{resolved});
         defer self.allocator.free(url);
         // The resolved node is an address carrier for `self.file`, which does the
         // work; the backend it builds for itself is an empty struct and unused.
@@ -613,7 +613,7 @@ pub const BundleBackend = struct {
 /// - `allocator`: Allocator the path is taken from.
 /// - Returns: The fixture bundle's path, owned by the caller.
 fn fixtureBundle(allocator: std.mem.Allocator) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}/Tests/Fixtures/Sample.bundle", .{mod.build_options.source_root});
+    return allocator.print("{s}/Tests/Fixtures/Sample.bundle", .{mod.build_options.source_root});
 }
 
 test "bundle backend resolves a root resource" {

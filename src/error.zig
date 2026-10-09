@@ -85,8 +85,8 @@ pub const StorageError = error{
 
 test "storage error set is closed and distinct" {
     const mod = @import("module.zig");
-    const fields = @typeInfo(mod.StorageError).error_set.?;
-    try std.testing.expectEqual(13, fields.len);
+    const names = @typeInfo(mod.StorageError).error_set.error_names.?;
+    try std.testing.expectEqual(13, names.len);
 }
 
 test "storage errors are comparable" {

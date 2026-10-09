@@ -566,7 +566,7 @@ pub const FileBackend = struct {
         } else {
             try node.setContentType(node.inferredContentType());
         }
-        const etag = try std.fmt.allocPrint(self.allocator, "{d}-{d}", .{ stat.size, modified });
+        const etag = try self.allocator.print("{d}-{d}", .{ stat.size, modified });
         defer self.allocator.free(etag);
         try node.setEtag(etag);
     }
@@ -769,7 +769,7 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
         const target = Self.withoutTrailingSeparator(path);
-        if (std.fs.path.dirname(target) == null) {
+        if (std.Io.Dir.path.dirname(target) == null) {
             log.debug("{s}:{d} :: refusing to remove a filesystem root [{s}]", .{ @src().file, @src().line, target });
             return mod.StorageError.InvalidUrl;
         }
@@ -871,7 +871,7 @@ pub const FileBackend = struct {
         // whole of how a relative one climbs out. Both are refused; a `.` segment
         // is harmless but pointless, and is left alone.
         if (std.mem.startsWith(u8, path, "/")) return false;
-        if (mod.is_windows and std.mem.indexOfScalar(u8, path, ':') != null) return false;
+        if (mod.is_windows and std.mem.findScalar(u8, path, ':') != null) return false;
 
         var walk = std.mem.splitScalar(u8, path, '/');
         while (walk.next()) |segment| {
@@ -1086,7 +1086,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: Path whose parent directories are created.
     fn ensureParent(io: std.Io, path: []const u8) mod.StorageError!void {
-        const parent = std.fs.path.dirname(path) orelse return;
+        const parent = std.Io.Dir.path.dirname(path) orelse return;
         // `createDirPath` examines a component that already exists without
         // following links, so a parent that is a link to a directory — macOS's
         // `/tmp` — would read as `NotDir`. A parent that resolves to a directory
@@ -1143,7 +1143,7 @@ pub const FileBackend = struct {
         // A home that ends in a separator would otherwise double it on the join.
         const base = std.mem.trimEnd(u8, home, "/\\");
         if (rest.len == 0) return self.allocator.dupe(u8, base);
-        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, rest });
+        return self.allocator.print("{s}/{s}", .{ base, rest });
     }
 
     /// Reads the home directory from the environment.
@@ -1221,10 +1221,10 @@ pub const FileBackend = struct {
 
         // The source's own name is what it keeps on the way in, which is the whole
         // of what nesting means. `childUrl` refuses an address that has no name.
-        const name = std.fs.path.basenamePosix(node.path());
+        const name = std.Io.Dir.path.basenamePosix(node.path());
         const url = try mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, source_is_directory);
         errdefer self.allocator.free(url);
-        const path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
+        const path = self.allocator.print("{s}/{s}", .{
             std.mem.trimEnd(u8, dest_path, "/"), name,
         }) catch return mod.StorageError.OutOfMemory;
         return .{ .url = url, .path = path };
@@ -1239,7 +1239,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The path whose parent must exist.
     fn requireParent(io: std.Io, path: []const u8) mod.StorageError!void {
-        const parent = std.fs.path.dirname(path) orelse return;
+        const parent = std.Io.Dir.path.dirname(path) orelse return;
         const stat = try Self.statPath(io, parent) orelse {
             log.debug("{s}:{d} :: destination parent absent [{s}]", .{ @src().file, @src().line, parent });
             return mod.StorageError.NotFound;
@@ -1455,7 +1455,7 @@ pub const FileBackend = struct {
         var seed: [8]u8 = undefined;
         io.random(&seed);
         const ticket = sequence.fetchAdd(1, .monotonic);
-        return std.fmt.allocPrint(self.allocator, "{s}.zigstorage-{x}-{d}.tmp", .{
+        return self.allocator.print("{s}.zigstorage-{x}-{d}.tmp", .{
             path, std.mem.readInt(u64, &seed, .little), ticket,
         });
     }
@@ -1489,7 +1489,7 @@ pub const FileBackend = struct {
                 });
                 return mod.StorageError.InvalidUrl;
             }
-            const joined = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ root, path }) catch {
+            const joined = self.allocator.print("{s}/{s}", .{ root, path }) catch {
                 return mod.StorageError.OutOfMemory;
             };
             return joined;
@@ -1503,7 +1503,7 @@ pub const FileBackend = struct {
         // `Node.path` strips the leading separator; on POSIX the resource is
         // rooted, while a Windows URL already carries its drive letter.
         if (mod.is_windows) return self.allocator.dupe(u8, path);
-        return std.fmt.allocPrint(self.allocator, "/{s}", .{path});
+        return self.allocator.print("/{s}", .{path});
     }
 
     /// Converts an `Io.Timestamp` into Unix seconds.
@@ -1543,7 +1543,7 @@ const TempDirectory = struct {
     fn init(allocator: std.mem.Allocator, io: std.Io, label: []const u8) !Self {
         var seed: [8]u8 = undefined;
         io.random(&seed);
-        const path = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-{s}-{x}", .{
+        const path = try allocator.print("/tmp/zigstorage-{s}-{x}", .{
             label,
             std.mem.readInt(u64, &seed, .little),
         });
@@ -1713,7 +1713,7 @@ test "file backend creates a directory tree with an exact leaf mode" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/one/two/three/", .{temp.path});
+    const url = try allocator.print("file://{s}/one/two/three/", .{temp.path});
     defer allocator.free(url);
     var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
     defer node.deinit();
@@ -1721,7 +1721,7 @@ test "file backend creates a directory tree with an exact leaf mode" {
     // A mode the default umask would narrow, so passing proves it was set rather
     // than merely requested at creation.
     try backend.createDirectory(io, &node, 0o770);
-    const leaf = try std.fmt.allocPrint(allocator, "{s}/one/two/three", .{temp.path});
+    const leaf = try allocator.print("{s}/one/two/three", .{temp.path});
     defer allocator.free(leaf);
     try std.testing.expectEqual(@as(u32, 0o770), try modeOf(io, leaf));
     try std.testing.expect(try backend.exists(io, &node));
@@ -1743,20 +1743,20 @@ test "file backend refuses a directory where an asset stands" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const file_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied", .{temp.path});
+    const file_url = try allocator.print("file://{s}/occupied", .{temp.path});
     defer allocator.free(file_url);
     var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
     defer file.deinit();
     try backend.open(io, &file);
     try backend.save(io, &file);
 
-    const leaf_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied/", .{temp.path});
+    const leaf_url = try allocator.print("file://{s}/occupied/", .{temp.path});
     defer allocator.free(leaf_url);
     var leaf = try mod.Node.init(allocator, io, .{ .block = .empty }, leaf_url);
     defer leaf.deinit();
     try std.testing.expectError(mod.StorageError.NotADirectory, backend.createDirectory(io, &leaf, null));
 
-    const nested_url = try std.fmt.allocPrint(allocator, "file://{s}/occupied/below/", .{temp.path});
+    const nested_url = try allocator.print("file://{s}/occupied/below/", .{temp.path});
     defer allocator.free(nested_url);
     var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, nested_url);
     defer nested.deinit();
@@ -1774,7 +1774,7 @@ test "file backend sets the mode of an asset and a directory" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const file_url = try std.fmt.allocPrint(allocator, "file://{s}/secret.txt", .{temp.path});
+    const file_url = try allocator.print("file://{s}/secret.txt", .{temp.path});
     defer allocator.free(file_url);
     var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
     defer file.deinit();
@@ -1783,11 +1783,11 @@ test "file backend sets the mode of an asset and a directory" {
     try backend.save(io, &file);
 
     try backend.setPermissions(io, &file, 0o600);
-    const file_path = try std.fmt.allocPrint(allocator, "{s}/secret.txt", .{temp.path});
+    const file_path = try allocator.print("{s}/secret.txt", .{temp.path});
     defer allocator.free(file_path);
     try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, file_path));
 
-    const dir_url = try std.fmt.allocPrint(allocator, "file://{s}/", .{temp.path});
+    const dir_url = try allocator.print("file://{s}/", .{temp.path});
     defer allocator.free(dir_url);
     var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
     defer dir.deinit();
@@ -1796,7 +1796,7 @@ test "file backend sets the mode of an asset and a directory" {
     // Restored so the fixture's teardown is not at the mercy of the mode.
     try backend.setPermissions(io, &dir, 0o700);
 
-    const missing_url = try std.fmt.allocPrint(allocator, "file://{s}/absent.txt", .{temp.path});
+    const missing_url = try allocator.print("file://{s}/absent.txt", .{temp.path});
     defer allocator.free(missing_url);
     var missing = try mod.Node.init(allocator, io, .{ .block = .empty }, missing_url);
     defer missing.deinit();
@@ -1814,20 +1814,20 @@ test "file backend lists one level, marking directories" {
     defer backend.deinit();
 
     for ([_][]const u8{ "top.txt", "sub/inner.txt" }) |name| {
-        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
         defer allocator.free(url);
         var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
         defer asset.deinit();
         try backend.open(io, &asset);
         try backend.save(io, &asset);
     }
-    const empty_url = try std.fmt.allocPrint(allocator, "file://{s}/empty/", .{temp.path});
+    const empty_url = try allocator.print("file://{s}/empty/", .{temp.path});
     defer allocator.free(empty_url);
     var empty = try mod.Node.init(allocator, io, .{ .block = .empty }, empty_url);
     defer empty.deinit();
     try backend.createDirectory(io, &empty, null);
 
-    const dir_url = try std.fmt.allocPrint(allocator, "file://{s}", .{temp.path});
+    const dir_url = try allocator.print("file://{s}", .{temp.path});
     defer allocator.free(dir_url);
     var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
     defer dir.deinit();
@@ -1841,7 +1841,7 @@ test "file backend lists one level, marking directories" {
         var child = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
         defer child.deinit();
         // Not recursive: the nested asset never appears.
-        try std.testing.expect(std.mem.indexOf(u8, url, "inner.txt") == null);
+        try std.testing.expect(std.mem.find(u8, url, "inner.txt") == null);
         if (child.isDirectory()) directories += 1 else files += 1;
     }
     try std.testing.expectEqual(1, files);
@@ -1866,31 +1866,31 @@ test "file backend removes a tree without following a link out of it" {
 
     // Something outside the tree, reachable from inside it only through a link.
     for ([_][]const u8{ "outside/keep.txt", "tree/own.txt", "tree/nested/deep.txt" }) |name| {
-        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
         defer allocator.free(url);
         var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
         defer asset.deinit();
         try backend.open(io, &asset);
         try backend.save(io, &asset);
     }
-    const outside = try std.fmt.allocPrint(allocator, "{s}/outside", .{temp.path});
+    const outside = try allocator.print("{s}/outside", .{temp.path});
     defer allocator.free(outside);
-    const inner_link = try std.fmt.allocPrint(allocator, "{s}/tree/link", .{temp.path});
+    const inner_link = try allocator.print("{s}/tree/link", .{temp.path});
     defer allocator.free(inner_link);
-    const outer_link = try std.fmt.allocPrint(allocator, "{s}/alias", .{temp.path});
+    const outer_link = try allocator.print("{s}/alias", .{temp.path});
     defer allocator.free(outer_link);
     try std.Io.Dir.symLinkAbsolute(io, outside, inner_link, .{ .is_directory = true });
     try std.Io.Dir.symLinkAbsolute(io, outside, outer_link, .{ .is_directory = true });
 
     // An address naming a link is not a directory to empty, even though following it
     // would reach one.
-    const alias_url = try std.fmt.allocPrint(allocator, "file://{s}/alias/", .{temp.path});
+    const alias_url = try allocator.print("file://{s}/alias/", .{temp.path});
     defer allocator.free(alias_url);
     var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, alias_url);
     defer alias.deinit();
     try std.testing.expectError(mod.StorageError.NotADirectory, backend.removeTree(io, &alias));
 
-    const tree_url = try std.fmt.allocPrint(allocator, "file://{s}/tree/", .{temp.path});
+    const tree_url = try allocator.print("file://{s}/tree/", .{temp.path});
     defer allocator.free(tree_url);
     var tree = try mod.Node.init(allocator, io, .{ .block = .empty }, tree_url);
     defer tree.deinit();
@@ -1898,7 +1898,7 @@ test "file backend removes a tree without following a link out of it" {
     try std.testing.expect(!try backend.exists(io, &tree));
 
     // The link inside was unlinked, not descended: what it pointed at survives.
-    const keep_url = try std.fmt.allocPrint(allocator, "file://{s}/outside/keep.txt", .{temp.path});
+    const keep_url = try allocator.print("file://{s}/outside/keep.txt", .{temp.path});
     defer allocator.free(keep_url);
     var keep = try mod.Node.init(allocator, io, .{ .block = .empty }, keep_url);
     defer keep.deinit();
@@ -1940,7 +1940,7 @@ test "file backend creates missing parent directories" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/deep/nested/tree/file.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/deep/nested/tree/file.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -1964,17 +1964,17 @@ test "file backend stores beneath a parent that is a link to a directory" {
     var temp = try TempDirectory.init(allocator, io, "linked-parent");
     defer temp.deinit();
 
-    const target = try std.fmt.allocPrint(allocator, "{s}/target", .{temp.path});
+    const target = try allocator.print("{s}/target", .{temp.path});
     defer allocator.free(target);
     try std.Io.Dir.cwd().createDirPath(io, target);
-    const link = try std.fmt.allocPrint(allocator, "{s}/link", .{temp.path});
+    const link = try allocator.print("{s}/link", .{temp.path});
     defer allocator.free(link);
     try std.Io.Dir.symLinkAbsolute(io, target, link, .{ .is_directory = true });
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/file.bin", .{link});
+    const url = try allocator.print("file://{s}/file.bin", .{link});
     defer allocator.free(url);
     var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
     defer node.deinit();
@@ -1983,7 +1983,7 @@ test "file backend stores beneath a parent that is a link to a directory" {
     try backend.append(io, &node, "through the link");
     try backend.save(io, &node);
 
-    const written = try std.fmt.allocPrint(allocator, "file://{s}/file.bin", .{target});
+    const written = try allocator.print("file://{s}/file.bin", .{target});
     defer allocator.free(written);
     var landed = try mod.Node.init(allocator, io, .{ .block = .empty }, written);
     defer landed.deinit();
@@ -2002,7 +2002,7 @@ test "file backend leaves no temp files behind after create" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/atomic.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/atomic.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2023,7 +2023,7 @@ test "file backend leaves no temp files behind after create" {
 
     var seen: usize = 0;
     while (try walker.next(io)) |entry| {
-        try std.testing.expect(std.mem.indexOf(u8, entry.basename, ".tmp") == null);
+        try std.testing.expect(std.mem.find(u8, entry.basename, ".tmp") == null);
         seen += 1;
     }
     try std.testing.expectEqual(1, seen);
@@ -2039,7 +2039,7 @@ test "file backend sync targets the asset, not a temp file" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/target.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/target.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2063,7 +2063,7 @@ test "file backend sync targets the asset, not a temp file" {
 
     var seen: usize = 0;
     while (try walker.next(io)) |entry| {
-        try std.testing.expect(std.mem.indexOf(u8, entry.basename, ".tmp") == null);
+        try std.testing.expect(std.mem.find(u8, entry.basename, ".tmp") == null);
         seen += 1;
     }
     try std.testing.expectEqual(1, seen);
@@ -2083,7 +2083,7 @@ test "file backend sync requires the asset to exist" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/absent.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/absent.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2102,7 +2102,7 @@ test "file backend does not populate attributes on write" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/attrs.json", .{temp.path});
+    const url = try allocator.print("file://{s}/attrs.json", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2134,7 +2134,7 @@ test "file backend reads a slice without loading the whole file" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/big.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/big.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2166,7 +2166,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
     // at that byte — the walk has to escape them or it names the wrong file.
     const names = [_][]const u8{ "hash%23tag.json", "q%3Fuery.json", "with%20space.json", "plain.json" };
     for (names) |name| {
-        const url = try std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ temp.path, name });
+        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
         defer allocator.free(url);
 
         var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
@@ -2176,7 +2176,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
         try backend.save(io, &node);
     }
 
-    const directory = try std.fmt.allocPrint(allocator, "file://{s}/", .{temp.path});
+    const directory = try allocator.print("file://{s}/", .{temp.path});
     defer allocator.free(directory);
     var root = try mod.Node.init(allocator, io, .{ .block = .empty }, directory);
     defer root.deinit();
@@ -2211,7 +2211,7 @@ test "file backend streams a large asset in chunks" {
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/stream.bin", .{temp.path});
+    const url = try allocator.print("file://{s}/stream.bin", .{temp.path});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2270,9 +2270,9 @@ test "the cross-device fallback copies the bytes and the mode, then drops the so
     var temp = try TempDirectory.init(allocator, io, "cross-device");
     defer temp.deinit();
 
-    const source_path = try std.fmt.allocPrint(allocator, "{s}/program.bin", .{temp.path});
+    const source_path = try allocator.print("{s}/program.bin", .{temp.path});
     defer allocator.free(source_path);
-    const target_path = try std.fmt.allocPrint(allocator, "{s}/relocated.bin", .{temp.path});
+    const target_path = try allocator.print("{s}/relocated.bin", .{temp.path});
     defer allocator.free(target_path);
 
     const payload = "across the boundary";
@@ -2325,7 +2325,7 @@ const HomeEnviron = struct {
     /// - `home`: The directory `HOME` names.
     /// - Returns: The initialised value.
     fn init(allocator: std.mem.Allocator, home: []const u8) !Self {
-        const entry = try std.fmt.allocPrintSentinel(allocator, "HOME={s}", .{home}, 0);
+        const entry = try allocator.printSentinel("HOME={s}", .{home}, 0);
         errdefer allocator.free(entry);
 
         const entries = try allocator.allocSentinel(?[*:0]const u8, 1, null);
@@ -2385,7 +2385,7 @@ test "a home address resolves beneath the home directory" {
         // The address keeps its tilde; only the path behind it names one home.
         try std.testing.expectEqualStrings("file://~/notes.txt", node.urlString());
 
-        const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/notes.txt", .{temp.path});
+        const direct_url = try allocator.print("file://{s}/notes.txt", .{temp.path});
         defer allocator.free(direct_url);
         var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
         defer direct.deinit();
@@ -2421,7 +2421,7 @@ test "an absolute path spelling a tilde is a directory called one" {
     defer home.deinit();
     try std.testing.expect(!literal.eql(&home));
 
-    const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/~/notes.txt", .{temp.path});
+    const direct_url = try allocator.print("file://{s}/~/notes.txt", .{temp.path});
     defer allocator.free(direct_url);
     var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
     defer direct.deinit();
@@ -2466,7 +2466,7 @@ test "only the leading tilde is a home marker" {
     try node.append("literal");
     try node.save();
 
-    const direct_url = try std.fmt.allocPrint(allocator, "file://{s}/docs/~/notes.txt", .{temp.path});
+    const direct_url = try allocator.print("file://{s}/docs/~/notes.txt", .{temp.path});
     defer allocator.free(direct_url);
     var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
     defer direct.deinit();

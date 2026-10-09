@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// Build system extensions: `Archive` re-lays the static library for Apple's linker.
+/// Build system extensions: `Xcode` floors the macOS target, `Docs` patches autodoc.
 const zigbuildx = @import("zigbuildx");
 
 /// The package version, read from `build.zig.zon` so nothing else declares one.
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) !void {
     // The floor makes the target non-native, and Zig then searches no SDK for
     // frameworks; `xcode` supplies the path to every module linking one.
     // Resolvable only where `xcrun` exists.
-    var xcode = try zigbuildx.Xcode.init(b.allocator, b.graph.io);
+    var xcode = try zigbuildx.Xcode.init(b);
     if (target.result.os.tag.isDarwin() and b.graph.host.result.os.tag == .macos) try xcode.resolve();
 
     // Compile-time constants handed to the library. `version` originates in
@@ -32,7 +32,8 @@ pub fn build(b: *std.Build) !void {
     options.addOption([]const u8, "version", package_version);
     // Absolute build root, so tests can address committed fixtures without
     // depending on the working directory the test runner happens to use.
-    options.addOption([]const u8, "source_root", b.build_root.path orelse ".");
+    const source_root = try b.root.root_dir.handle.realPathFileAlloc(b.graph.io, b.root.subPathOrDot(), b.allocator);
+    options.addOption([]const u8, "source_root", source_root);
 
     // -------------------------------------------------------------------------
     // Library
@@ -45,7 +46,7 @@ pub fn build(b: *std.Build) !void {
     lib_mod.addOptions("build_options", options);
 
     // libc is a dependency on every POSIX target, not just Darwin's: the FFI reads
-    // the environment block libc publishes, which is the only route 0.16 leaves a
+    // the environment block libc publishes, which is the only route 0.17 leaves a
     // library that never sees a `std.process.Init`. Windows needs none — its block
     // reads the operating system directly.
     //
@@ -59,22 +60,20 @@ pub fn build(b: *std.Build) !void {
         .root_module = lib_mod,
         .linkage = .static,
     });
-    // Not `b.installArtifact`: 0.16 can emit an archive member that is not 8-byte
-    // aligned, which Apple's linker skips, and the installed archive is what the
-    // Swift package links. `Archive` re-lays it on Darwin and is a plain install
-    // everywhere else.
-    zigbuildx.Archive.install(b, lib);
+    b.installArtifact(lib);
 
     // -------------------------------------------------------------------------
     // pkg-config
     //
-    // Generated in-tree with absolute paths rather than installed anywhere: the
-    // Makefile points PKG_CONFIG_PATH at it so `swift build` can find the static
-    // library without touching system state.
+    // Generated in-tree rather than installed anywhere: the Makefile points
+    // PKG_CONFIG_PATH at it so `swift build` can find the static library without
+    // touching system state. The install prefix exists only once a step runs, so
+    // `prefix` is found from the file's own location (it sits in
+    // `<prefix>/lib/pkgconfig`); the headers stay in the source tree.
 
     const frameworks = if (target.result.os.tag.isDarwin()) " -framework CoreFoundation" else "";
     const pkg_config = b.fmt(
-        \\prefix={s}
+        \\prefix=${{pcfiledir}}/../..
         \\libdir=${{prefix}}/lib
         \\includedir={s}/include
         \\
@@ -85,8 +84,7 @@ pub fn build(b: *std.Build) !void {
         \\Cflags: -I${{includedir}}
         \\
     , .{
-        b.install_prefix,
-        b.build_root.path orelse ".",
+        source_root,
         package_version,
         frameworks,
     });
@@ -124,7 +122,7 @@ pub fn build(b: *std.Build) !void {
 
     const run_demo = b.addRunArtifact(demo_exe);
     run_demo.step.dependOn(&install_demo.step);
-    if (b.args) |args| run_demo.addArgs(args);
+    run_demo.addPassthruArgs();
     const cli_step = b.step("cli", "Build and run the command-line walkthrough");
     cli_step.dependOn(&run_demo.step);
 
@@ -152,7 +150,7 @@ pub fn build(b: *std.Build) !void {
     const install_web = b.addInstallArtifact(web_exe, .{});
     const run_web = b.addRunArtifact(web_exe);
     run_web.step.dependOn(&install_web.step);
-    if (b.args) |args| run_web.addArgs(args);
+    run_web.addPassthruArgs();
 
     // `web` runs it rather than only building it: a server nobody started is not
     // a demo. `web-exe` only compiles it, for the cross-compile checks.
@@ -168,6 +166,11 @@ pub fn build(b: *std.Build) !void {
     // The hand-written C header is kept honest by compiling it against the real
     // exports and linking the library — drift fails the build rather than the
     // Swift wrapper at runtime.
+    const header_c = b.addTranslateC(.{
+        .root_source_file = b.path("include/inferise_storage.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const header_mod = b.createModule(.{
         .root_source_file = b.path("src/header_test.zig"),
         .target = target,
@@ -175,9 +178,9 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "zigstorage", .module = lib_mod },
+            .{ .name = "inferise_storage_h", .module = header_c.createModule() },
         },
     });
-    header_mod.addIncludePath(b.path("include"));
     header_mod.linkLibrary(lib);
 
     const header_tests = b.addTest(.{ .root_module = header_mod });

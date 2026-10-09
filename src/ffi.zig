@@ -1345,7 +1345,7 @@ const Call = struct {
 
         // The bridge's result type names the operation's payload, so the typed
         // completion is derived rather than restated per call site.
-        const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".params[1].type.?).error_union.payload;
+        const Payload = @typeInfo(@typeInfo(@TypeOf(bridge)).@"fn".param_types[1].?).error_union.payload;
         const completion: mod.Completion(Payload) = .{ .context = self.context, .function = bridge };
         self.current.node_async.submit(
             operation,
@@ -1793,12 +1793,12 @@ fn terminated(value: ?[:0]const u8) ?[*:0]const u8 {
 
 test "ffi error codes cover the whole storage error set" {
     // Every case must map, or a failure would silently arrive as the wrong code.
-    const fields = @typeInfo(mod.StorageError).error_set.?;
-    inline for (fields) |field| {
-        const err = @field(mod.StorageError, field.name);
+    const names = comptime @typeInfo(mod.StorageError).error_set.error_names.?;
+    inline for (names) |name| {
+        const err = @field(mod.StorageError, name);
         try std.testing.expect(ErrorCode.from(err) != .ok);
     }
-    try std.testing.expectEqual(13, fields.len);
+    try std.testing.expectEqual(13, names.len);
 }
 
 test "ffi read request maps onto a range" {

@@ -29,5 +29,5 @@ pub const Page = struct {
 
 test "page is embedded and not empty" {
     try std.testing.expect(Page.html.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, Page.html, "<!doctype html>") != null);
+    try std.testing.expect(std.mem.find(u8, Page.html, "<!doctype html>") != null);
 }

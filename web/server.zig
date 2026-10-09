@@ -243,7 +243,7 @@ pub const Server = struct {
                     defer self.allocator.free(body);
                     // Anything but an explicit "true" turns it off, so a malformed
                     // body can only ever close the gate.
-                    const on = std.mem.indexOf(u8, body, "true") != null;
+                    const on = std.mem.find(u8, body, "true") != null;
                     return self.answer(request, self.handler.diskEnable(on));
                 },
                 else => Self.fail(request, .method_not_allowed, "the disk gate takes GET, PUT, or POST"),
@@ -470,7 +470,7 @@ pub const Server = struct {
     /// - `target`: The request target as sent.
     /// - Returns: The path, borrowed from `target`.
     fn pathOf(target: []const u8) []const u8 {
-        const mark = std.mem.indexOfScalar(u8, target, '?') orelse return target;
+        const mark = std.mem.findScalar(u8, target, '?') orelse return target;
         return target[0..mark];
     }
 
@@ -522,9 +522,9 @@ test "suffix matches only its own prefix" {
 test "every storage error maps onto a status" {
     // Exhaustive by construction: a case added to the error set fails to compile
     // here until it has a status, which is what stops a new error becoming a 500.
-    inline for (@typeInfo(mod.zigstorage.StorageError).error_set.?) |field| {
-        const err = @field(mod.zigstorage.StorageError, field.name);
+    inline for (comptime @typeInfo(mod.zigstorage.StorageError).error_set.error_names.?) |name| {
+        const err = @field(mod.zigstorage.StorageError, name);
         const status = mod.Handler.statusFor(err);
-        try std.testing.expect(@intFromEnum(status) >= 400);
+        try std.testing.expect(@backingInt(status) >= 400);
     }
 }

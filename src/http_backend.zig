@@ -931,7 +931,7 @@ pub const HttpBackend = struct {
         }
         if (Self.mapStatus(status)) |err| {
             log.debug("{s}:{d} :: {s} {s} answered {d}", .{
-                @src().file, @src().line, @tagName(spec.method), node.urlString(), @intFromEnum(status),
+                @src().file, @src().line, @tagName(spec.method), node.urlString(), @backingInt(status),
             });
             return err;
         }
@@ -1106,7 +1106,7 @@ const Fixture = struct {
         defer allocator.free(text);
 
         const port = try std.fmt.parseInt(u16, std.mem.trim(u8, text, " \n\r\t"), 10);
-        const base = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{port});
+        const base = try allocator.print("http://127.0.0.1:{d}", .{port});
         errdefer allocator.free(base);
 
         const self: Self = .{ .allocator = allocator, .io = io, .base = base };
@@ -1260,8 +1260,8 @@ test "http commits a session as one put and reads it back" {
     const seen = try fixture.journal();
     defer allocator.free(seen);
     // One PUT for the commit, carrying the type the address implies.
-    try std.testing.expect(std.mem.indexOf(u8, seen, "\"method\": \"PUT\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "application/json") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "\"method\": \"PUT\"") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "application/json") != null);
 }
 
 test "http asks for a range and honours a partial answer" {
@@ -1283,7 +1283,7 @@ test "http asks for a range and honours a partial answer" {
 
     const seen = try fixture.journal();
     defer allocator.free(seen);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "bytes=2-4") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "bytes=2-4") != null);
 }
 
 test "http slices client-side when the server ignores the range" {
@@ -1383,7 +1383,7 @@ test "http answers a zero-length read without asking" {
     defer allocator.free(seen);
     var requests: usize = 0;
     var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, seen, cursor, "/store/zero-read.bin")) |found| {
+    while (std.mem.findPos(u8, seen, cursor, "/store/zero-read.bin")) |found| {
         requests += 1;
         cursor = found + 1;
     }
@@ -1464,7 +1464,7 @@ test "http writes a range out of session" {
     const seen = try fixture.journal();
     defer allocator.free(seen);
     // The header is what makes a `PUT` partial rather than a replacement.
-    try std.testing.expect(std.mem.indexOf(u8, seen, "bytes 4-5/*") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "bytes 4-5/*") != null);
 }
 
 test "http appends by discovering the end first" {
@@ -1490,8 +1490,8 @@ test "http appends by discovering the end first" {
 
     const seen = try fixture.journal();
     defer allocator.free(seen);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "\"method\": \"HEAD\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "bytes 5-11/*") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "\"method\": \"HEAD\"") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "bytes 5-11/*") != null);
 }
 
 test "http truncating to zero empties the asset" {
@@ -1585,7 +1585,7 @@ test "http reads attributes from a head response" {
 
     const seen = try fixture.journal();
     defer allocator.free(seen);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "\"method\": \"HEAD\"") != null);
+    try std.testing.expect(std.mem.find(u8, seen, "\"method\": \"HEAD\"") != null);
 }
 
 test "http streams a body without holding it whole" {

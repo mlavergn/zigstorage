@@ -128,7 +128,7 @@ pub const Conformance = struct {
     /// - `prefix`: URL prefix such that `prefix ++ "/name"` addresses the backend.
     pub fn runDirectoryUnsupported(comptime Backend: type, backend: *Backend, allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) !void {
         for ([_][]const u8{ "dir/", "asset.json" }) |name| {
-            const url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, name });
+            const url = try allocator.print("{s}/{s}", .{ prefix, name });
             defer allocator.free(url);
             var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
             defer node.deinit();
@@ -167,7 +167,7 @@ pub const Conformance = struct {
             /// - `name`: The asset's name within the case's prefix.
             /// - Returns: A node addressing it; the caller must deinit it.
             fn node(self: Case, name: []const u8) !mod.Node {
-                const url = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.prefix, name });
+                const url = try self.allocator.print("{s}/{s}", .{ self.prefix, name });
                 defer self.allocator.free(url);
                 return mod.Node.init(self.allocator, self.io, .{ .block = .empty }, url);
             }
@@ -1325,9 +1325,9 @@ pub const Conformance = struct {
             /// and so is every asset it held, with or without the trailing slash.
             fn removeTreeDeletesEverythingBeneath(self: Case) !void {
                 for ([_][]const u8{ "rmtree-slash", "rmtree-bare" }) |root| {
-                    const shallow_name = try std.fmt.allocPrint(self.allocator, "{s}/a.bin", .{root});
+                    const shallow_name = try self.allocator.print("{s}/a.bin", .{root});
                     defer self.allocator.free(shallow_name);
-                    const deep_name = try std.fmt.allocPrint(self.allocator, "{s}/sub/deeper/b.bin", .{root});
+                    const deep_name = try self.allocator.print("{s}/sub/deeper/b.bin", .{root});
                     defer self.allocator.free(deep_name);
                     var shallow = try self.seed(shallow_name, "a");
                     defer shallow.deinit();
@@ -1335,7 +1335,7 @@ pub const Conformance = struct {
                     defer deep.deinit();
 
                     const spelled = if (std.mem.endsWith(u8, root, "slash"))
-                        try std.fmt.allocPrint(self.allocator, "{s}/", .{root})
+                        try self.allocator.print("{s}/", .{root})
                     else
                         try self.allocator.dupe(u8, root);
                     defer self.allocator.free(spelled);

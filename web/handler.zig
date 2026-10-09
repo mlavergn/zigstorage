@@ -81,7 +81,7 @@ pub const Handler = struct {
         allocator.free(current);
         errdefer allocator.free(root);
 
-        const scratch = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, Self.scratch_name });
+        const scratch = try allocator.print("{s}/{s}", .{ root, Self.scratch_name });
         return .{
             .allocator = allocator,
             .io = io,
@@ -513,7 +513,7 @@ pub const Handler = struct {
     /// - `key`: The key beneath the prefix, without a leading slash.
     /// - Returns: A node addressing it; the caller must deinit it.
     fn node(self: *const Self, key: []const u8) mod.zigstorage.StorageError!mod.zigstorage.Node {
-        const url = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ mod.asset_prefix, key }) catch {
+        const url = self.allocator.print("{s}/{s}", .{ mod.asset_prefix, key }) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         };
         defer self.allocator.free(url);
@@ -550,7 +550,7 @@ pub const Handler = struct {
         var landed = try asset.moveTo(target);
         defer landed.deinit();
 
-        return .{ .body = std.fmt.allocPrint(self.allocator, "{{\"url\":\"{s}\"}}", .{
+        return .{ .body = self.allocator.print("{{\"url\":\"{s}\"}}", .{
             landed.urlString(),
         }) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
@@ -571,7 +571,7 @@ pub const Handler = struct {
     fn confined(self: *const Self, root: []const u8, key: []const u8) mod.zigstorage.StorageError!mod.zigstorage.Node {
         if (!self.disk_enabled) return mod.zigstorage.StorageError.Permission;
 
-        const url = std.fmt.allocPrint(self.allocator, "file:///{s}", .{key}) catch {
+        const url = self.allocator.print("file:///{s}", .{key}) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         };
         defer self.allocator.free(url);
@@ -698,7 +698,7 @@ pub const Handler = struct {
     /// - Returns: The key beneath the demo prefix.
     fn keyOf(path: []const u8) []const u8 {
         const marker = "demo/";
-        const found = std.mem.indexOf(u8, path, marker) orelse return path;
+        const found = std.mem.find(u8, path, marker) orelse return path;
         return path[found + marker.len ..];
     }
 
@@ -813,9 +813,9 @@ test "the listing reports what was stored, nested keys included" {
     defer reply.deinit(allocator);
 
     // Recursive: a nested key is listed, not just what sits at the top.
-    try std.testing.expect(std.mem.indexOf(u8, reply.body, "api-list/deep/one.json") != null);
+    try std.testing.expect(std.mem.find(u8, reply.body, "api-list/deep/one.json") != null);
     // The content type is inferred from the key when the caller states none.
-    try std.testing.expect(std.mem.indexOf(u8, reply.body, "application/json") != null);
+    try std.testing.expect(std.mem.find(u8, reply.body, "application/json") != null);
 }
 
 test "writing one store key leaves its siblings alone" {
@@ -829,8 +829,8 @@ test "writing one store key leaves its siblings alone" {
     defer second.deinit(allocator);
 
     // The whole point of the format layer: the second write preserved the first.
-    try std.testing.expect(std.mem.indexOf(u8, second.body, "api-editor") != null);
-    try std.testing.expect(std.mem.indexOf(u8, second.body, "api-viewer") != null);
+    try std.testing.expect(std.mem.find(u8, second.body, "api-editor") != null);
+    try std.testing.expect(std.mem.find(u8, second.body, "api-viewer") != null);
 }
 
 test "an empty store reads as an empty object rather than failing" {
@@ -865,7 +865,7 @@ test "the gate reports its state without opening it" {
 
     var shut = try api.diskStatus();
     defer shut.deinit(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, shut.body, "\"enabled\": false") != null);
+    try std.testing.expect(std.mem.find(u8, shut.body, "\"enabled\": false") != null);
     // Reporting the state must not change it.
     try std.testing.expect(!api.disk_enabled);
 }

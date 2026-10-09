@@ -391,7 +391,7 @@ pub const ContainerBackend = struct {
         // Whether the child is a directory comes from the address the file backend
         // landed on rather than from how the caller spelled the source, since a
         // directory can be addressed without the trailing slash that marks one.
-        const name = std.fs.path.basenamePosix(node.path());
+        const name = std.Io.Dir.path.basenamePosix(node.path());
         const child_is_directory = std.mem.endsWith(u8, landed, "/");
         return mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, child_is_directory);
     }
@@ -489,7 +489,7 @@ pub const ContainerBackend = struct {
         const resolved = try self.resolve(io, node);
         defer self.allocator.free(resolved);
 
-        const url = try std.fmt.allocPrint(self.allocator, "file://{s}", .{resolved});
+        const url = try self.allocator.print("file://{s}", .{resolved});
         defer self.allocator.free(url);
         // The resolved node is an address carrier for `self.file`, which does the
         // work; the backend it builds for itself is an empty struct and unused.
@@ -530,7 +530,7 @@ pub const ContainerBackend = struct {
         // The whole path is relative to the container, which names no directory of
         // its own, so an empty path addresses the container itself.
         if (path.len == 0) return self.allocator.dupe(u8, base);
-        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, path });
+        return self.allocator.print("{s}/{s}", .{ base, path });
     }
 
     /// Resolves the directory this application's container addresses sit beneath.
@@ -552,27 +552,27 @@ pub const ContainerBackend = struct {
         if (mod.is_windows) {
             if (self.environmentValue("APPDATA")) |appdata| {
                 defer self.allocator.free(appdata);
-                return std.fmt.allocPrint(self.allocator, "{s}\\{s}", .{ appdata, name });
+                return self.allocator.print("{s}\\{s}", .{ appdata, name });
             }
             const profile = self.environmentValue("USERPROFILE") orelse return Self.missingHome();
             defer self.allocator.free(profile);
-            return std.fmt.allocPrint(self.allocator, "{s}\\AppData\\Roaming\\{s}", .{ profile, name });
+            return self.allocator.print("{s}\\AppData\\Roaming\\{s}", .{ profile, name });
         }
 
         if (mod.is_darwin) {
             const home = self.environmentValue("HOME") orelse return Self.missingHome();
             defer self.allocator.free(home);
-            return std.fmt.allocPrint(self.allocator, "{s}/Library/Application Support/{s}", .{ home, name });
+            return self.allocator.print("{s}/Library/Application Support/{s}", .{ home, name });
         }
 
         // Linux and the rest follow the XDG base-directory layout.
         if (self.environmentValue("XDG_DATA_HOME")) |data_home| {
             defer self.allocator.free(data_home);
-            return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ data_home, name });
+            return self.allocator.print("{s}/{s}", .{ data_home, name });
         }
         const home = self.environmentValue("HOME") orelse return Self.missingHome();
         defer self.allocator.free(home);
-        return std.fmt.allocPrint(self.allocator, "{s}/.local/share/{s}", .{ home, name });
+        return self.allocator.print("{s}/.local/share/{s}", .{ home, name });
     }
 
     /// Resolves the name this application's container directory takes.
@@ -638,7 +638,7 @@ pub const ContainerBackend = struct {
             return mod.StorageError.InvalidUrl;
         };
 
-        const name = std.fs.path.basename(buffer[0..length]);
+        const name = std.Io.Dir.path.basename(buffer[0..length]);
         // A directory called `app.exe` reads as a mistake; every other platform
         // already has a bare name.
         if (mod.is_windows and std.ascii.endsWithIgnoreCase(name, ".exe")) {
@@ -709,7 +709,7 @@ const TempDirectory = struct {
     fn init(allocator: std.mem.Allocator, io: std.Io, label: []const u8) !Self {
         var seed: [8]u8 = undefined;
         io.random(&seed);
-        const path = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-{s}-{x}", .{
+        const path = try allocator.print("/tmp/zigstorage-{s}-{x}", .{
             label,
             std.mem.readInt(u64, &seed, .little),
         });
@@ -841,7 +841,7 @@ test "container backend treats every path component as a real directory" {
     try backend.append(io, &node, "{}");
     try backend.save(io, &node);
 
-    const resolved = try std.fmt.allocPrint(allocator, "{s}/Application Support/Caches/a.json", .{temp.path});
+    const resolved = try allocator.print("{s}/Application Support/Caches/a.json", .{temp.path});
     defer allocator.free(resolved);
     try std.Io.Dir.accessAbsolute(io, resolved, .{});
 }
@@ -1032,7 +1032,7 @@ test "container backend names the container after the running executable" {
     // the fallback produces — and it is resolved once and kept.
     const first = try backend.applicationIdentifier(io);
     try std.testing.expect(first.len > 0);
-    try std.testing.expect(std.mem.indexOfScalar(u8, first, '/') == null);
+    try std.testing.expect(std.mem.findScalar(u8, first, '/') == null);
     try std.testing.expectEqual(first.ptr, (try backend.applicationIdentifier(io)).ptr);
 }
 

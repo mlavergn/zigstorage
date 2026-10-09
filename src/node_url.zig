@@ -465,7 +465,7 @@ pub const NodeUrl = struct {
     /// - Returns: Whether every escape is well formed.
     fn escapesAreValid(text: []const u8) bool {
         var index: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, text, index, '%')) |found| {
+        while (std.mem.findScalarPos(u8, text, index, '%')) |found| {
             if (found + 3 > text.len) return false;
             if (!std.ascii.isHex(text[found + 1]) or !std.ascii.isHex(text[found + 2])) return false;
             index = found + 3;

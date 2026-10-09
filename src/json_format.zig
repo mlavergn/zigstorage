@@ -712,7 +712,7 @@ test "json format setKey keeps siblings when the asset cannot be read" {
 
     var seed: [8]u8 = undefined;
     io.random(&seed);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-unreadable-{x}", .{
+    const directory = try allocator.print("/tmp/zigstorage-unreadable-{x}", .{
         std.mem.readInt(u64, &seed, .little),
     });
     defer allocator.free(directory);
@@ -720,7 +720,7 @@ test "json format setKey keeps siblings when the asset cannot be read" {
         log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
     };
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/shared.json", .{directory});
+    const url = try allocator.print("file://{s}/shared.json", .{directory});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -784,7 +784,7 @@ test "json format setKey output stays byte-stable across rewrites" {
     defer allocator.free(second);
 
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "alpha").? < std.mem.indexOf(u8, first, "zulu").?);
+    try std.testing.expect(std.mem.find(u8, first, "alpha").? < std.mem.find(u8, first, "zulu").?);
 }
 
 test "json format works over the file backend" {
@@ -793,7 +793,7 @@ test "json format works over the file backend" {
 
     var seed: [8]u8 = undefined;
     io.random(&seed);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-json-{x}", .{
+    const directory = try allocator.print("/tmp/zigstorage-json-{x}", .{
         std.mem.readInt(u64, &seed, .little),
     });
     defer allocator.free(directory);
@@ -801,7 +801,7 @@ test "json format works over the file backend" {
         log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
     };
 
-    const url = try std.fmt.allocPrint(allocator, "file://{s}/settings.json", .{directory});
+    const url = try allocator.print("file://{s}/settings.json", .{directory});
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);

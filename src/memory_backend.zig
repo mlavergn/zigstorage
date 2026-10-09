@@ -553,7 +553,7 @@ pub const MemoryBackend = struct {
             break :blk Self.hasPrefixLocked(prefix);
         };
 
-        const name = std.fs.path.basenamePosix(node.path());
+        const name = std.Io.Dir.path.basenamePosix(node.path());
 
         const target_url = if (nests)
             try mod.NodeUrl.childUrl(self.allocator, dest.urlString(), name, source_is_directory)
@@ -682,7 +682,7 @@ pub const MemoryBackend = struct {
             log.debug("{s}:{d} :: refusing to empty the whole store [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.InvalidUrl;
         }
-        const prefix = try std.fmt.allocPrint(self.allocator, "{s}/", .{leaf});
+        const prefix = try self.allocator.print("{s}/", .{leaf});
         defer self.allocator.free(prefix);
 
         var doomed: std.ArrayList([]const u8) = .empty;
@@ -729,7 +729,7 @@ pub const MemoryBackend = struct {
         const prefix = if (leaf.len == 0)
             try self.allocator.dupe(u8, "")
         else
-            try std.fmt.allocPrint(self.allocator, "{s}/", .{leaf});
+            try self.allocator.print("{s}/", .{leaf});
         defer self.allocator.free(prefix);
 
         // Keyed by the child's URL so a directory with many entries beneath it is
@@ -752,7 +752,7 @@ pub const MemoryBackend = struct {
                 if (!std.mem.startsWith(u8, entry.path, prefix)) continue;
 
                 const rest = entry.path[prefix.len..];
-                const cut = std.mem.indexOfScalar(u8, rest, '/');
+                const cut = std.mem.findScalar(u8, rest, '/');
                 const name = rest[0 .. cut orelse rest.len];
                 if (name.len == 0) continue;
                 const url = try mod.NodeUrl.childUrl(self.allocator, node.urlString(), name, cut != null);
@@ -844,7 +844,7 @@ pub const MemoryBackend = struct {
         const content_type = try Self.store_allocator.dupe(u8, node.effectiveContentType());
         errdefer Self.store_allocator.free(content_type);
 
-        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        const etag = try Self.store_allocator.print("{d}", .{now});
         errdefer Self.store_allocator.free(etag);
 
         const entry: MemoryEntry = .{
@@ -876,7 +876,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset whose attributes are refreshed.
     /// - `entry`: The stored entry to copy from.
     fn refresh(now: i96, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
-        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        const etag = try Self.store_allocator.print("{d}", .{now});
         Self.store_allocator.free(entry.etag);
         entry.etag = etag;
         entry.modified = Self.toSeconds(now);
@@ -909,7 +909,7 @@ pub const MemoryBackend = struct {
     fn directoryPrefix(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
         const path = node.path();
         if (std.mem.endsWith(u8, path, "/")) return self.allocator.dupe(u8, path);
-        return std.fmt.allocPrint(self.allocator, "{s}/", .{path});
+        return self.allocator.print("{s}/", .{path});
     }
 
     /// Reports whether any stored asset lies under `prefix`.
@@ -949,9 +949,9 @@ pub const MemoryBackend = struct {
         const trimmed = std.mem.trimEnd(u8, base, "/");
         const tail: []const u8 = if (is_directory) "/" else "";
         if (trimmed.len == 0) {
-            return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ name, tail });
+            return self.allocator.print("{s}{s}", .{ name, tail });
         }
-        return std.fmt.allocPrint(self.allocator, "{s}/{s}{s}", .{ trimmed, name, tail });
+        return self.allocator.print("{s}/{s}{s}", .{ trimmed, name, tail });
     }
 
     /// Fails unless the keypath above `path` is populated.
@@ -965,7 +965,7 @@ pub const MemoryBackend = struct {
     /// - `path`: The decoded path the move would land at.
     fn requireParentLocked(path: []const u8) mod.StorageError!void {
         const trimmed = std.mem.trimEnd(u8, path, "/");
-        const cut = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return;
+        const cut = std.mem.findScalarLast(u8, trimmed, '/') orelse return;
         const parent = trimmed[0 .. cut + 1];
         if (!Self.hasPrefixLocked(parent)) {
             log.debug("{s}:{d} :: destination keypath absent [{s}]", .{ @src().file, @src().line, parent });
@@ -994,7 +994,7 @@ pub const MemoryBackend = struct {
 
         const path = try Self.store_allocator.dupe(u8, target_path);
         errdefer Self.store_allocator.free(path);
-        const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+        const etag = try Self.store_allocator.print("{d}", .{now});
         errdefer Self.store_allocator.free(etag);
         const key = try Self.store_allocator.dupe(u8, target_key);
         errdefer Self.store_allocator.free(key);
@@ -1042,7 +1042,7 @@ pub const MemoryBackend = struct {
         const target_prefix = if (std.mem.endsWith(u8, target_path, "/"))
             try self.allocator.dupe(u8, target_path)
         else
-            try std.fmt.allocPrint(self.allocator, "{s}/", .{target_path});
+            try self.allocator.print("{s}/", .{target_path});
         defer self.allocator.free(target_prefix);
 
         // Replacing a populated directory is `DirNotEmpty` on a real filesystem,
@@ -1068,9 +1068,9 @@ pub const MemoryBackend = struct {
 
             const to = try mod.NodeUrl.childUrl(Self.store_allocator, target_url, suffix, false);
             errdefer Self.store_allocator.free(to);
-            const rebased = try std.fmt.allocPrint(Self.store_allocator, "{s}{s}", .{ target_prefix, suffix });
+            const rebased = try Self.store_allocator.print("{s}{s}", .{ target_prefix, suffix });
             errdefer Self.store_allocator.free(rebased);
-            const etag = try std.fmt.allocPrint(Self.store_allocator, "{d}", .{now});
+            const etag = try Self.store_allocator.print("{d}", .{now});
             errdefer Self.store_allocator.free(etag);
             try moved.append(self.allocator, .{
                 .from = item.key_ptr.*,

@@ -59,9 +59,9 @@ pub const Mime = struct {
     /// - `path`: The path whose extension is inspected.
     /// - Returns: The MIME type, or `application/octet-stream` when unrecognised.
     pub fn forPath(path: []const u8) []const u8 {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const slash = std.mem.findScalarLast(u8, path, '/');
         const name = if (slash) |index| path[index + 1 ..] else path;
-        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return Self.default;
+        const dot = std.mem.findScalarLast(u8, name, '.') orelse return Self.default;
         if (dot == 0) return Self.default;
         return Self.forExtension(name[dot + 1 ..]);
     }

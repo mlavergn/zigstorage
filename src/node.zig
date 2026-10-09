@@ -760,7 +760,7 @@ pub const Node = struct {
     /// - `field`: The attribute field to replace.
     /// - `value`: The replacement text, or null to clear.
     fn replaceOwned(self: *Self, field: *?[:0]const u8, value: ?[]const u8) mod.StorageError!void {
-        const replacement: ?[:0]const u8 = if (value) |text| try self.allocator.dupeZ(u8, text) else null;
+        const replacement: ?[:0]const u8 = if (value) |text| try self.allocator.dupeSentinel(u8, text, 0) else null;
         if (field.*) |old| self.allocator.free(old);
         field.* = replacement;
     }

@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     // per-platform, per-user value, and `/tmp` does not exist on Windows.
     const scratch = try temporaryDirectory(alloc, init.minimal.environ);
     defer alloc.free(scratch);
-    const directory_path = try std.fmt.allocPrint(alloc, "{s}/zigstorage-demo-{x}", .{
+    const directory_path = try alloc.print("{s}/zigstorage-demo-{x}", .{
         scratch, std.mem.readInt(u64, &seed, .little),
     });
     defer alloc.free(directory_path);
@@ -71,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
         std.log.warn("{s}:{d} :: leaked demo dir [{t}]", .{ @src().file, @src().line, err });
     };
 
-    const greeting_url = try std.fmt.allocPrint(alloc, "file://{s}/greeting.txt", .{directory_path});
+    const greeting_url = try alloc.print("file://{s}/greeting.txt", .{directory_path});
     defer alloc.free(greeting_url);
 
     // Every operation goes through the same API regardless of backend; only the
@@ -101,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
     // destination here is a directory, so `mv`'s rule takes the asset inside it
     // under its own name — and the directory has to exist first, because a move
     // will not build one where a session would.
-    const index_url = try std.fmt.allocPrint(alloc, "file://{s}/archive/index.txt", .{directory_path});
+    const index_url = try alloc.print("file://{s}/archive/index.txt", .{directory_path});
     defer alloc.free(index_url);
     var index_note = try mod.Node.init(alloc, io, init.minimal.environ, index_url);
     defer index_note.deinit();
@@ -109,7 +109,7 @@ pub fn main(init: std.process.Init) !void {
     try index_note.append("archived assets\n");
     try index_note.save();
 
-    const archive_url = try std.fmt.allocPrint(alloc, "file://{s}/archive/", .{directory_path});
+    const archive_url = try alloc.print("file://{s}/archive/", .{directory_path});
     defer alloc.free(archive_url);
     var archive = try mod.Node.init(alloc, io, init.minimal.environ, archive_url);
     defer archive.deinit();
@@ -118,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
     defer moved.deinit();
     try out.print("moved   {s}\n     -> {s}\n\n", .{ node.urlString(), moved.urlString() });
 
-    const directory_url = try std.fmt.allocPrint(alloc, "file://{s}/", .{directory_path});
+    const directory_url = try alloc.print("file://{s}/", .{directory_path});
     defer alloc.free(directory_url);
     var directory = try mod.Node.init(alloc, io, init.minimal.environ, directory_url);
     defer directory.deinit();
@@ -128,7 +128,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The format layer sits on top of the byte layer, so it works over any
     // backend — the calls would be identical for container:// or memory://.
-    const settings_url = try std.fmt.allocPrint(alloc, "file://{s}/settings.json", .{directory_path});
+    const settings_url = try alloc.print("file://{s}/settings.json", .{directory_path});
     defer alloc.free(settings_url);
     var settings = try mod.Node.init(alloc, io, init.minimal.environ, settings_url);
     defer settings.deinit();

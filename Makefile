@@ -61,8 +61,7 @@ validate: clean format lint build test
 # Build both toolchains. The Zig library must exist before Swift links it.
 build: build-zig build-swift
 
-# Build the Zig library. `zig build` installs the archive already re-laid for
-# Apple's linker (zigbuildx's `Archive`), so nothing here repairs it.
+# Build the Zig library.
 build-zig:
 	zig build
 
@@ -72,7 +71,7 @@ build-swift: build-zig
 
 # Build the Zig library optimized.
 release:
-	zig build -Doptimize=ReleaseSafe
+	zig build -Doptimize=safe
 
 # ---------------------------------------------
 # Cross-compilation

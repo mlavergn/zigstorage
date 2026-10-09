@@ -3,9 +3,7 @@ const log = std.log.scoped(.zigstorage_header_test);
 const mod = @import("zigstorage");
 
 /// The hand-written C header, as a C compiler sees it.
-const c = @cImport({
-    @cInclude("inferise_storage.h");
-});
+const c = @import("inferise_storage_h");
 
 // -----------------------------------------------------------------------------
 // Unit Tests
@@ -23,28 +21,28 @@ test "header exports link and answer" {
 }
 
 test "header error codes match the exported enum" {
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.ok), c.INFERISE_STORAGE_OK);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.notFound), c.INFERISE_STORAGE_NOT_FOUND);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.alreadyExists), c.INFERISE_STORAGE_ALREADY_EXISTS);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.invalidUrl), c.INFERISE_STORAGE_INVALID_URL);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.permission), c.INFERISE_STORAGE_PERMISSION);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.directoryNotEmpty), c.INFERISE_STORAGE_DIRECTORY_NOT_EMPTY);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.notADirectory), c.INFERISE_STORAGE_NOT_A_DIRECTORY);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.unsupported), c.INFERISE_STORAGE_UNSUPPORTED);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.transient), c.INFERISE_STORAGE_TRANSIENT);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.permanent), c.INFERISE_STORAGE_PERMANENT);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.cancelled), c.INFERISE_STORAGE_CANCELLED);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.outOfMemory), c.INFERISE_STORAGE_OUT_OF_MEMORY);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.invalidState), c.INFERISE_STORAGE_INVALID_STATE);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.notDurable), c.INFERISE_STORAGE_NOT_DURABLE);
-    try std.testing.expectEqual(@intFromEnum(mod.ffi.ErrorCode.busy), c.INFERISE_STORAGE_BUSY);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.ok), c.INFERISE_STORAGE_OK);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.notFound), c.INFERISE_STORAGE_NOT_FOUND);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.alreadyExists), c.INFERISE_STORAGE_ALREADY_EXISTS);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.invalidUrl), c.INFERISE_STORAGE_INVALID_URL);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.permission), c.INFERISE_STORAGE_PERMISSION);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.directoryNotEmpty), c.INFERISE_STORAGE_DIRECTORY_NOT_EMPTY);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.notADirectory), c.INFERISE_STORAGE_NOT_A_DIRECTORY);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.unsupported), c.INFERISE_STORAGE_UNSUPPORTED);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.transient), c.INFERISE_STORAGE_TRANSIENT);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.permanent), c.INFERISE_STORAGE_PERMANENT);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.cancelled), c.INFERISE_STORAGE_CANCELLED);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.outOfMemory), c.INFERISE_STORAGE_OUT_OF_MEMORY);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.invalidState), c.INFERISE_STORAGE_INVALID_STATE);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.notDurable), c.INFERISE_STORAGE_NOT_DURABLE);
+    try std.testing.expectEqual(@backingInt(mod.ffi.ErrorCode.busy), c.INFERISE_STORAGE_BUSY);
 }
 
 test "header log levels match the exported enum" {
-    try std.testing.expectEqual(@intFromEnum(mod.LogLevel.debug), c.INFERISE_STORAGE_LOG_DEBUG);
-    try std.testing.expectEqual(@intFromEnum(mod.LogLevel.info), c.INFERISE_STORAGE_LOG_INFO);
-    try std.testing.expectEqual(@intFromEnum(mod.LogLevel.warn), c.INFERISE_STORAGE_LOG_WARN);
-    try std.testing.expectEqual(@intFromEnum(mod.LogLevel.err), c.INFERISE_STORAGE_LOG_ERROR);
+    try std.testing.expectEqual(@backingInt(mod.LogLevel.debug), c.INFERISE_STORAGE_LOG_DEBUG);
+    try std.testing.expectEqual(@backingInt(mod.LogLevel.info), c.INFERISE_STORAGE_LOG_INFO);
+    try std.testing.expectEqual(@backingInt(mod.LogLevel.warn), c.INFERISE_STORAGE_LOG_WARN);
+    try std.testing.expectEqual(@backingInt(mod.LogLevel.err), c.INFERISE_STORAGE_LOG_ERROR);
 }
 
 test "header structs match the exported layout" {
@@ -400,13 +398,13 @@ test "c surface creates a directory, sets its mode, and lists it" {
     // SAFETY: filled by `io.random` on the next line, before anything reads it.
     var seed: [8]u8 = undefined;
     io.random(&seed);
-    const root = try std.fmt.allocPrint(allocator, "/tmp/zigstorage-ffi-dir-{x}", .{std.mem.readInt(u64, &seed, .little)});
+    const root = try allocator.print("/tmp/zigstorage-ffi-dir-{x}", .{std.mem.readInt(u64, &seed, .little)});
     defer allocator.free(root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| {
         log.warn("{s}:{d} :: leaked temp dir [{s}] [{t}]", .{ @src().file, @src().line, root, err });
     };
 
-    const url = try std.fmt.allocPrintSentinel(allocator, "file://{s}/made/", .{root}, 0);
+    const url = try allocator.printSentinel("file://{s}/made/", .{root}, 0);
     defer allocator.free(url);
     const node = c.inferise_storage_node_create(url.ptr);
     try std.testing.expect(node != null);
@@ -419,7 +417,7 @@ test "c surface creates a directory, sets its mode, and lists it" {
     c.inferise_storage_deinit();
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, created.code);
 
-    const leaf = try std.fmt.allocPrint(allocator, "{s}/made", .{root});
+    const leaf = try allocator.print("{s}/made", .{root});
     defer allocator.free(leaf);
     const stat = try std.Io.Dir.cwd().statFile(io, leaf, .{});
     try std.testing.expectEqual(@as(u32, 0o700), @as(u32, stat.permissions.toMode()) & 0o7777);
@@ -433,7 +431,7 @@ test "c surface creates a directory, sets its mode, and lists it" {
     try std.testing.expectEqual(@as(u32, 0o750), @as(u32, after.permissions.toMode()) & 0o7777);
 
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
-    const parent_url = try std.fmt.allocPrintSentinel(allocator, "file://{s}", .{root}, 0);
+    const parent_url = try allocator.printSentinel("file://{s}", .{root}, 0);
     defer allocator.free(parent_url);
     const parent = c.inferise_storage_node_create(parent_url.ptr);
     defer c.inferise_storage_node_free(parent);

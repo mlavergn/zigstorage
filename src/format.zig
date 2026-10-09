@@ -31,9 +31,9 @@ pub const Format = enum {
     /// - `path`: The path whose extension is inspected.
     /// - Returns: The format, or null when the extension names none.
     pub fn fromPath(path: []const u8) ?Format {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const slash = std.mem.findScalarLast(u8, path, '/');
         const name = if (slash) |index| path[index + 1 ..] else path;
-        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+        const dot = std.mem.findScalarLast(u8, name, '.') orelse return null;
         if (dot == 0) return null;
         return std.meta.stringToEnum(Format, name[dot + 1 ..]);
     }

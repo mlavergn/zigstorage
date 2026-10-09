@@ -4,7 +4,7 @@
 
 ## Overview
 
-Zig Storage is a Zig 0.16.0 port of the Swift `InferiseStorage` SPM. **A `Node` is the
+Zig Storage is a Zig 0.17.0 port of the Swift `InferiseStorage` SPM. **A `Node` is the
 whole API**: a URL you operate on directly. Every operation is a method on it, the scheme
 in the URL selects the backend, and a caller never dispatches by hand. Five backends sit
 behind that one interface — an in-memory store, the real filesystem, the local application
@@ -17,7 +17,7 @@ the SPM's `async` API so existing callers need no changes.
 
 ## Requirements
 
-- Zig 0.16.0, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
+- Zig 0.17.0, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
   SwiftLint. All are invoked by absolute path under `/usr/local/inferise/`.
 - macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only.
 - `python3` on PATH: the `http://` tests talk to a fixture the Makefile starts and stops.
