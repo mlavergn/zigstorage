@@ -3,13 +3,13 @@
     // The single source of truth for the package version. `make tag` parses this
     // field, and `build.zig` hands it to the library as a build option so the Zig
     // API, the C-FFI, and the Swift wrapper can never report different versions.
-    .version = "1.6.8",
+    .version = "1.6.9",
     .fingerprint = 0xe1192730c9f61a37, // Changing this has security and trust implications.
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zigbuildx = .{
-            .url = "../zigbuildx",
-            .hash = "zigbuildx-1.0.0-9koPhPxRAQA_ZQj4qEdxrBpNMVuDavf-EyeI_-RX1XM6",
+            .url = "git+https://github.com/mlavergn/zigbuildx#v1.0.0",
+            .hash = "zigbuildx-1.0.0-9koPhPqbAwBTEKihTTxTuR80jq_1W81zmeh21YQHHIAo",
         },
     },
     .paths = .{

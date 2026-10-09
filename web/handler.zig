@@ -875,6 +875,12 @@ test "an opened gate refuses a key that leaves the root" {
     var api = try Handler.init(allocator, std.testing.io, .{ .block = .empty });
     defer api.deinit();
 
+    // Opening the gate warns by design; the build runner reports any test that
+    // writes to stderr as a failed command, so the expected line is silenced.
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+
     var opened = try api.diskEnable(true);
     opened.deinit(allocator);
 

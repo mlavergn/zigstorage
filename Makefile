@@ -110,14 +110,15 @@ test: test-zig test-swift
 # that learned it: the fixture reports the ephemeral port it bound through a temp
 # file this shell owns, and the tests receive it as $(HTTP_FIXTURE_ENV). Nothing
 # is written into the tree, and `trap ... EXIT` tears down the process and the temp
-# file however the suite ends — including when it fails.
+# file however the suite ends — including when it fails. The `wait` reaps the
+# fixture, or the shell reports the kill as a stray "Terminated: 15".
 #
 # Running `zig build test` by hand finds no port in the environment and fails
 # saying so, rather than passing quietly without exercising the request path.
 test-zig:
 	@set -e; \
 	port_file=$$(mktemp); \
-	trap 'kill $$fixture_pid 2>/dev/null || true; rm -f $$port_file' EXIT; \
+	trap 'kill $$fixture_pid 2>/dev/null || true; wait $$fixture_pid 2>/dev/null || true; rm -f $$port_file' EXIT; \
 	python3 $(HTTP_FIXTURE) $$port_file & fixture_pid=$$!; \
 	for _ in $$(seq 1 50); do [ -s $$port_file ] && break; sleep 0.1; done; \
 	[ -s $$port_file ] || { echo "http fixture failed to start"; exit 1; }; \
