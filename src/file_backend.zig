@@ -99,7 +99,11 @@ pub const FileBackend = struct {
     /// instance counter would restart at zero for every one of them and two nodes
     /// creating the same path would pick the same temp name, clobber each other,
     /// and race the rename.
-    var sequence: std.atomic.Value(u64) = .init(0);
+    ///
+    /// `u32`, not `u64`: 32-bit targets (armv7, as on 32-bit Android) have no
+    /// 64-bit atomic read-modify-write, so a `u64` counter fails to compile there.
+    /// Wrapping is harmless — the random draw beside it is what keeps names unique.
+    var sequence: std.atomic.Value(u32) = .init(0);
 
     allocator: std.mem.Allocator,
     /// Process environment, read only to resolve a `~` address.

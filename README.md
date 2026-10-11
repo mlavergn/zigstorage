@@ -90,6 +90,9 @@ Zig — a node is the whole API. Nothing else is constructed:
 ```zig
 var node = try mod.Node.init(allocator, io, environ, "file:///tmp/settings.json");
 defer node.deinit();
+// From a filesystem path instead of a URL: resolves relative paths against the
+// current directory and percent-encodes, so `100%.txt` names that file.
+// var node = try mod.Node.initPath(allocator, io, environ, "notes/100%.txt");
 
 try node.open();          // stage a replacement
 try node.append("{}");    // build it

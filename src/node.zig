@@ -108,6 +108,42 @@ pub const Node = struct {
         };
     }
 
+    /// Creates a `file://` node from a filesystem path rather than a URL.
+    ///
+    /// `init` reads its argument as a URL, which is wrong for a path from a command
+    /// line or a config file in two ways: a `%` in a file name is taken for an
+    /// escape, and a relative path resolves from the root (`notes.txt` becomes
+    /// `/notes.txt`). This resolves the path against the current directory and
+    /// percent-encodes it by `NodeUrl.encodePath`, so the node names exactly the
+    /// file the path does. A trailing separator is kept, addressing a directory.
+    /// No `~` expansion: a shell already expanded it, and a literal `~` here is a
+    /// directory of that name — use `init` with `file://~/…` for the home.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `io`: I/O implementation every operation runs under.
+    /// - `environ`: Process environment, as for `init`.
+    /// - `fs_path`: Absolute or relative filesystem path. Empty is `InvalidUrl`.
+    /// - Returns: A node addressing that path.
+    pub fn initPath(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, fs_path: []const u8) mod.StorageError!Self {
+        if (fs_path.len == 0) return mod.StorageError.InvalidUrl;
+        const is_directory = std.Io.Dir.path.isSep(fs_path[fs_path.len - 1]);
+
+        const cwd = std.process.currentPathAlloc(io, allocator) catch |err| {
+            log.debug("{s}:{d} :: cannot read the current directory [{t}]", .{ @src().file, @src().line, err });
+            return mod.StorageError.Permanent;
+        };
+        defer allocator.free(cwd);
+        const absolute = std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd, fs_path }) catch {
+            return mod.StorageError.OutOfMemory;
+        };
+        defer allocator.free(absolute);
+
+        var text: std.Io.Writer.Allocating = .init(allocator);
+        defer text.deinit();
+        Self.writeFileUrl(&text.writer, absolute, is_directory) catch return mod.StorageError.OutOfMemory;
+        return Self.init(allocator, io, environ, text.written());
+    }
+
     /// Releases the backend, the address, and any populated attributes.
     ///
     /// Discards an open session rather than committing it: a staged replacement
@@ -751,6 +787,26 @@ pub const Node = struct {
         };
     }
 
+    /// Spells an absolute filesystem path as a `file://` URL.
+    ///
+    /// Each segment is encoded by `NodeUrl.encodePath`, the rule every other address
+    /// is spelled by, so `initPath`'s node and one yielded by a walk agree. Every
+    /// segment is preceded by `/`, which also gives a Windows drive path
+    /// (`C:\a` → `file:///C:/a`) the root slash a URL needs.
+    ///
+    /// - `writer`: Where the URL is written.
+    /// - `absolute`: A resolved, absolute filesystem path.
+    /// - `is_directory`: Whether to end with the slash that marks a directory.
+    fn writeFileUrl(writer: *std.Io.Writer, absolute: []const u8, is_directory: bool) std.Io.Writer.Error!void {
+        try writer.writeAll("file://");
+        var segments = std.mem.tokenizeAny(u8, absolute, if (mod.is_windows) "/\\" else "/");
+        while (segments.next()) |segment| {
+            try writer.writeByte('/');
+            try mod.NodeUrl.encodePath(writer, segment);
+        }
+        if (is_directory) try writer.writeByte('/');
+    }
+
     /// Replaces an owned optional string with a copy of `value`.
     ///
     /// The previous value survives when the copy cannot be made, so a failed set
@@ -1131,4 +1187,67 @@ test "node refuses a move while a session is open" {
     source.close();
 
     try source.remove();
+}
+
+test "initPath encodes a name a URL would misread" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.initPath(allocator, std.testing.io, .{ .block = .empty }, "/tmp/zig storage/100%.txt");
+    defer node.deinit();
+
+    try std.testing.expectEqual(mod.Scheme.file, node.scheme());
+    try std.testing.expectEqualStrings("tmp/zig storage/100%.txt", node.path());
+    try std.testing.expect(!node.isDirectory());
+}
+
+test "initPath resolves a relative path against the current directory" {
+    const allocator = std.testing.allocator;
+
+    const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
+    defer allocator.free(cwd);
+    const expected = try std.Io.Dir.path.join(allocator, &.{ cwd[1..], "sub", "notes.txt" });
+    defer allocator.free(expected);
+
+    var node = try mod.Node.initPath(allocator, std.testing.io, .{ .block = .empty }, "sub/./notes.txt");
+    defer node.deinit();
+    try std.testing.expectEqualStrings(expected, node.path());
+}
+
+test "initPath keeps a trailing separator as a directory" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.initPath(allocator, std.testing.io, .{ .block = .empty }, "/tmp/media/");
+    defer node.deinit();
+    try std.testing.expect(node.isDirectory());
+    try std.testing.expectEqualStrings("tmp/media/", node.path());
+
+    try std.testing.expectError(
+        mod.StorageError.InvalidUrl,
+        mod.Node.initPath(allocator, std.testing.io, .{ .block = .empty }, ""),
+    );
+}
+
+test "initPath writes the file its path names" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    const dir = try allocator.print("/tmp/zigstorage-initpath-{x}", .{std.mem.readInt(u64, &seed, .little)});
+    defer allocator.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const file_path = try allocator.print("{s}/a%20b c.bin", .{dir});
+    defer allocator.free(file_path);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, file_path);
+    defer node.deinit();
+    try node.open();
+    try node.append("literal");
+    try node.save();
+
+    // The literal name exists on disk: `%20` was not decoded into a space.
+    const stat = try std.Io.Dir.cwd().statFile(io, file_path, .{});
+    try std.testing.expectEqual(@as(u64, 7), stat.size);
 }
