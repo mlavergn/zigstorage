@@ -95,8 +95,8 @@ zig-out/      generated
   `write`/`append` build it, `save` commits by flushing *then* renaming (no opt-out on
   that order), `close` ends it without committing. There is no `create`. Outside a session
   the same mutators edit in place and `save` is a durability barrier.
-- **Three directory operations go beyond the SPM** (`CONSTRAINTS.md` `IN-10`, the one
-  sanctioned divergence): `createDirectory(mode)` builds the directory and its parents and
+- **Three directory operations go beyond the SPM**, asked for by the harnesses so that no
+  consumer needs `std.Io.Dir`: `createDirectory(mode)` builds the directory and its parents and
   sets `mode` on the leaf *after* creation, so the umask cannot narrow it;
   `setPermissions(mode)` is `NotFound` on nothing and a no-op on Windows; `list` is one
   level, directories included with a trailing slash, collected into a snapshot. `list`
@@ -108,6 +108,19 @@ zig-out/      generated
   `list` opens with `inferise_storage_list_open` and reads back through the
   `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
   as `mode` plus `has_mode`.
+- **Paths, raw files and links go beyond the SPM too (1.8.0), for the same consumers.**
+  `Node.initPath` addresses a filesystem path (no cwd read for an absolute one; each
+  segment escaped by `NodeUrl.writeFileUrl`/`writePathUrl`). `Node.openFile(.{ .mode =
+  .read | .write | .append, .create, .truncate })` hands out a `std.Io.File` the caller
+  closes — in place, outside sessions, so `write`/`append` are `Busy` while the node has a
+  session open; `append` is end-at-open, not `O_APPEND` (`std.Io` has none). `Node.resolve`
+  follows every link and returns a node in the same scheme and confinement; a
+  `container://` link leading out is `InvalidUrl`. Both are `file://`/`container://` only;
+  the other schemes report `Unsupported` (`Conformance.runFileUnsupported`). In C they are
+  `inferise_storage_node_create_path`, `inferise_storage_open_file` (synchronous;
+  `inferise_storage_file` is an `int` on POSIX and a `HANDLE` on Windows) and
+  `inferise_storage_resolve` (the address as text, like `move`); in Swift
+  `StorageNode(path:)`, `openFile(mode:create:truncate:)` → `FileHandle`, and `resolved()`.
 - **`removeTree` is the recursive removal; `remove` stays asset-only.** `NotFound` when
   absent, `NotADirectory` on an asset — or on a symlink, since the leaf is examined
   without following links — and `InvalidUrl` on an empty path, which names a root (the
@@ -233,6 +246,8 @@ chooses concurrency via `io.async`/`io.concurrent`.
 - **Every Zig capability is exported**, even where C cannot express its shape: the format
   layer crosses as JSON documents rather than typed values, best-effort as in Zig. The
   wrapper is a passthrough or it is a second implementation; there is no third option.
+  **One exception: `NodeReader`** (`Node.reader`), which adds no operation, only a Zig
+  shape — its C and Swift equivalent is the ranged read already exported.
 - `include/inferise_storage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
   together.**
@@ -244,7 +259,9 @@ chooses concurrency via `io.async`/`io.concurrent`.
 - `streamTo` is exported and Swift's `stream()` uses it, so a streamed read holds the
   backend's lock or file handle for the whole transfer and can never straddle a commit.
   **Do not reintroduce chunking built from repeated ranged reads** — a rename between two
-  of them splices old contents onto new.
+  of them splices old contents onto new. `NodeReader` *is* repeated ranged reads, kept for
+  consumers that must pull (a decompressor, one entry of an archive); it says so, and
+  `stream()` must never be built on it.
 - **That isolation is against a commit, not against every writer.** On disk the transfer
   holds one descriptor, but `write`/`append`/`truncate` from another node reach the same
   inode and can land partway through.

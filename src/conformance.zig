@@ -141,6 +141,34 @@ pub const Conformance = struct {
         }
     }
 
+    /// Asserts that a backend with no files behind its addresses refuses a raw file
+    /// handle and link resolution with `Unsupported`.
+    ///
+    /// For `memory://`, `bundle://` and `http://`. Every mode is tried, created or
+    /// not, on a directory address and an asset one, so no argument can slip a
+    /// backend past the refusal.
+    ///
+    /// - `Backend`: The backend type under test.
+    /// - `backend`: The backend under test.
+    /// - `allocator`: Allocator to draw from.
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `prefix`: URL prefix such that `prefix ++ "/name"` addresses the backend.
+    pub fn runFileUnsupported(comptime Backend: type, backend: *Backend, allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) !void {
+        for ([_][]const u8{ "dir/", "asset.json" }) |name| {
+            const url = try allocator.print("{s}/{s}", .{ prefix, name });
+            defer allocator.free(url);
+            var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+            defer node.deinit();
+
+            for ([_]mod.OpenFileMode{ .read, .write, .append }) |mode| {
+                for ([_]bool{ false, true }) |create| {
+                    try std.testing.expectError(mod.StorageError.Unsupported, backend.openFile(io, &node, .{ .mode = mode, .create = create }));
+                }
+            }
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.resolveLinks(io, &node));
+        }
+    }
+
     /// Binds the whole case set to one backend under test.
     ///
     /// Bundles the four things every case needs so a case body is the behaviour it

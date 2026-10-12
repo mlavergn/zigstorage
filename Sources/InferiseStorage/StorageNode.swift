@@ -103,6 +103,26 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
         self.url = canonical
     }
 
+    /// Addresses a filesystem path, activating the core if it is not already running.
+    ///
+    /// Unlike `init(_:)`, a `%` is part of a name and a relative path starts at the
+    /// current directory; a trailing separator addresses a directory. Throws
+    /// `.invalidURL` for an empty path.
+    ///
+    /// - Parameter path: The filesystem path, absolute or relative.
+    public init(path: String) throws(StorageError) {
+        StorageRuntimeService.activate()
+        guard let handle = inferise_storage_node_create_path(path) else {
+            throw StorageError.invalidURL
+        }
+        self.handle = handle
+        guard let canonical = URL(string: Self.text(inferise_storage_node_url, handle)) else {
+            inferise_storage_node_free(handle)
+            throw StorageError.invalidURL
+        }
+        self.url = canonical
+    }
+
     /// Release the core-side address this node wraps.
     ///
     /// The handle is this type's only owned resource, and releasing it discards
@@ -398,6 +418,33 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// - Parameter mode: The POSIX mode to apply.
     public func setPermissions(mode: UInt32) async throws(StorageError) {
         try await StorageOperationService.setPermissions(self, mode: mode, options: .none)
+    }
+
+    /// Opens the file behind this address as a `FileHandle`, closed when it is released.
+    ///
+    /// `create` makes a missing file and its parents; without it a missing file throws
+    /// `.notFound`. Writes go in place, outside sessions, so `.write` and `.append`
+    /// throw `.busy` while a session is open. Only `file://` and `container://` open
+    /// a file; the other schemes throw `.unsupported`.
+    /// - Parameters:
+    ///   - mode: What the handle is for.
+    ///   - create: Make the file when it is missing.
+    ///   - truncate: Empty the file first; `.write` only.
+    /// - Returns: The open handle.
+    public func openFile(mode: StorageOpenMode = .read, create: Bool = false, truncate: Bool = false) throws(StorageError) -> FileHandle {
+        try StorageOperationService.openFile(self, mode: mode, create: create, truncate: truncate, options: .none)
+    }
+
+    /// Returns a node at this address's canonical form, every symbolic link followed.
+    ///
+    /// Keeps this node's scheme; a `container://` link leading out of the container
+    /// throws `.invalidURL`, a dangling link `.notFound`, and the schemes with no
+    /// links `.unsupported`.
+    /// - Returns: A node at the resolved address.
+    public func resolved() async throws(StorageError) -> StorageNode {
+        let landed = try await StorageOperationService.resolve(self, options: .none)
+        guard let address = URL(string: landed) else { throw StorageError.invalidURL }
+        return try StorageNode(address)
     }
 
     /// Lists the immediate children of the directory this address names.

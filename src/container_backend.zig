@@ -477,6 +477,46 @@ pub const ContainerBackend = struct {
         return self.file.listChildren(io, &resolved, node.urlString());
     }
 
+    /// Opens the resolved file as a raw handle, confined to the container.
+    ///
+    /// Resolved through the container's confinement first, so no spelling of the
+    /// address opens anything outside it; the file backend does the rest.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The file to open.
+    /// - `options`: The mode, and whether to create or truncate.
+    /// - Returns: The open file; the caller must close it.
+    pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.openFile(io, &resolved, options);
+    }
+
+    /// Resolves the address through every symbolic link, as a `container://` address.
+    ///
+    /// The real path must still sit inside the container's own real directory: an
+    /// address whose links lead out of it is `InvalidUrl`, so following a link can
+    /// never be a way out of the container.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address to resolve.
+    /// - Returns: The canonical `container://` URL, owned by the caller.
+    pub fn resolveLinks(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        const real = try self.file.realPathOwned(io, &resolved);
+        defer self.allocator.free(real);
+
+        const base = try self.containerDirectory(io);
+        defer if (self.root == null) self.allocator.free(base);
+        const inside = try self.file.beneath(io, base, real);
+
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        mod.NodeUrl.writePathUrl(&text.writer, "container", inside, mod.FileBackend.isDirectoryPath(io, real)) catch return mod.StorageError.OutOfMemory;
+        return text.toOwnedSlice() catch mod.StorageError.OutOfMemory;
+    }
+
     /// Resolves a container address to the `file://` node addressing the same asset.
     ///
     /// A throwaway carrier for the address: the file backend this one owns does
@@ -489,11 +529,14 @@ pub const ContainerBackend = struct {
         const resolved = try self.resolve(io, node);
         defer self.allocator.free(resolved);
 
-        const url = try self.allocator.print("file://{s}", .{resolved});
-        defer self.allocator.free(url);
+        // Escaped as `initPath` escapes a path: the resolved path is a real
+        // filesystem name, and a `%` or space in it is not a URL escape.
+        var url: std.Io.Writer.Allocating = .init(self.allocator);
+        defer url.deinit();
+        mod.NodeUrl.writeFileUrl(&url.writer, resolved, std.mem.endsWith(u8, resolved, "/")) catch return mod.StorageError.OutOfMemory;
         // The resolved node is an address carrier for `self.file`, which does the
         // work; the backend it builds for itself is an empty struct and unused.
-        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
+        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url.written());
     }
 
     /// Maps a container address to a real filesystem path.
@@ -868,6 +911,30 @@ test "container backend resolves the percent-encoded spelling identically" {
     try std.testing.expect(try backend.exists(io, &raw));
 }
 
+test "container backend stores a name holding a percent sign or a space as written" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempDirectory.init(allocator, io, "container-literal");
+    defer temp.deinit();
+
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    defer backend.deinit();
+
+    // `%25` decodes to a literal `%`, which the resolved `file://` node must
+    // escape again rather than read as the start of an escape.
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///100%25%20done/state.json");
+    defer node.deinit();
+    try backend.open(io, &node);
+    try backend.append(io, &node, "{}");
+    try backend.save(io, &node);
+    try std.testing.expect(try backend.exists(io, &node));
+
+    const path = try std.Io.Dir.path.join(allocator, &.{ temp.path, "100% done", "state.json" });
+    defer allocator.free(path);
+    try std.Io.Dir.cwd().access(io, path, .{});
+}
+
 test "container backend copies attributes back onto the container node" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1044,4 +1111,59 @@ test "container backend fails cleanly with no home in the environment" {
     defer backend.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.containerDirectory(io));
+}
+
+test "container backend opens files and resolves links inside the container, and refuses a way out" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "box");
+    try tmp.dir.writeFile(io, .{ .sub_path = "box/inside.txt", .data = "in" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "out" });
+    try tmp.dir.symLink(io, "inside.txt", "box/alias", .{});
+    try tmp.dir.symLink(io, "../outside.txt", "box/escape", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const box = try std.Io.Dir.path.join(allocator, &.{ base, "box" });
+    defer allocator.free(box);
+
+    var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///alias");
+    defer alias.deinit();
+    switch (alias.backend) {
+        .container => |*container| try container.setRoot(box),
+        else => unreachable,
+    }
+    var resolved = try alias.resolve();
+    defer resolved.deinit();
+    try std.testing.expectEqual(mod.Scheme.container, resolved.scheme());
+    try std.testing.expectEqualStrings("inside.txt", resolved.path());
+
+    var escape = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///escape");
+    defer escape.deinit();
+    switch (escape.backend) {
+        .container => |*container| try container.setRoot(box),
+        else => unreachable,
+    }
+    try std.testing.expectError(mod.StorageError.InvalidUrl, escape.resolve());
+
+    var made = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///logs/new.log");
+    defer made.deinit();
+    switch (made.backend) {
+        .container => |*container| try container.setRoot(box),
+        else => unreachable,
+    }
+    const file = try made.openFile(.{ .mode = .append, .create = true });
+    file.close(io);
+    try std.testing.expect(try made.exists());
+
+    var climb = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///../outside.txt");
+    defer climb.deinit();
+    switch (climb.backend) {
+        .container => |*container| try container.setRoot(box),
+        else => unreachable,
+    }
+    try std.testing.expectError(mod.StorageError.InvalidUrl, climb.openFile(.{}));
 }

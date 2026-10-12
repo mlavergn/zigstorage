@@ -128,19 +128,23 @@ pub const Node = struct {
         if (fs_path.len == 0) return mod.StorageError.InvalidUrl;
         const is_directory = std.Io.Dir.path.isSep(fs_path[fs_path.len - 1]);
 
-        const cwd = std.process.currentPathAlloc(io, allocator) catch |err| {
-            log.debug("{s}:{d} :: cannot read the current directory [{t}]", .{ @src().file, @src().line, err });
-            return mod.StorageError.Permanent;
-        };
-        defer allocator.free(cwd);
-        const absolute = std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd, fs_path }) catch {
-            return mod.StorageError.OutOfMemory;
+        // An absolute path needs no working directory, so none is read: that is a
+        // syscall per node, and one that can fail when the directory is gone.
+        const absolute = if (std.Io.Dir.path.isAbsolute(fs_path))
+            std.Io.Dir.path.resolveAlloc(allocator, &.{fs_path}) catch return mod.StorageError.OutOfMemory
+        else blk: {
+            const cwd = std.process.currentPathAlloc(io, allocator) catch |err| {
+                log.debug("{s}:{d} :: cannot read the current directory [{t}]", .{ @src().file, @src().line, err });
+                return mod.StorageError.Permanent;
+            };
+            defer allocator.free(cwd);
+            break :blk std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd, fs_path }) catch return mod.StorageError.OutOfMemory;
         };
         defer allocator.free(absolute);
 
         var text: std.Io.Writer.Allocating = .init(allocator);
         defer text.deinit();
-        Self.writeFileUrl(&text.writer, absolute, is_directory) catch return mod.StorageError.OutOfMemory;
+        mod.NodeUrl.writeFileUrl(&text.writer, absolute, is_directory) catch return mod.StorageError.OutOfMemory;
         return Self.init(allocator, io, environ, text.written());
     }
 
@@ -375,33 +379,33 @@ pub const Node = struct {
         };
     }
 
-    /// Replaces this asset's contents with everything `reader` yields, atomically.
+    /// Replaces this asset's contents with everything `source` yields, atomically.
     ///
     /// The corollary to `streamTo`: that one hands an asset out a chunk at a time,
     /// this one takes one in the same way, so neither ever holds the whole body.
-    /// An asset larger than memory can be stored through it. `reader` is drained to
+    /// An asset larger than memory can be stored through it. `source` is drained to
     /// end of stream — there is no length to give, which is why this takes no range
     /// where `streamTo` does.
     ///
     /// Either the new contents land or the previous ones survive: nothing is
     /// visible to a reader until the commit, and a failure anywhere — including in
-    /// `reader` itself — discards the session and leaves the asset untouched.
+    /// `source` itself — discards the session and leaves the asset untouched.
     ///
-    /// - `reader`: The source to drain, read to end of stream.
-    pub fn streamFrom(self: *Self, reader: *std.Io.Reader) mod.StorageError!void {
+    /// - `source`: The source to drain, read to end of stream.
+    pub fn streamFrom(self: *Self, source: *std.Io.Reader) mod.StorageError!void {
         // Composed from a session rather than dispatched to a backend, which is
         // what keeps `streamTo`'s symmetry from being a hazard. A backend-level
         // version would hold its lock for the whole transfer to match `streamTo`,
         // and for `memory://` that lock is process-wide — a slow or stalled source
         // would freeze every `memory://` operation in the process. Draining through
-        // `append` takes the lock per chunk, so a stalled reader blocks nothing but
+        // `append` takes the lock per chunk, so a stalled source blocks nothing but
         // this node's own session.
         try self.open();
         errdefer self.close();
 
         var buffer: [Self.stream_chunk]u8 = undefined;
         while (true) {
-            const count = reader.readSliceShort(&buffer) catch |err| {
+            const count = source.readSliceShort(&buffer) catch |err| {
                 log.debug("{s}:{d} :: stream source failed [{s}] [{t}]", .{
                     @src().file, @src().line, self.urlString(), err,
                 });
@@ -711,6 +715,70 @@ pub const Node = struct {
         };
     }
 
+    /// Reads this asset as a pull `std.Io.Reader`, from `offset` to its end.
+    ///
+    /// For code written against `std.Io.Reader` — a decompressor, a parser — where
+    /// `streamTo`, which pushes, does not fit. Each fill is one ranged `read`, so
+    /// the asset is never held whole and reading can begin in the middle of it.
+    /// The reader keeps a storage failure in its `err`, since the interface can
+    /// only report `ReadFailed`. Zig-only: across C and Swift the ranged read is
+    /// the same capability.
+    ///
+    /// - `offset`: The first byte to read.
+    /// - `buffer`: The reader's buffer, which bounds each ranged read; borrowed.
+    /// - Returns: The reader, to keep at one address and read as `&reader.interface`.
+    pub fn reader(self: *Self, offset: u64, buffer: []u8) mod.NodeReader {
+        return mod.NodeReader.init(self, offset, buffer);
+    }
+
+    /// Opens the file behind this address as a raw `std.Io.File`, which the caller closes.
+    ///
+    /// For what needs a real file rather than bytes: a child process's stderr, or
+    /// a log appended to record by record. `read` reads from the start, `write`
+    /// writes from the start over what is there (`truncate` empties it first), and
+    /// `append` writes from the end the file had when it was opened. With `create`
+    /// a missing file, and any missing parent directory, is made; without it a
+    /// missing file is `NotFound`. A directory address is `NotADirectory`.
+    ///
+    /// The handle writes in place, outside sessions: nothing is staged, nothing is
+    /// atomic, and a write is as durable as the filesystem makes it. So while a
+    /// session is open on this node, `write` and `append` refuse with `Busy` — the
+    /// commit would rename over what the handle wrote — and `read` is allowed.
+    ///
+    /// `file://` and `container://` (confined to the container) open a file;
+    /// `memory://`, `bundle://` and `http://` report `Unsupported`.
+    ///
+    /// - `options`: The mode, and whether to create or truncate.
+    /// - Returns: The open file; the caller must close it.
+    pub fn openFile(self: *Self, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
+        if (options.writes() and self.isOpen()) return mod.StorageError.Busy;
+        return switch (self.backend) {
+            inline else => |*backend| backend.openFile(self.io, self, options),
+        };
+    }
+
+    /// Returns a node at this address's canonical form, every symbolic link followed.
+    ///
+    /// The address the asset is really at, which a caller running a file it found
+    /// on `PATH` or through a link wants rather than the link. The result keeps
+    /// this node's scheme and confinement: a `container://` address resolves to a
+    /// `container://` address, and one whose links lead out of the container is
+    /// `InvalidUrl`. `NotFound` when nothing is there, a dangling link included.
+    /// `memory://`, `bundle://` and `http://` report `Unsupported`.
+    ///
+    /// - Returns: A node at the resolved address, owned by the caller.
+    pub fn resolve(self: *Self) mod.StorageError!Self {
+        const resolved = switch (self.backend) {
+            inline else => |*backend| try backend.resolveLinks(self.io, self),
+        };
+        defer self.allocator.free(resolved);
+
+        var arrived = try Self.init(self.allocator, self.io, self.environ, resolved);
+        errdefer arrived.deinit();
+        try self.inheritConfinement(&arrived);
+        return arrived;
+    }
+
     /// Reports whether the asset is present but holds no bytes.
     ///
     /// The question `exists` cannot answer: a zero-length asset exists, so a caller
@@ -785,26 +853,6 @@ pub const Node = struct {
             .http => .{ .http = .init(allocator) },
             .https => .{ .https = .init(allocator) },
         };
-    }
-
-    /// Spells an absolute filesystem path as a `file://` URL.
-    ///
-    /// Each segment is encoded by `NodeUrl.encodePath`, the rule every other address
-    /// is spelled by, so `initPath`'s node and one yielded by a walk agree. Every
-    /// segment is preceded by `/`, which also gives a Windows drive path
-    /// (`C:\a` → `file:///C:/a`) the root slash a URL needs.
-    ///
-    /// - `writer`: Where the URL is written.
-    /// - `absolute`: A resolved, absolute filesystem path.
-    /// - `is_directory`: Whether to end with the slash that marks a directory.
-    fn writeFileUrl(writer: *std.Io.Writer, absolute: []const u8, is_directory: bool) std.Io.Writer.Error!void {
-        try writer.writeAll("file://");
-        var segments = std.mem.tokenizeAny(u8, absolute, if (mod.is_windows) "/\\" else "/");
-        while (segments.next()) |segment| {
-            try writer.writeByte('/');
-            try mod.NodeUrl.encodePath(writer, segment);
-        }
-        if (is_directory) try writer.writeByte('/');
     }
 
     /// Replaces an owned optional string with a copy of `value`.
@@ -1250,4 +1298,231 @@ test "initPath writes the file its path names" {
     // The literal name exists on disk: `%20` was not decoded into a space.
     const stat = try std.Io.Dir.cwd().statFile(io, file_path, .{});
     try std.testing.expectEqual(@as(u64, 7), stat.size);
+}
+
+test "initPath normalises an absolute path without reading the working directory" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.initPath(allocator, std.testing.io, .{ .block = .empty }, "/tmp/a/../b/./c.txt");
+    defer node.deinit();
+    try std.testing.expectEqualStrings("tmp/b/c.txt", node.path());
+}
+
+test "a windows drive path is spelled with the root slash a url needs" {
+    const allocator = std.testing.allocator;
+
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try mod.NodeUrl.writeFileUrl(&text.writer, "C:/a b/c", false);
+    try std.testing.expectEqualStrings("file:///C:/a%20b/c", text.written());
+}
+
+/// A scratch directory for the file-handle and resolution tests, by its real path.
+const Scratch = struct {
+    const Self = @This();
+
+    tmp: std.testing.TmpDir,
+    /// The directory's real path, owned; sentinel-terminated, as it was allocated.
+    base: [:0]u8,
+
+    /// Makes the directory.
+    ///
+    /// - Returns: The scratch directory; the caller calls `deinit`.
+    fn init() !Self {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        return .{ .tmp = tmp, .base = base };
+    }
+
+    /// Removes the directory and frees its path.
+    ///
+    /// - `self`: The scratch directory.
+    fn deinit(self: *Self) void {
+        std.testing.allocator.free(self.base);
+        self.tmp.cleanup();
+    }
+
+    /// Joins a name onto the directory.
+    ///
+    /// - `self`: The scratch directory.
+    /// - `name`: The name.
+    /// - Returns: The path, owned by the testing allocator.
+    fn path(self: *const Self, name: []const u8) ![]u8 {
+        return std.Io.Dir.path.join(std.testing.allocator, &.{ self.base, name });
+    }
+};
+
+/// Writes a whole slice through a raw handle.
+///
+/// - `file`: The handle.
+/// - `bytes`: What to write.
+fn writeThrough(file: std.Io.File, bytes: []const u8) !void {
+    // SAFETY: the writer fills its buffer before flushing it.
+    var buffer: [64]u8 = undefined;
+    var writer = file.writerStreaming(std.testing.io, &buffer);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+}
+
+test "openFile creates, refuses a missing file without create, and reads back what it wrote" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try Scratch.init();
+    defer scratch.deinit();
+    const path = try scratch.path("deep/er/log.txt");
+    defer allocator.free(path);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.NotFound, node.openFile(.{ .mode = .write }));
+
+    const made = try node.openFile(.{ .mode = .write, .create = true });
+    try writeThrough(made, "hello");
+    made.close(io);
+
+    const read = try node.read(.all);
+    defer allocator.free(read);
+    try std.testing.expectEqualStrings("hello", read);
+
+    // Read mode hands back the same bytes.
+    const reading = try node.openFile(.{});
+    defer reading.close(io);
+    // SAFETY: the reader fills the prefix it reports.
+    var buffer: [16]u8 = undefined;
+    var reader = reading.readerStreaming(io, &buffer);
+    const seen = try reader.interface.allocRemaining(allocator, .unlimited);
+    defer allocator.free(seen);
+    try std.testing.expectEqualStrings("hello", seen);
+}
+
+test "openFile writes from the start, truncates on request, and appends from the end" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try Scratch.init();
+    defer scratch.deinit();
+    const path = try scratch.path("modes.txt");
+    defer allocator.free(path);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    const first = try node.openFile(.{ .mode = .write, .create = true });
+    try writeThrough(first, "abcdef");
+    first.close(io);
+
+    // Write over the start, keeping the rest.
+    const over = try node.openFile(.{ .mode = .write });
+    try writeThrough(over, "XY");
+    over.close(io);
+    const kept = try node.read(.all);
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("XYcdef", kept);
+
+    // Two appends, each from the end the file had when it was opened.
+    for ([_][]const u8{ "1", "2" }) |piece| {
+        const tail = try node.openFile(.{ .mode = .append });
+        try writeThrough(tail, piece);
+        tail.close(io);
+    }
+    const appended = try node.read(.all);
+    defer allocator.free(appended);
+    try std.testing.expectEqualStrings("XYcdef12", appended);
+
+    const emptied = try node.openFile(.{ .mode = .write, .truncate = true });
+    emptied.close(io);
+    try std.testing.expect(try node.isEmpty());
+}
+
+test "openFile hands a child process a file to write its stderr into" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try Scratch.init();
+    defer scratch.deinit();
+    const path = try scratch.path("child-stderr.log");
+    defer allocator.free(path);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    const before = try node.openFile(.{ .mode = .write, .create = true });
+    try writeThrough(before, "start\n");
+    before.close(io);
+
+    const log_file = try node.openFile(.{ .mode = .append });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo from-child >&2" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .{ .file = log_file },
+    });
+    _ = try child.wait(io);
+    log_file.close(io);
+
+    const text = try node.read(.all);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("start\nfrom-child\n", text);
+}
+
+test "openFile refuses to write under a session, reads beside one, and refuses a directory" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try Scratch.init();
+    defer scratch.deinit();
+    const path = try scratch.path("busy.txt");
+    defer allocator.free(path);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    try node.open();
+    try node.append("staged");
+    try node.save();
+
+    try node.open();
+    defer node.close();
+    try std.testing.expectError(mod.StorageError.Busy, node.openFile(.{ .mode = .write }));
+    try std.testing.expectError(mod.StorageError.Busy, node.openFile(.{ .mode = .append }));
+    const reading = try node.openFile(.{});
+    reading.close(io);
+
+    const dir_path = try allocator.print("{s}/", .{scratch.base});
+    defer allocator.free(dir_path);
+    var directory = try mod.Node.initPath(allocator, io, .{ .block = .empty }, dir_path);
+    defer directory.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, directory.openFile(.{}));
+}
+
+test "resolve follows a link, a chain of them, and refuses a dangling one" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "real file.txt", .data = "x" });
+    try scratch.tmp.dir.symLink(io, "real file.txt", "first", .{});
+    try scratch.tmp.dir.symLink(io, "first", "second", .{});
+    try scratch.tmp.dir.symLink(io, "nowhere", "dangling", .{});
+
+    const real_path = try scratch.path("real file.txt");
+    defer allocator.free(real_path);
+    var real = try mod.Node.initPath(allocator, io, .{ .block = .empty }, real_path);
+    defer real.deinit();
+
+    for ([_][]const u8{ "real file.txt", "first", "second" }) |name| {
+        const link_path = try scratch.path(name);
+        defer allocator.free(link_path);
+        var link = try mod.Node.initPath(allocator, io, .{ .block = .empty }, link_path);
+        defer link.deinit();
+        var resolved = try link.resolve();
+        defer resolved.deinit();
+        try std.testing.expect(resolved.eql(&real));
+    }
+
+    const dangling_path = try scratch.path("dangling");
+    defer allocator.free(dangling_path);
+    var dangling = try mod.Node.initPath(allocator, io, .{ .block = .empty }, dangling_path);
+    defer dangling.deinit();
+    try std.testing.expectError(mod.StorageError.NotFound, dangling.resolve());
 }

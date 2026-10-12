@@ -710,6 +710,29 @@ pub const MemoryBackend = struct {
         }
     }
 
+    /// Refuses a raw file handle: memory:// has no file behind an address.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - `options`: The mode asked for.
+    /// - Returns: `Unsupported`, always.
+    pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
+        _ = .{ self, io, options };
+        log.debug("{s}:{d} :: memory has no file to open [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Refuses link resolution: memory:// has no symbolic links.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: `Unsupported`, always.
+    pub fn resolveLinks(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: memory has no links to resolve [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Snapshots the immediate children of the keypath the address names.
     ///
     /// A child directory is inferred from a stored path that runs on past the next
@@ -1131,6 +1154,7 @@ test "memory backend passes the conformance suite" {
     defer backend.deinit();
 
     try mod.Conformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+    try mod.Conformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
 }
 
 test "memory backend populates node attributes on every write" {

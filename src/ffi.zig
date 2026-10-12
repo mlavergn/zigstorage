@@ -115,6 +115,34 @@ pub const Attributes = extern struct {
     owner: ?[*:0]const u8 = null,
 };
 
+/// What a raw file handle is opened for, as it crosses into C.
+///
+/// Mirrors `OpenFileMode` value for value; `inferise_storage_open_mode` in the
+/// header, kept honest by `header_test.zig`.
+pub const OpenMode = enum(c_int) {
+    read = 0,
+    write = 1,
+    append = 2,
+
+    /// The Zig mode this C mode names.
+    ///
+    /// - `self`: The C mode.
+    /// - Returns: The matching `OpenFileMode`.
+    fn mode(self: OpenMode) mod.OpenFileMode {
+        return switch (self) {
+            .read => .read,
+            .write => .write,
+            .append => .append,
+        };
+    }
+};
+
+/// A raw file handle as C holds it: a descriptor on POSIX, a `HANDLE` on Windows.
+///
+/// `inferise_storage_file` in the header. Ownership passes to the caller, who
+/// closes it with the platform's own call (`close`, `CloseHandle`).
+pub const FileHandle = std.Io.File.Handle;
+
 /// Everything the library owns between `inferise_storage_init` and
 /// `inferise_storage_deinit`.
 ///
@@ -427,20 +455,33 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
         allocator.destroy(node);
         return null;
     };
-    // The node owns its backend, so a process-wide default is written onto that
-    // backend rather than onto anything shared — two handles cannot interfere.
-    switch (node.backend) {
-        .container => |*container| {
-            if (current.container_root) |root| container.root = root;
-        },
-        .bundle => |*bundle| {
-            if (current.bundle_path) |path| bundle.default_bundle_path = path;
-        },
-        .http, .https => |*http| {
-            http.timeout_ms = current.timeout_ms;
-        },
-        else => {},
-    }
+    adoptDefaults(current, node);
+    return node;
+}
+
+/// Addresses a filesystem path, handing back a `file://` node handle.
+///
+/// `inferise_storage_node_create` reads its argument as a URL, which is wrong for a
+/// path in two ways: a `%` in a name is taken for an escape, and a relative path
+/// resolves from the root. This resolves the path against the current directory
+/// and escapes it, so the node names exactly the file the path does; a trailing
+/// separator addresses a directory. Answers null for every failure, as
+/// `inferise_storage_node_create` does.
+///
+/// - `path`: The filesystem path, absolute or relative, NUL-terminated.
+/// - Returns: A handle the caller must free, or null when it could not be made.
+export fn inferise_storage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
+    const current = acquireRuntime() orelse return null;
+    defer releaseRuntime();
+    const text = path orelse return null;
+
+    const allocator = Runtime.allocator();
+    const node = allocator.create(mod.Node) catch return null;
+    node.* = mod.Node.initPath(allocator, Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch {
+        allocator.destroy(node);
+        return null;
+    };
+    adoptDefaults(current, node);
     return node;
 }
 
@@ -993,6 +1034,27 @@ export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, opt
     return .ok;
 }
 
+/// Resolves the address through every symbolic link.
+///
+/// Reports the canonical address in the result's bytes, as
+/// `inferise_storage_move` reports where an asset landed: the text to hand to
+/// `inferise_storage_node_create` for a handle at it. The address keeps the node's
+/// scheme, so a `container://` node answers a `container://` address, and one whose
+/// links lead out of the container reports `invalidUrl`. `notFound` when nothing is
+/// there, a dangling link included; `memory://`, `bundle://` and `http://` report
+/// `unsupported`.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_resolve(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.Node.resolve, .{}, Bridge.address);
+    return .ok;
+}
+
 /// Reports whether anything exists at the address.
 ///
 /// Answers presence without moving bytes. A zero-length asset exists, so a caller
@@ -1200,6 +1262,36 @@ export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Option
         return ErrorCode.from(err);
     };
     out_iterator.* = iterator;
+    return .ok;
+}
+
+/// Opens the file behind the address as a raw handle, which the caller then owns.
+///
+/// Synchronous, like opening a listing: a handle is a resource, not a result. The
+/// handle is a descriptor on POSIX and a `HANDLE` on Windows, closed with the
+/// platform's own call. `read` reads from the start; `write` writes from the start,
+/// emptied first with `truncate`; `append` writes from the end the file had when it
+/// was opened. With `create` a missing file, and any missing parent, is made;
+/// without it a missing file is `notFound`. Writes go in place, outside sessions, so
+/// `write` and `append` report `busy` while the node has a session open. `file://`
+/// and `container://` open a file; the other schemes report `unsupported`.
+///
+/// - `handle`: The node whose file is opened.
+/// - `mode`: What the handle is for.
+/// - `create`: Make the file when it is missing.
+/// - `truncate`: Empty the file first; `write` mode only.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `out`: Where the handle is written; untouched on failure.
+/// - Returns: `ok`, or the code for why the file could not be opened.
+export fn inferise_storage_open_file(handle: ?*mod.Node, mode: OpenMode, create: bool, truncate: bool, options: ?*const Options, out: ?*FileHandle) ErrorCode {
+    const node = handle orelse return .invalidState;
+    if (acquireRuntime() == null) return .invalidState;
+    defer releaseRuntime();
+    const out_handle = out orelse return .invalidState;
+
+    applyOverrides(node, options) catch |err| return ErrorCode.from(err);
+    const file = node.openFile(.{ .mode = mode.mode(), .create = create, .truncate = truncate }) catch |err| return ErrorCode.from(err);
+    out_handle.* = file.handle;
     return .ok;
 }
 
@@ -1417,6 +1509,27 @@ fn beginCode(err: BeginError) ErrorCode {
         BeginError.Uninitialised => .invalidState,
         BeginError.NoMemory => .outOfMemory,
     };
+}
+
+/// Writes the process-wide defaults onto a new node's own backend.
+///
+/// - `current`: The runtime's defaults.
+/// - `node`: The node just made.
+fn adoptDefaults(current: *const Runtime, node: *mod.Node) void {
+    // The node owns its backend, so a process-wide default is written onto that
+    // backend rather than onto anything shared — two handles cannot interfere.
+    switch (node.backend) {
+        .container => |*container| {
+            if (current.container_root) |root| container.root = root;
+        },
+        .bundle => |*bundle| {
+            if (current.bundle_path) |path| bundle.default_bundle_path = path;
+        },
+        .http, .https => |*http| {
+            http.timeout_ms = current.timeout_ms;
+        },
+        else => {},
+    }
 }
 
 /// Writes this call's overrides onto the node's own backend.

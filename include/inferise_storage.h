@@ -91,6 +91,27 @@ typedef struct inferise_storage_node inferise_storage_node;
 typedef struct inferise_storage_iterator inferise_storage_iterator;
 
 /*
+ * A raw file handle, opened with inferise_storage_open_file and owned by the
+ * caller: a file descriptor on POSIX, closed with close(2); a HANDLE on Windows,
+ * closed with CloseHandle.
+ */
+#ifdef _WIN32
+typedef void *inferise_storage_file;
+#else
+typedef int inferise_storage_file;
+#endif
+
+/* What inferise_storage_open_file opens a file for. */
+typedef enum {
+    /* Read only, from the start. */
+    INFERISE_STORAGE_OPEN_READ = 0,
+    /* Write only, from the start, over what is there. */
+    INFERISE_STORAGE_OPEN_WRITE = 1,
+    /* Write only, from the end the file had when it was opened (not O_APPEND). */
+    INFERISE_STORAGE_OPEN_APPEND = 2
+} inferise_storage_open_mode;
+
+/*
  * The outcome of one operation.
  *
  * `bytes`/`length` are populated only by read, and are owned by the caller from
@@ -323,6 +344,21 @@ void inferise_storage_set_log_level(inferise_storage_log_level level);
  *   memory ran out.
  */
 inferise_storage_node *inferise_storage_node_create(const char *url);
+
+/*
+ * Addresses a filesystem path, handing back a file:// node handle.
+ *
+ * inferise_storage_node_create reads its argument as a URL, which is wrong for a
+ * path: a `%` in a name is taken for an escape, and a relative path resolves from
+ * the root. This resolves the path against the current directory and escapes each
+ * segment, so the node names exactly the file the path does. A trailing separator
+ * addresses a directory.
+ *
+ * - `path`: The filesystem path, absolute or relative, NUL-terminated.
+ * - Returns: A handle the caller must release with inferise_storage_node_free, or
+ *   null when the path is empty, the library is not initialised, or memory ran out.
+ */
+inferise_storage_node *inferise_storage_node_create_path(const char *path);
 
 /*
  * Releases a node handle.
@@ -850,6 +886,27 @@ inferise_storage_error inferise_storage_move(inferise_storage_node *node,
                                              inferise_storage_completion completion);
 
 /*
+ * Resolves the address through every symbolic link.
+ *
+ * Reports the canonical address in the result's bytes, as inferise_storage_move
+ * reports where an asset landed: the text to hand to inferise_storage_node_create
+ * for a handle at it. The address keeps the node's scheme, so a container:// node
+ * answers a container:// address, and one whose links lead out of the container
+ * reports INVALID_URL. NOT_FOUND when nothing is there, a dangling link included;
+ * memory://, bundle:// and http:// report UNSUPPORTED.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `bytes`/`length` carry the address.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_resolve(inferise_storage_node *node,
+                                                const inferise_storage_options *options,
+                                                void *context,
+                                                inferise_storage_completion completion);
+
+/*
  * Reports whether anything exists at the address.
  *
  * Answers presence without moving bytes. A zero-length asset exists, so a caller
@@ -1028,6 +1085,33 @@ inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *no
 inferise_storage_error inferise_storage_list_open(inferise_storage_node *node,
                                                   const inferise_storage_options *options,
                                                   inferise_storage_iterator **out);
+
+/*
+ * Opens the file behind the address as a raw handle, which the caller then owns.
+ *
+ * Synchronous, like opening a listing: a handle is a resource, not a result. READ
+ * reads from the start; WRITE writes from the start, emptied first with `truncate`;
+ * APPEND writes from the end the file had when it was opened. With `create` a
+ * missing file, and any missing parent, is made; without it a missing file is
+ * NOT_FOUND. Writes go in place, outside sessions, so WRITE and APPEND report BUSY
+ * while the node has a session open. file:// and container:// open a file; the
+ * other schemes report UNSUPPORTED.
+ *
+ * - `node`: The handle whose file is opened.
+ * - `mode`: What the handle is for.
+ * - `create`: Make the file when it is missing.
+ * - `truncate`: Empty the file first; WRITE mode only.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `out`: Where the handle is written; untouched on failure. Close it with close(2)
+ *   on POSIX, CloseHandle on Windows.
+ * - Returns: OK, or the code for why the file could not be opened.
+ */
+inferise_storage_error inferise_storage_open_file(inferise_storage_node *node,
+                                                  inferise_storage_open_mode mode,
+                                                  bool create,
+                                                  bool truncate,
+                                                  const inferise_storage_options *options,
+                                                  inferise_storage_file *out);
 
 /*
  * Advances the walk by one asset, or the listing by one child.

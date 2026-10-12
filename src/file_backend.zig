@@ -791,6 +791,126 @@ pub const FileBackend = struct {
         };
     }
 
+    /// Opens the addressed file as a raw handle, which the caller closes.
+    ///
+    /// `read` opens it read-only; `write` write-only from the start, emptied first
+    /// with `truncate`; `append` write-only from the end it has now — placed once,
+    /// since `std.Io` has no `O_APPEND`. With `create` a missing file, and any
+    /// missing parent, is made; without it a missing file is `NotFound`. The
+    /// session check is `Node.openFile`'s, before this is reached.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The file to open.
+    /// - `options`: The mode, and whether to create or truncate.
+    /// - Returns: The open file; the caller must close it.
+    pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+
+        if (options.create) {
+            try Self.ensureParent(io, path);
+            // Made, never emptied, here: `truncate` belongs to the write mode alone.
+            if (try Self.statPath(io, path) == null) {
+                const made = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false }) catch |err| return Self.mapError(err);
+                made.close(io);
+            }
+        }
+
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{
+            .mode = if (options.writes()) .write_only else .read_only,
+            .allow_directory = false,
+        }) catch |err| return Self.mapError(err);
+        errdefer file.close(io);
+
+        switch (options.mode) {
+            .read => {},
+            .write => if (options.truncate) file.setLength(io, 0) catch |err| return Self.mapError(err),
+            .append => {
+                const end = file.length(io) catch |err| return Self.mapError(err);
+                // The descriptor's own offset, which a child handed this file inherits.
+                var unbuffered: [0]u8 = .{};
+                var positioner = file.writerStreaming(io, &unbuffered);
+                positioner.seekToUnbuffered(end) catch |err| return Self.mapError(err);
+            },
+        }
+        return file;
+    }
+
+    /// Resolves the addressed file or directory to its canonical `file://` address.
+    ///
+    /// Every symbolic link is followed. Unrooted, the address is the real path; a
+    /// rooted backend answers an address beneath its root, and refuses with
+    /// `InvalidUrl` an address whose links lead out of it.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address to resolve.
+    /// - Returns: The canonical URL, owned by the caller.
+    pub fn resolveLinks(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
+        const real = try self.realPathOwned(io, node);
+        defer self.allocator.free(real);
+        const is_directory = Self.isDirectoryPath(io, real);
+
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        if (self.root) |root| {
+            const inside = try self.beneath(io, root, real);
+            mod.NodeUrl.writePathUrl(&text.writer, "file", inside, is_directory) catch return mod.StorageError.OutOfMemory;
+        } else {
+            mod.NodeUrl.writeFileUrl(&text.writer, real, is_directory) catch return mod.StorageError.OutOfMemory;
+        }
+        return text.toOwnedSlice() catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Resolves the addressed path through every symbolic link.
+    ///
+    /// Public because `container://` resolves its addresses through this backend and
+    /// re-addresses the result in its own scheme.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address to resolve.
+    /// - Returns: The real path, owned by the caller; `NotFound` for nothing there or a dangling link.
+    pub fn realPathOwned(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
+        const path = try self.absolutePath(node);
+        defer self.allocator.free(path);
+        const real = std.Io.Dir.realPathFileAbsoluteAlloc(io, Self.withoutTrailingSeparator(path), self.allocator) catch |err| {
+            log.debug("{s}:{d} :: cannot resolve [{s}] [{t}]", .{ @src().file, @src().line, path, err });
+            return Self.mapError(err);
+        };
+        defer self.allocator.free(real);
+        return self.allocator.dupe(u8, real) catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Reports the part of a real path beneath a root's own real path.
+    ///
+    /// Public for the same reason as `realPathOwned`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `root`: The root, which may itself sit behind a link.
+    /// - `real`: A real path.
+    /// - Returns: The path beneath the root, borrowed from `real`; `InvalidUrl` when it is not beneath it.
+    pub fn beneath(self: *Self, io: std.Io, root: []const u8, real: []const u8) mod.StorageError![]const u8 {
+        const real_root = std.Io.Dir.realPathFileAbsoluteAlloc(io, root, self.allocator) catch |err| return Self.mapError(err);
+        defer self.allocator.free(real_root);
+        if (std.mem.eql(u8, real, real_root)) return real[real.len..];
+        const inside = std.mem.startsWith(u8, real, real_root) and std.Io.Dir.path.isSep(real[real_root.len]);
+        if (!inside) {
+            log.debug("{s}:{d} :: links lead out of the root [{s}] [{s}]", .{ @src().file, @src().line, root, real });
+            return mod.StorageError.InvalidUrl;
+        }
+        return real[real_root.len + 1 ..];
+    }
+
+    /// Reports whether a path names a directory, following links.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The path to stat.
+    /// - Returns: Whether a directory is there; false when nothing is.
+    pub fn isDirectoryPath(io: std.Io, path: []const u8) bool {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        return stat.kind == .directory;
+    }
+
     /// Snapshots the immediate children of the addressed directory.
     ///
     /// Each child is addressed beneath this node's own URL, a directory with a

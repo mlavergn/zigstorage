@@ -353,6 +353,42 @@ pub const NodeUrl = struct {
         return std.hash.Wyhash.hash(0, self.absolute);
     }
 
+    /// Spells an absolute filesystem path as a `file://` URL.
+    ///
+    /// Each segment is encoded by `encodePath`, the rule every other address is
+    /// spelled by, so `Node.initPath`'s node and one yielded by a walk agree. Every
+    /// segment is preceded by `/`, which also gives a Windows drive path
+    /// (`C:\a` → `file:///C:/a`) the root slash a URL needs.
+    ///
+    /// - `writer`: Where the URL is written.
+    /// - `absolute`: A resolved, absolute filesystem path.
+    /// - `is_directory`: Whether to end with the slash that marks a directory.
+    pub fn writeFileUrl(writer: *std.Io.Writer, absolute: []const u8, is_directory: bool) std.Io.Writer.Error!void {
+        return Self.writePathUrl(writer, "file", absolute, is_directory);
+    }
+
+    /// Spells a filesystem path as a URL in `scheme`, each segment escaped.
+    ///
+    /// The general form of `writeFileUrl`, for a rooted scheme whose path is
+    /// relative to its root (`container:///a%20b/c`).
+    ///
+    /// - `writer`: Where the URL is written.
+    /// - `scheme_name`: The scheme's name, without `://`.
+    /// - `fs_path`: The path, absolute or relative to the scheme's root.
+    /// - `is_directory`: Whether to end with the slash that marks a directory.
+    pub fn writePathUrl(writer: *std.Io.Writer, scheme_name: []const u8, fs_path: []const u8, is_directory: bool) std.Io.Writer.Error!void {
+        try writer.print("{s}://", .{scheme_name});
+        var segments = std.mem.tokenizeAny(u8, fs_path, if (mod.is_windows) "/\\" else "/");
+        var wrote = false;
+        while (segments.next()) |segment| {
+            try writer.writeByte('/');
+            try Self.encodePath(writer, segment);
+            wrote = true;
+        }
+        // A path with no segments is the root itself, which is a directory.
+        if (is_directory or !wrote) try writer.writeByte('/');
+    }
+
     /// Percent-encodes `text` into `writer`, leaving only the characters a path may
     /// carry unescaped.
     ///

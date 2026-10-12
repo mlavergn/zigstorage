@@ -406,6 +406,40 @@ struct StorageDirectoryTests {
         #expect(empty.isEmpty)
     }
 
+    /// Verifies that a path addresses its file, which opens as a handle and resolves through a link.
+    @Test("a path opens as a file handle and resolves through a link")
+    func pathFileHandleAndResolution() async throws {
+        let root: URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zigstorage-files-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { StorageServiceTests.discard(root) }
+        let real: URL = root.appendingPathComponent("100% real.txt")
+
+        // A `%` and a space: read as a URL, this path would name another file.
+        let node: StorageNode = try StorageNode(path: real.path)
+        #expect(throws: StorageError.notFound) { try node.openFile(mode: .write) }
+
+        let writing: FileHandle = try node.openFile(mode: .write, create: true)
+        try writing.write(contentsOf: Data("through swift".utf8))
+        try writing.close()
+        #expect(try String(contentsOf: real, encoding: .utf8) == "through swift")
+
+        let appending: FileHandle = try node.openFile(mode: .append)
+        try appending.write(contentsOf: Data("!".utf8))
+        try appending.close()
+        let reading: FileHandle = try node.openFile()
+        #expect(try reading.readToEnd() == Data("through swift!".utf8))
+
+        let alias: URL = root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: real)
+        // Compared resolved to resolved: the temporary directory itself sits behind a link.
+        let resolved: StorageNode = try await StorageNode(path: alias.path).resolved()
+        #expect(try await resolved == node.resolved())
+
+        let memory: StorageNode = try StorageNode(#require(URL(string: "memory:///swift/file.bin")))
+        #expect(throws: StorageError.unsupported) { try memory.openFile() }
+    }
+
     /// Verifies that a tree is removed whole, and that an asset is refused.
     @Test("a tree is removed across the boundary")
     func treeRemovalRoundTrips() async throws {

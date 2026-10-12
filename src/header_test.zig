@@ -45,6 +45,13 @@ test "header log levels match the exported enum" {
     try std.testing.expectEqual(@backingInt(mod.LogLevel.err), c.INFERISE_STORAGE_LOG_ERROR);
 }
 
+test "header open modes match the exported enum" {
+    try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.read), c.INFERISE_STORAGE_OPEN_READ);
+    try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.write), c.INFERISE_STORAGE_OPEN_WRITE);
+    try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.append), c.INFERISE_STORAGE_OPEN_APPEND);
+    try std.testing.expectEqual(@sizeOf(mod.ffi.FileHandle), @sizeOf(c.inferise_storage_file));
+}
+
 test "header structs match the exported layout" {
     try std.testing.expectEqual(@sizeOf(mod.ffi.Result), @sizeOf(c.inferise_storage_result));
     try std.testing.expectEqual(@alignOf(mod.ffi.Result), @alignOf(c.inferise_storage_result));
@@ -499,4 +506,59 @@ test "c surface removes a tree and refuses an asset" {
     c.inferise_storage_deinit();
     try std.testing.expectEqual(c.INFERISE_STORAGE_OK, removed.code);
     try std.testing.expect(!try seeded.exists());
+}
+
+test "c surface addresses a path, opens its file, and resolves a link to it" {
+    if (mod.is_windows) return error.SkipZigTest;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_init(null))));
+    defer c.inferise_storage_deinit();
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try tmp.dir.symLink(io, "100% real.txt", "alias", .{});
+
+    // A path with a `%` and a space: as a URL it would name another file.
+    const path = try allocator.printSentinel("{s}/100% real.txt", .{base}, 0);
+    defer allocator.free(path);
+    const node = c.inferise_storage_node_create_path(path.ptr);
+    try std.testing.expect(node != null);
+    defer c.inferise_storage_node_free(node);
+
+    var missing: c.inferise_storage_file = -1;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_NOT_FOUND, @as(c_int, @intCast(c.inferise_storage_open_file(node, c.INFERISE_STORAGE_OPEN_WRITE, false, false, null, &missing))));
+    try std.testing.expectEqual(@as(c.inferise_storage_file, -1), missing);
+
+    var handle: c.inferise_storage_file = -1;
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, @as(c_int, @intCast(c.inferise_storage_open_file(node, c.INFERISE_STORAGE_OPEN_WRITE, true, false, null, &handle))));
+    {
+        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+        defer file.close(io);
+        // SAFETY: the writer fills its buffer before flushing it.
+        var buffer: [16]u8 = undefined;
+        var writer = file.writerStreaming(io, &buffer);
+        try writer.interface.writeAll("through c");
+        try writer.interface.flush();
+    }
+    const written = try tmp.dir.readFileAlloc(io, "100% real.txt", allocator, .limited(64));
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings("through c", written);
+
+    const alias_path = try allocator.printSentinel("{s}/alias", .{base}, 0);
+    defer allocator.free(alias_path);
+    const alias = c.inferise_storage_node_create_path(alias_path.ptr);
+    defer c.inferise_storage_node_free(alias);
+    var resolved: Capture = .{};
+    _ = c.inferise_storage_resolve(alias, null, &resolved, Capture.receive);
+    c.inferise_storage_deinit();
+    try std.testing.expectEqual(c.INFERISE_STORAGE_OK, resolved.code);
+    const address = resolved.bytes.?[0..resolved.length];
+    defer c.inferise_storage_free(resolved.bytes, resolved.length);
+    // The link resolves to the very file the path named.
+    var url_length: usize = 0;
+    const url = c.inferise_storage_node_url(node, &url_length);
+    try std.testing.expectEqualStrings(url[0..url_length], address);
 }

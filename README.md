@@ -100,6 +100,19 @@ try node.save();          // commit, atomically
 
 const bytes = try node.read(.all);
 defer allocator.free(bytes);
+
+// A raw file for a child's stderr, written in place, outside sessions.
+const log_file = try node.openFile(.{ .mode = .append, .create = true });
+defer log_file.close(io);
+
+// The real address behind a link, as a node.
+var real = try node.resolve();
+defer real.deinit();
+
+// The asset as a pull reader, for a decompressor or parser.
+var buffer: [4096]u8 = undefined;
+var reader = node.reader(0, &buffer);
+// ... read from &reader.interface; reader.err holds a storage failure.
 ```
 
 Swift — the same shape, exactly as in the SPM:
@@ -108,6 +121,10 @@ Swift — the same shape, exactly as in the SPM:
 let node: StorageNode = try StorageNode(url)
 try await node.replace(data: Data("{}".utf8))
 let bytes: Data = try await node.read()
+
+let log: StorageNode = try StorageNode(path: "logs/run.log")
+let handle: FileHandle = try log.openFile(mode: .append, create: true)
+let real: StorageNode = try await log.resolved()
 ```
 
 ## Architecture

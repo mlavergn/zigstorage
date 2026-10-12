@@ -1,0 +1,163 @@
+const std = @import("std");
+const log = std.log.scoped(.zigstorage_node_reader);
+const mod = @import("module.zig");
+
+/// A node's asset as a pull `std.Io.Reader`, from an offset to its end.
+///
+/// `streamTo` pushes an asset into a writer; a decompressor, a parser, anything
+/// written against `std.Io.Reader` pulls instead. This is the adapter between the
+/// two: each fill is one ranged `read`, starting where the last one stopped, so
+/// the asset is never held whole and reading can start in the middle of it — one
+/// entry of an archive, say.
+///
+/// Zig-only. It adds no operation, only a shape: across C and Swift the same
+/// thing is the ranged read already exported.
+///
+/// Successive fills are separate reads, so a commit landing between two of them
+/// can splice the previous contents onto the new ones. A reader wanting one
+/// consistent snapshot uses `streamTo`, which holds one handle throughout.
+pub const NodeReader = struct {
+    const Self = @This();
+
+    /// The asset being read; borrowed, and must outlive the reader.
+    node: *mod.Node,
+    /// Where the next ranged read starts.
+    offset: u64,
+    /// Why the last fill failed, since the interface can only say `ReadFailed`.
+    err: ?mod.StorageError = null,
+    /// The reader to hand out, as `&reader.interface`.
+    interface: std.Io.Reader,
+
+    /// Builds a reader over `node`'s asset, starting at `offset`.
+    ///
+    /// The reader is returned by value and its `interface` refers back to it, so it
+    /// must stay at one address while it is read — as `std.Io.File.Reader` must.
+    ///
+    /// - `node`: The asset to read; borrowed, and must outlive the reader.
+    /// - `offset`: The first byte to read.
+    /// - `buffer`: The reader's buffer, which bounds each ranged read; borrowed.
+    /// - Returns: The reader.
+    pub fn init(node: *mod.Node, offset: u64, buffer: []u8) Self {
+        log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
+
+        return .{
+            .node = node,
+            .offset = offset,
+            .interface = .{ .vtable = &.{ .stream = Self.stream }, .buffer = buffer, .seek = 0, .end = 0 },
+        };
+    }
+
+    /// Fills the writer from one ranged read at the running offset.
+    ///
+    /// - `r`: The interface, inside a `NodeReader`.
+    /// - `w`: Where the bytes go.
+    /// - `limit`: The most bytes to deliver.
+    /// - Returns: How many bytes were delivered; `EndOfStream` past the end, `ReadFailed` with `err` set on a storage failure.
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *Self = @alignCast(@fieldParentPtr("interface", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const bytes = self.node.read(.{ .offset = self.offset, .length = dest.len }) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        defer self.node.allocator.free(bytes);
+        if (bytes.len == 0) return error.EndOfStream;
+        @memcpy(dest[0..bytes.len], bytes);
+        w.advance(bytes.len);
+        self.offset += bytes.len;
+        return bytes.len;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Unit Tests
+
+/// Reads everything a node's reader yields from `offset`.
+///
+/// - `node`: The asset to read.
+/// - `offset`: Where to start.
+/// - Returns: The bytes, owned by the testing allocator.
+fn readAll(node: *mod.Node, offset: u64) ![]u8 {
+    // SAFETY: the reader fills the prefix it reports; nothing else is read.
+    var buffer: [4]u8 = undefined;
+    var reader = node.reader(offset, &buffer);
+    return reader.interface.allocRemaining(std.testing.allocator, .unlimited);
+}
+
+test "node reader pulls a memory asset whole and from an offset" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node-reader/asset.bin");
+    defer node.deinit();
+    defer node.remove() catch {};
+    var source: std.Io.Reader = .fixed("0123456789");
+    try node.streamFrom(&source);
+
+    const whole = try readAll(&node, 0);
+    defer allocator.free(whole);
+    try std.testing.expectEqualStrings("0123456789", whole);
+
+    const rest = try readAll(&node, 7);
+    defer allocator.free(rest);
+    try std.testing.expectEqualStrings("789", rest);
+}
+
+test "node reader yields nothing from an empty asset and keeps the error behind a missing one" {
+    const allocator = std.testing.allocator;
+    var empty = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node-reader/empty.bin");
+    defer empty.deinit();
+    defer empty.remove() catch {};
+    try empty.open();
+    try empty.save();
+    const none = try readAll(&empty, 0);
+    defer allocator.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+
+    var missing = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node-reader/missing.bin");
+    defer missing.deinit();
+    // SAFETY: the reader fills the prefix it reports; nothing else is read.
+    var buffer: [8]u8 = undefined;
+    var reader = missing.reader(0, &buffer);
+    try std.testing.expectError(error.ReadFailed, reader.interface.allocRemaining(allocator, .unlimited));
+    try std.testing.expectEqual(mod.StorageError.NotFound, reader.err.?);
+}
+
+test "node reader pulls a file asset through a decompressor" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.Io.Dir.path.join(allocator, &.{ base, "packed.gz" });
+    defer allocator.free(path);
+
+    // A text compressed with the standard library, stored through the node.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    for (0..64) |_| try text.appendSlice(allocator, "the same line, over and over; ");
+    // SAFETY: the compressor writes it before anything reads it.
+    var packed_storage: [4096]u8 = undefined;
+    var packed_bytes: std.Io.Writer = .fixed(&packed_storage);
+    // SAFETY: the compressor's window; it writes before it reads.
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.init(&packed_bytes, &window, .gzip, .default);
+    try compressor.writer.writeAll(text.items);
+    try compressor.finish();
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    var source: std.Io.Reader = .fixed(packed_bytes.buffered());
+    try node.streamFrom(&source);
+
+    // SAFETY: the reader fills the prefix it reports; nothing else is read.
+    var buffer: [64]u8 = undefined;
+    var reader = node.reader(0, &buffer);
+    // SAFETY: the decompressor's window; it writes before it reads.
+    var history: [std.compress.flate.max_window_len]u8 = undefined;
+    var inflate: std.compress.flate.Decompress = .init(&reader.interface, .gzip, &history);
+    const unpacked = try inflate.reader.allocRemaining(allocator, .unlimited);
+    defer allocator.free(unpacked);
+    try std.testing.expectEqualStrings(text.items, unpacked);
+}

@@ -343,6 +343,29 @@ pub const BundleBackend = struct {
         return Self.readOnly("removeTree");
     }
 
+    /// Refuses a raw file handle: bundle:// has no file behind an address.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - `options`: The mode asked for.
+    /// - Returns: `Unsupported`, always.
+    pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
+        _ = .{ self, io, options };
+        log.debug("{s}:{d} :: bundle has no file to open [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Refuses link resolution: bundle:// has no symbolic links.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: `Unsupported`, always.
+    pub fn resolveLinks(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: bundle has no links to resolve [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Refuses to list a bundle directory.
     ///
     /// Bundle search flattens nested addresses onto the resource root, so one level
@@ -439,11 +462,14 @@ pub const BundleBackend = struct {
         var buffer: [Self.path_max]u8 = undefined;
         const resolved = try self.resolve(node, &buffer);
 
-        const url = try self.allocator.print("file://{s}", .{resolved});
-        defer self.allocator.free(url);
+        // Escaped as `initPath` escapes a path: the resolved path is a real
+        // filesystem name, and a `%` or space in it is not a URL escape.
+        var url: std.Io.Writer.Allocating = .init(self.allocator);
+        defer url.deinit();
+        mod.NodeUrl.writeFileUrl(&url.writer, resolved, std.mem.endsWith(u8, resolved, "/")) catch return mod.StorageError.OutOfMemory;
         // The resolved node is an address carrier for `self.file`, which does the
         // work; the backend it builds for itself is an empty struct and unused.
-        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url);
+        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url.written());
     }
 
     /// Resolves a bundle address to a filesystem path written into `buffer`.
@@ -749,6 +775,7 @@ test "bundle backend refuses the directory operations" {
     defer backend.deinit();
 
     try mod.Conformance.runDirectoryUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
+    try mod.Conformance.runFileUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
 }
 
 test "bundle backend rejects an unknown bundle identifier" {

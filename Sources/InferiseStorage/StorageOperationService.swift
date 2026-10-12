@@ -144,6 +144,44 @@ enum StorageOperationService {
         return text
     }
 
+    /// Resolves the address through every symbolic link.
+    ///
+    /// The core reports the canonical address as text, as it does for a move.
+    /// - Parameters:
+    ///   - node: The address to resolve.
+    ///   - options: Per-call configuration.
+    /// - Returns: The canonical address.
+    static func resolve(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> String {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_resolve(node.handle, optionsPointer, context, completion)
+            }
+        }
+        guard let data = outcome.data, let text = String(data: data, encoding: .utf8) else {
+            throw StorageError.permanent
+        }
+        return text
+    }
+
+    /// Opens the file behind the address as a raw handle.
+    ///
+    /// Synchronous, as the core's call is: a handle is a resource, not a result.
+    /// - Parameters:
+    ///   - node: The address whose file is opened.
+    ///   - mode: What the handle is for.
+    ///   - create: Make the file when it is missing.
+    ///   - truncate: Empty the file first; `.write` only.
+    ///   - options: Per-call configuration.
+    /// - Returns: A handle that closes its descriptor when released.
+    static func openFile(_ node: StorageNode, mode: StorageOpenMode, create: Bool, truncate: Bool, options: StorageOptionsModel) throws(StorageError) -> FileHandle {
+        var descriptor: inferise_storage_file = -1
+        let opened: inferise_storage_error = options.withCOptions { optionsPointer in
+            inferise_storage_open_file(node.handle, mode.cValue, create, truncate, optionsPointer, &descriptor)
+        }
+        guard opened == INFERISE_STORAGE_OK else { throw StorageError.from(opened) }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
     /// Commits a staged replacement, or makes the asset durable when none is staged.
     ///
     /// Two jobs behind one name because they are the same guarantee at different
