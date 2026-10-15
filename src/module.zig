@@ -50,10 +50,16 @@ pub const NodeAsync = @import("node_async.zig").NodeAsync;
 pub const NodeUrl = @import("node_url.zig").NodeUrl;
 pub const NodeIterator = @import("node_iterator.zig").NodeIterator;
 pub const NodeReader = @import("node_reader.zig").NodeReader;
+pub const NodeWriter = @import("node_writer.zig").NodeWriter;
 pub const OpenFileMode = @import("open_file_options.zig").OpenFileMode;
 pub const OpenFileOptions = @import("open_file_options.zig").OpenFileOptions;
+pub const Progress = @import("progress.zig").Progress;
 pub const Range = @import("range.zig").Range;
 pub const Scheme = @import("scheme.zig").Scheme;
+/// Test-only: a temporary directory addressed by its real path, shared by every
+/// test that touches disk. Exported because a sibling test's only route to it is
+/// the barrel; nothing references it outside a test build.
+pub const Scratch = @import("scratch.zig").Scratch;
 pub const StorageError = @import("error.zig").StorageError;
 pub const Version = @import("version.zig").Version;
 

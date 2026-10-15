@@ -20,6 +20,9 @@ Behaviour is driven by the request path:
   /control/ignore     answers 200 with the whole body however the range was asked
   /control/stall/<ms> waits <ms> milliseconds, then answers 200
   /control/hops/<n>   redirects <n> more times, then answers 200 with a body
+  /control/gzip       answers 200 with a fixed body, gzip-compressed whenever the
+                      request's Accept-Encoding allows it, as a CDN would
+  /control/chunked    answers 200 with a fixed body sent chunked, so no length
   /control/log        a JSON array of what the server has been asked, most recent
                       last; this is what lets a test assert on the headers that
                       were *sent* rather than only on what came back
@@ -30,6 +33,7 @@ Behaviour is driven by the request path:
 # system Python that ships with macOS (3.9) as well as anything newer.
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
@@ -112,6 +116,7 @@ class Handler(BaseHTTPRequestHandler):
                     "range": self.headers.get("Range", ""),
                     "content_range": self.headers.get("Content-Range", ""),
                     "content_type": self.headers.get("Content-Type", ""),
+                    "accept_encoding": self.headers.get("Accept-Encoding", ""),
                 }
             )
 
@@ -134,6 +139,32 @@ class Handler(BaseHTTPRequestHandler):
         # A HEAD response carries the headers of the GET but never the body.
         if self.command != "HEAD" and payload:
             self.wfile.write(payload)
+
+    def accepts(self, coding: str) -> bool:
+        """Whether the request's Accept-Encoding allows `coding`, per RFC 9110.
+
+        A missing header allows anything. A coding named outright is decided by
+        its own q-value, `q=0` meaning "never"; one not named falls back to `*`.
+        """
+        header = self.headers.get("Accept-Encoding")
+        if header is None:
+            return True
+        weights: dict[str, float] = {}
+        for part in header.split(","):
+            name, _, params = part.strip().partition(";")
+            weight = 1.0
+            for param in params.split(";"):
+                key, _, value = param.strip().partition("=")
+                if key.strip().lower() == "q":
+                    try:
+                        weight = float(value)
+                    except ValueError:
+                        weight = 0.0
+            if name.strip():
+                weights[name.strip().lower()] = weight
+        if coding in weights:
+            return weights[coding] > 0
+        return weights.get("*", 0) > 0
 
     def control(self, rest: str) -> bool:
         """Handle a /control/ path. Returns whether it was one.
@@ -172,6 +203,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, b"arrived")
             else:
                 self.answer(302, b"", {"Location": f"/control/hops/{remaining - 1}"})
+            return True
+        if rest == "gzip":
+            payload = b"as stored"
+            if self.accepts("gzip"):
+                self.answer(200, gzip.compress(payload), {"Content-Encoding": "gzip"})
+            else:
+                self.answer(200, payload)
+            return True
+        if rest == "chunked":
+            # No Content-Length: the body is framed by its chunks alone, so the
+            # client cannot know its size until the last one arrives.
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if self.command != "HEAD":
+                for piece in (b"in ", b"pieces"):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                self.wfile.write(b"0\r\n\r\n")
             return True
         if rest.startswith("stall/"):
             time.sleep(int(rest[len("stall/") :]) / 1000.0)

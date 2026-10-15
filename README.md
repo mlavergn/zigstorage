@@ -80,6 +80,10 @@ walkthrough reads `TMPDIR`, and `make docs` reads `DOCS_PORT`.
 - **Request timeout** — `http://` requests are **unbounded** unless asked otherwise:
   `StorageHttpService(timeout:)`, `timeout_ms` on `Options`, or `HttpBackend.timeout_ms`.
   Zero means no bound and is the default, so a server that stalls blocks indefinitely.
+- **Response size** — `http://` reads are not size-capped, and a whole-body read accepts
+  a compressed transfer, so a hostile server can make a small response expand into a
+  very large allocation. Use `streamTo` into a bounded writer when the server is not
+  trusted; a cap is planned (see CLAUDE.md, "Not yet implemented").
 - **Diagnostics** — `inferise_storage_set_log_level` and `inferise_storage_set_log_callback`
   redirect the scoped logger, which otherwise writes to stderr.
 
@@ -113,6 +117,15 @@ defer real.deinit();
 var buffer: [4096]u8 = undefined;
 var reader = node.reader(0, &buffer);
 // ... read from &reader.interface; reader.err holds a storage failure.
+
+// One node into another as a session behind a push writer: nothing is visible
+// until finish, so a failed download leaves the destination as it was.
+var progress: mod.Progress = .{};
+source.progress = &progress; // polled from anywhere; http(s):// reports
+var into = try dest.writer(&buffer);
+defer into.deinit();
+try source.streamTo(&into.interface, .all);
+try into.finish();
 ```
 
 Swift — the same shape, exactly as in the SPM:
@@ -155,7 +168,12 @@ and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` an
 `http://`; they cross C and Swift like the rest. `removeTree` removes a directory and
 everything beneath it without following links; `remove` stays asset-only. Replacing an
 asset is a session — `open` stages, `write`/`append` build, `save` commits atomically — while the same mutators outside a session edit in
-place. `JsonFormat` sits on top and works unchanged over every backend.
+place. Two adapters give a node a `std.Io` shape without adding an operation, and so stay
+Zig-only: `reader` (a pull reader built on ranged reads) and `writer` (a push writer
+built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
+it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer
+and hands out the bytes as stored. `JsonFormat` sits on top and works unchanged over
+every backend.
 
 `src/conformance.zig` is the executable specification, generic over the backend and run
 against each writable local one, so a behavioural change has to hold everywhere or the

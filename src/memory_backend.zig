@@ -238,16 +238,16 @@ pub const MemoryBackend = struct {
         return self.allocator.dupe(u8, entry.data.items[start..][0..count]);
     }
 
-    /// Writes up to `range` bytes into `writer`, without materialising a copy.
+    /// Writes up to `range` bytes into `sink`, without materialising a copy.
     ///
     /// Runs under the read lock for the whole transfer, so unlike the disk
     /// backend nothing can change the asset underneath it.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
-    /// - `writer`: Where the bytes are written.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         // The receiver is the dispatch shape every backend shares, not state this
         // operation needs: the assets it reads are static.
         _ = self;
@@ -260,7 +260,7 @@ pub const MemoryBackend = struct {
         const clamped = range.clamp(entry.data.items.len);
         const start: usize = @intCast(clamped.start);
         const count: usize = @intCast(clamped.count);
-        writer.writeAll(entry.data.items[start..][0..count]) catch |err| {
+        sink.writeAll(entry.data.items[start..][0..count]) catch |err| {
             log.debug("{s}:{d} :: stream failed [{t}]", .{ @src().file, @src().line, err });
             return mod.StorageError.Permanent;
         };

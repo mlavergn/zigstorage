@@ -124,14 +124,9 @@ test "node reader yields nothing from an empty asset and keeps the error behind 
 test "node reader pulls a file asset through a decompressor" {
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    const path = try std.Io.Dir.path.join(allocator, &.{ base, "packed.gz" });
-    defer allocator.free(path);
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
 
     // A text compressed with the standard library, stored through the node.
     var text: std.ArrayList(u8) = .empty;
@@ -146,7 +141,7 @@ test "node reader pulls a file asset through a decompressor" {
     try compressor.writer.writeAll(text.items);
     try compressor.finish();
 
-    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    var node = try scratch.node("packed.gz");
     defer node.deinit();
     var source: std.Io.Reader = .fixed(packed_bytes.buffered());
     try node.streamFrom(&source);

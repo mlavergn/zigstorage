@@ -515,14 +515,12 @@ test "c surface addresses a path, opens its file, and resolves a link to it" {
 
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    try tmp.dir.symLink(io, "100% real.txt", "alias", .{});
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.symLink(io, "100% real.txt", "alias", .{});
 
     // A path with a `%` and a space: as a URL it would name another file.
-    const path = try allocator.printSentinel("{s}/100% real.txt", .{base}, 0);
+    const path = try allocator.printSentinel("{s}/100% real.txt", .{scratch.base}, 0);
     defer allocator.free(path);
     const node = c.inferise_storage_node_create_path(path.ptr);
     try std.testing.expect(node != null);
@@ -543,11 +541,11 @@ test "c surface addresses a path, opens its file, and resolves a link to it" {
         try writer.interface.writeAll("through c");
         try writer.interface.flush();
     }
-    const written = try tmp.dir.readFileAlloc(io, "100% real.txt", allocator, .limited(64));
+    const written = try scratch.tmp.dir.readFileAlloc(io, "100% real.txt", allocator, .limited(64));
     defer allocator.free(written);
     try std.testing.expectEqualStrings("through c", written);
 
-    const alias_path = try allocator.printSentinel("{s}/alias", .{base}, 0);
+    const alias_path = try allocator.printSentinel("{s}/alias", .{scratch.base}, 0);
     defer allocator.free(alias_path);
     const alias = c.inferise_storage_node_create_path(alias_path.ptr);
     defer c.inferise_storage_node_free(alias);

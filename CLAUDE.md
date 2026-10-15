@@ -75,7 +75,9 @@ zig-out/      generated
 
 - `src/node.zig` is the entry point to everything; `src/ffi.zig` is the C surface.
 - `src/conformance.zig` is the executable specification — test-only, and exported from
-  the barrel only because that is a sibling test's sole route to it.
+  the barrel only because that is a sibling test's sole route to it. `src/scratch.zig`
+  (`Scratch`, a temporary directory by its real path) is test-only on the same terms;
+  a test that touches disk uses it rather than its own `realPathFileAlloc` + `join`.
 - **`src/root.zig` exists only so `zig build docs` has a root.** Autodoc roots a module
   at `root.zig`; ZIGSTYLE requires the barrel to be `module.zig`, which can never match.
   Nothing imports it. **Do not delete it as dead code.**
@@ -184,9 +186,13 @@ canonical address is rebuilt from.
   story — the body is staged in memory and sent as one `PUT`, so an asset larger than
   memory cannot be written. Client is process-wide. Reads follow up to three redirects,
   mutations never do (a request with a body is not repeatable), and a trailing slash is
-  an ordinary address here unlike the other four. Requests are **unbounded** unless
-  `timeout_ms` is set, and the bound covers the whole exchange. Status mapping is the
-  backend's boundary: `404`/`410`→`NotFound`, `401`/`403`→`Permission`,
+  an ordinary address here unlike the other four. **Only a whole-body `GET` accepts a
+  compressed transfer** (`gzip`/`deflate`, decoded on arrival, so the caller gets the
+  asset's bytes); a ranged read, `HEAD` and every mutation send `identity`, because a
+  range or a size is of the asset's bytes, and a compressed body's `Content-Length` is
+  the encoding's. Requests are **unbounded** unless `timeout_ms` is set, and the bound
+  covers the whole exchange. Status mapping is the backend's boundary:
+  `404`/`410`→`NotFound`, `401`/`403`→`Permission`,
   `409`/`412`→`AlreadyExists`, `408`/`429`/`502`/`503`/`504`→`Transient`,
   `501`→`Unsupported`, `416` on a ranged read → empty, everything else `Permanent`.
 
@@ -246,8 +252,10 @@ chooses concurrency via `io.async`/`io.concurrent`.
 - **Every Zig capability is exported**, even where C cannot express its shape: the format
   layer crosses as JSON documents rather than typed values, best-effort as in Zig. The
   wrapper is a passthrough or it is a second implementation; there is no third option.
-  **One exception: `NodeReader`** (`Node.reader`), which adds no operation, only a Zig
-  shape — its C and Swift equivalent is the ranged read already exported.
+  **Two exceptions: `NodeReader`** (`Node.reader`) **and `NodeWriter`** (`Node.writer`),
+  which add no operation, only a Zig shape — their C and Swift equivalents are the ranged
+  read and the session already exported. **`Progress` (`Node.progress`) is not yet
+  exported** (see "Not yet implemented"); it is meant to be, not an exception.
 - `include/inferise_storage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
   together.**
@@ -270,6 +278,18 @@ chooses concurrency via `io.async`/`io.concurrent`.
   would hold `memory://`'s process-wide lock for the whole transfer. Writing across C is
   the session in full, and **the three calls must be chained**, each submitted from the
   previous completion, since submissions run concurrently.
+- **`NodeWriter` is the push half `streamFrom` is not**: a session behind `std.Io.Writer`
+  (`init` opens, each drain `append`s, `finish` saves, `deinit` without `finish` closes),
+  so one node streams into another as `source.streamTo(&into.interface, .all)` — one
+  `GET` for `http://`, never ranged reads. Atomic as every session is: a failed download
+  into a file leaves the file as it was.
+- **`Progress` counts a transfer for a watcher that polls**: two atomics, `transferred`
+  and `expected` (zero when no length was announced), owned by the caller and set on
+  `Node.progress`. Only `http://`/`https://` report, on each read that brings a body
+  back; `transact` zeroes them before sending, so a failure never shows the previous
+  transfer's counts, sets `expected` once the response head arrives (after redirects) and
+  counts through `std.Io.Reader.Hashed` *beneath* the decompressor, so a compressed body
+  is counted as it travelled and reaches its `Content-Length` exactly.
 - `JsonFormat` offers whole-file `load`/`save` and partial-key `getKey`/`setKey`, each
   with a `*Data` variant taking JSON rather than a typed value — that is what C exports.
   Several stores share one file, each owning one top-level key; output is byte-stable with
@@ -325,9 +345,34 @@ disabled — fix the code.
   whether or not it reads the instance. Do not "fix" them.
 - **One deliberate ZIGSTYLE deviation**: `init`/`deinit` emit no `@src()` entry trace.
   Diagnostics stay on the failure path.
+- **Never build a `file://` address by formatting a path into it** (`"file://{s}"`). A
+  space or `%` in the name then names a different file or fails as a malformed escape;
+  every consumer once had such a copy, and `container://`/`bundle://` resolved their
+  `file://` carrier that way until 1.8.0. Address a path with `Node.initPath`, or write
+  one with `NodeUrl.writeFileUrl`.
+- **The sibling repos depend on the 1.8.0 operations.** zigacp2, the six harnesses
+  (`zigclaude`, `zigcodex`, `ziggrok`, `ziggemini`, `zigcopilot`, `zigafm`) and zigagent
+  address every path through `initPath`; zigcopilot, zigcodex, ziggrok and ziggemini
+  decompress through `Node.reader`; ziggrok, ziggemini and zigcopilot hand their child's
+  stderr a `Node.openFile` handle; ziggrok and ziggemini find their CLI through
+  `Node.resolve`. A change to any of them is a change to those repos: build them
+  (`zigagent`'s `make validate` builds every harness).
 
 ## Not yet implemented
 
+- **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two
+  `uint64_t` counters in `inferise_storage_options`, applied by `applyOverrides` like
+  `timeout_ms`, and Foundation's `Progress` on the Swift side. Header, `header_test.zig`
+  and the wrapper move together.
+- **A body-size cap for `http://`.** A read has no size limit, so a hostile server can
+  exhaust memory with an endless chunked body — and since a whole-body `GET` accepts
+  `gzip`/`deflate`, at roughly 1000:1 amplification (about 1 MB sent for 1 GB
+  allocated). The plan is `HttpBackend.max_body_bytes` beside `timeout_ms`: zero means
+  no cap and is the default, it is checked in `transact` on the *decoded* bytes (so it
+  bounds expansion and plain bodies alike), exceeding it is `Permanent`, and it crosses
+  C through `Options` like `timeout_ms`. Header, `header_test.zig` and the wrapper move
+  together — worth landing alongside the `Progress` export. Refusing compression
+  instead would cost bandwidth everywhere and still leave plain bodies unbounded.
 - **A cross-device *directory* move** reports `Unsupported`. `removeTree` now exists, but
   the copy-then-remove fallback for a directory has not been built on it.
 - **Proxies.** `std.http.Client` would honour `http_proxy`/`https_proxy` nearly free, but

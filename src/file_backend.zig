@@ -312,16 +312,16 @@ pub const FileBackend = struct {
         return self.allocator.realloc(bytes, read_count);
     }
 
-    /// Writes up to `range` bytes into `writer`, without holding the asset in memory.
+    /// Writes up to `range` bytes into `sink`, without holding the asset in memory.
     ///
     /// Holds one descriptor for the whole transfer, which is what stops a commit
     /// splicing the previous contents onto the new ones part-way through.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
-    /// - `writer`: Where the bytes are written.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         const path = try self.absolutePath(node);
         defer self.allocator.free(path);
 
@@ -340,7 +340,7 @@ pub const FileBackend = struct {
                 return Self.mapError(err);
             };
             if (got == 0) break;
-            writer.writeAll(buffer[0..got]) catch |err| {
+            sink.writeAll(buffer[0..got]) catch |err| {
                 log.debug("{s}:{d} :: stream failed [{t}]", .{ @src().file, @src().line, err });
                 return mod.StorageError.Permanent;
             };

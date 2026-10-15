@@ -82,6 +82,12 @@ pub const Node = struct {
     modified: ?i64 = null,
     owner: ?[:0]const u8 = null,
 
+    /// Where a transfer through this node reports how far it has got, or null.
+    ///
+    /// Borrowed, and must outlive every operation started while it is set. Only
+    /// `http://` and `https://` report, on each read that brings a body back.
+    progress: ?*mod.Progress = null,
+
     /// Creates a node addressing `url_text`, owning the backend its scheme names.
     ///
     /// The address is canonicalised rather than kept verbatim: escapes are decoded
@@ -364,18 +370,18 @@ pub const Node = struct {
         };
     }
 
-    /// Streams up to `range` bytes into `writer`, without materialising a copy.
+    /// Streams up to `range` bytes into `sink`, without materialising a copy.
     ///
     /// The read that never holds the asset whole, so one larger than memory can
     /// still be handed out. It also cannot straddle a commit, which repeated
     /// ranged reads could: a rename between two of them would splice old contents
     /// onto new.
     ///
-    /// - `writer`: Where the bytes are written.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         return switch (self.backend) {
-            inline else => |*backend| backend.streamTo(self.io, self, writer, range),
+            inline else => |*backend| backend.streamTo(self.io, self, sink, range),
         };
     }
 
@@ -729,6 +735,21 @@ pub const Node = struct {
     /// - Returns: The reader, to keep at one address and read as `&reader.interface`.
     pub fn reader(self: *Self, offset: u64, buffer: []u8) mod.NodeReader {
         return mod.NodeReader.init(self, offset, buffer);
+    }
+
+    /// Replaces this asset through a push `std.Io.Writer`, committed by its `finish`.
+    ///
+    /// For streaming one node into another — `source.streamTo(&into.interface, …)`
+    /// — where `streamFrom`, which pulls, does not fit. Opens a session, so it is
+    /// atomic as every session is: nothing is visible until `finish`, and a writer
+    /// released without it leaves the asset untouched. The writer keeps a storage
+    /// failure in its `err`, since the interface can only report `WriteFailed`.
+    /// Zig-only: across C and Swift the session is the same capability.
+    ///
+    /// - `buffer`: The writer's buffer, which sizes each `append`; borrowed.
+    /// - Returns: The writer, to keep at one address and write as `&writer.interface`; fails as `open` does.
+    pub fn writer(self: *Self, buffer: []u8) mod.StorageError!mod.NodeWriter {
+        return mod.NodeWriter.init(self, buffer);
     }
 
     /// Opens the file behind this address as a raw `std.Io.File`, which the caller closes.
@@ -1317,42 +1338,6 @@ test "a windows drive path is spelled with the root slash a url needs" {
     try std.testing.expectEqualStrings("file:///C:/a%20b/c", text.written());
 }
 
-/// A scratch directory for the file-handle and resolution tests, by its real path.
-const Scratch = struct {
-    const Self = @This();
-
-    tmp: std.testing.TmpDir,
-    /// The directory's real path, owned; sentinel-terminated, as it was allocated.
-    base: [:0]u8,
-
-    /// Makes the directory.
-    ///
-    /// - Returns: The scratch directory; the caller calls `deinit`.
-    fn init() !Self {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-        return .{ .tmp = tmp, .base = base };
-    }
-
-    /// Removes the directory and frees its path.
-    ///
-    /// - `self`: The scratch directory.
-    fn deinit(self: *Self) void {
-        std.testing.allocator.free(self.base);
-        self.tmp.cleanup();
-    }
-
-    /// Joins a name onto the directory.
-    ///
-    /// - `self`: The scratch directory.
-    /// - `name`: The name.
-    /// - Returns: The path, owned by the testing allocator.
-    fn path(self: *const Self, name: []const u8) ![]u8 {
-        return std.Io.Dir.path.join(std.testing.allocator, &.{ self.base, name });
-    }
-};
-
 /// Writes a whole slice through a raw handle.
 ///
 /// - `file`: The handle.
@@ -1369,7 +1354,7 @@ test "openFile creates, refuses a missing file without create, and reads back wh
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var scratch = try Scratch.init();
+    var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     const path = try scratch.path("deep/er/log.txt");
     defer allocator.free(path);
@@ -1401,7 +1386,7 @@ test "openFile writes from the start, truncates on request, and appends from the
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var scratch = try Scratch.init();
+    var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     const path = try scratch.path("modes.txt");
     defer allocator.free(path);
@@ -1439,7 +1424,7 @@ test "openFile hands a child process a file to write its stderr into" {
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var scratch = try Scratch.init();
+    var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     const path = try scratch.path("child-stderr.log");
     defer allocator.free(path);
@@ -1469,7 +1454,7 @@ test "openFile refuses to write under a session, reads beside one, and refuses a
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var scratch = try Scratch.init();
+    var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     const path = try scratch.path("busy.txt");
     defer allocator.free(path);
@@ -1498,7 +1483,7 @@ test "resolve follows a link, a chain of them, and refuses a dangling one" {
     if (mod.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var scratch = try Scratch.init();
+    var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     try scratch.tmp.dir.writeFile(io, .{ .sub_path = "real file.txt", .data = "x" });
     try scratch.tmp.dir.symLink(io, "real file.txt", "first", .{});

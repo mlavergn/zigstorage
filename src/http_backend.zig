@@ -126,12 +126,28 @@ const Exchange = struct {
     /// The response status, which is what every error mapping keys on.
     status: std.http.Status,
 
-    /// `Content-Length`, when the response carried one.
+    /// `Content-Length`, when the response carried one for a body sent as stored;
+    /// a compressed body's is the encoding's length, so it is null for one.
     content_length: ?u64,
+};
 
-    /// Whether the server refused the range as unsatisfiable, which the reads
-    /// turn back into an empty result.
-    unsatisfiable: bool = false,
+/// Counts a response body into a node's `Progress` as it arrives.
+///
+/// Shaped as the hasher `std.Io.Reader.Hashed` drives, which passes every byte it
+/// reads through `update` — so the count sits beneath the decompressor and sees
+/// the bytes as they travelled, the same bytes `Content-Length` measured.
+const ProgressCounter = struct {
+    const Self = @This();
+
+    /// Where the count goes; borrowed from the node.
+    progress: *mod.Progress,
+
+    /// Counts bytes that have just been read.
+    ///
+    /// - `bytes`: The bytes read.
+    pub fn update(self: *Self, bytes: []const u8) void {
+        self.progress.advance(bytes.len);
+    }
 };
 
 /// One HTTP request, described by the operation that wants it.
@@ -348,7 +364,7 @@ pub const HttpBackend = struct {
         return collected.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 
-    /// Streams up to `range` bytes into `writer`.
+    /// Streams up to `range` bytes into `sink`.
     ///
     /// The read that never holds the asset whole, so one larger than memory can
     /// still be handed out — the transfer runs straight from the response body into
@@ -361,14 +377,14 @@ pub const HttpBackend = struct {
     /// Redirects are followed on the same terms as `read`, so the bytes may come
     /// from an address other than this node's while the node keeps its own.
     ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to stream.
     /// A range asking for no bytes writes nothing and makes no request, on the same
     /// terms as `read`.
     ///
-    /// - `writer`: Where the bytes are written.
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to stream.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream.
-    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         // Nothing was asked for, so nothing is written. Unlike `read` this cannot be
         // corrected after the fact: a request that fetched the whole asset would
         // already have handed it to the caller's writer.
@@ -378,7 +394,7 @@ pub const HttpBackend = struct {
             .method = .GET,
             .range = range,
             .empty_when_unsatisfiable = true,
-        }, writer);
+        }, sink);
     }
 
     /// Begins replacing this asset's contents, staged until `save`.
@@ -906,11 +922,13 @@ pub const HttpBackend = struct {
         var content_range_buffer: [80]u8 = undefined;
         var headers: [2]std.http.Header = undefined;
         var header_count: usize = 0;
+        var ranged = false;
 
         if (spec.range) |wanted| {
             if (Self.rangeHeader(&range_buffer, wanted)) |value| {
                 headers[header_count] = .{ .name = "Range", .value = value };
                 header_count += 1;
+                ranged = true;
             }
         }
         if (spec.write_offset) |offset| {
@@ -924,6 +942,15 @@ pub const HttpBackend = struct {
             header_count += 1;
         }
 
+        // Only a whole body may travel compressed, and it is decoded on arrival. A
+        // range or a size is of the asset's own bytes, and a server asked for one
+        // of an encoding would answer about the encoding instead.
+        const compressible = spec.method == .GET and sink != null and !ranged;
+
+        // Reset before anything is sent, so a request that fails before a body
+        // arrives never leaves the previous transfer's counts on show.
+        if (sink != null) if (node.progress) |progress| progress.begin(null);
+
         var request = shared.request(spec.method, uri, .{
             .extra_headers = headers[0..header_count],
             .headers = .{
@@ -931,9 +958,15 @@ pub const HttpBackend = struct {
                     .{ .override = node.effectiveContentType() }
                 else
                     .default,
+                .accept_encoding = if (compressible) .default else .{ .override = "identity" },
             },
         }) catch |err| return Self.mapTransport(err);
         defer request.deinit();
+        if (!compressible) {
+            // A server that compresses anyway is refused rather than misread.
+            request.accept_encoding = @splat(false);
+            request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+        }
 
         if (spec.body) |bytes| {
             request.transfer_encoding = .{ .content_length = bytes.len };
@@ -950,7 +983,7 @@ pub const HttpBackend = struct {
 
         const status = response.head.status;
         if (spec.empty_when_unsatisfiable and status == .range_not_satisfiable) {
-            return .{ .status = status, .content_length = 0, .unsatisfiable = true };
+            return .{ .status = status, .content_length = 0 };
         }
         if (Self.mapStatus(status)) |err| {
             log.debug("{s}:{d} :: {s} {s} answered {d}", .{
@@ -964,15 +997,44 @@ pub const HttpBackend = struct {
         // request owns, and initialising the body stream invalidates them.
         if (spec.apply_attributes) try Self.applyAttributes(node, &response);
 
+        // A compressed body's length is the encoding's, which nothing here reports.
+        const encoded = response.head.content_encoding != .identity;
+
         if (sink) |writer| {
+            // Only what `accept_encoding` offered gets past `receiveHead`, so the
+            // encoding is one `std.http.Decompress` can take.
+            const encoding = response.head.content_encoding;
+            const window = node.allocator.alloc(u8, encoding.minBufferCapacity()) catch return mod.StorageError.OutOfMemory;
+            defer node.allocator.free(window);
+
             var transfer_buffer: [Self.transfer_buffer_size]u8 = undefined;
-            const reader = response.reader(&transfer_buffer);
+            var arriving = response.reader(&transfer_buffer);
+
+            // SAFETY: the counter's buffer; the hashed reader fills before it reads.
+            var counted_buffer: [Self.transfer_buffer_size]u8 = undefined;
+            // SAFETY: initialised below whenever `arriving` is pointed at it.
+            var counted: std.Io.Reader.Hashed(ProgressCounter) = undefined;
+            if (node.progress) |progress| {
+                // After any redirect, so the length is the one the bytes arrive under.
+                progress.begin(content_length);
+                counted = .init(arriving, .{ .progress = progress }, &counted_buffer);
+                arriving = &counted.reader;
+            }
+
+            // SAFETY: initialised by `init` before anything reads it.
+            var decompress: std.http.Decompress = undefined;
+            const reader = decompress.init(arriving, window, encoding);
             _ = reader.streamRemaining(writer) catch |err| {
                 log.debug("{s}:{d} :: response body failed [{t}]", .{ @src().file, @src().line, err });
-                return mod.StorageError.Transient;
+                // A failed sink is the caller's writer refusing, which a retry cannot
+                // fix and which every other backend reports as `Permanent`.
+                return switch (err) {
+                    error.WriteFailed => mod.StorageError.Permanent,
+                    error.ReadFailed => mod.StorageError.Transient,
+                };
             };
         }
-        return .{ .status = status, .content_length = content_length };
+        return .{ .status = status, .content_length = if (encoded) null else content_length };
     }
 
     /// Copies the attributes a response carries onto the node.
@@ -1629,6 +1691,213 @@ test "http streams a body without holding it whole" {
     defer sink.deinit();
     try node.streamTo(&sink.writer, .all);
     try std.testing.expectEqualStrings("streamed through", sink.written());
+}
+
+test "http takes a whole body compressed and hands out the bytes as stored" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // The fixture compresses whenever it is allowed to, as a CDN does.
+    var node = try fixture.node("control/gzip");
+    defer node.deinit();
+
+    const bytes = try node.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("as stored", bytes);
+
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+    try node.streamTo(&sink.writer, .all);
+    try std.testing.expectEqualStrings("as stored", sink.written());
+
+    const journal = try fixture.journal();
+    defer allocator.free(journal);
+    try std.testing.expect(std.mem.indexOf(u8, journal, "\"accept_encoding\": \"gzip, deflate\"") != null);
+}
+
+test "http asks for a range and a size of the bytes as stored" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/gzip");
+    defer node.deinit();
+
+    // A range of a compressed encoding is not a range of the asset, so a slice is
+    // asked for uncompressed; the fixture ignores `Range`, and the read rebases.
+    const slice = try node.read(.{ .offset = 3, .length = 6 });
+    defer allocator.free(slice);
+    try std.testing.expectEqualStrings("stored", slice);
+
+    // Likewise a size: an encoding's length is not the asset's.
+    try node.fetchAttributes();
+    try std.testing.expectEqual(@as(?u64, "as stored".len), node.size);
+
+    const journal = try fixture.journal();
+    defer allocator.free(journal);
+    const Entry = struct { method: []const u8, path: []const u8, accept_encoding: []const u8 };
+    const entries = try std.json.parseFromSlice([]const Entry, allocator, journal, .{ .ignore_unknown_fields = true });
+    defer entries.deinit();
+    // The journal's own read is a whole GET, so only this node's requests count.
+    var asked: usize = 0;
+    for (entries.value) |entry| {
+        if (!std.mem.eql(u8, entry.path, "/control/gzip")) continue;
+        try std.testing.expectEqualStrings("identity", entry.accept_encoding);
+        asked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), asked);
+}
+
+test "http downloads into a file through a node writer, counting as it goes" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // Several transfer buffers long, so the count is made of many reads.
+    // SAFETY: every byte is written by the loop below before anything reads it.
+    var payload: [5 * HttpBackend.transfer_buffer_size + 7]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    var source = try fixture.node("store/download.bin");
+    defer source.deinit();
+    try source.open();
+    try source.append(&payload);
+    try source.save();
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    var dest = try scratch.node("download.bin");
+    defer dest.deinit();
+
+    var progress: mod.Progress = .{};
+    source.progress = &progress;
+    // SAFETY: the writer fills the prefix it reports; nothing else is read.
+    var buffer: [4096]u8 = undefined;
+    var into = try dest.writer(&buffer);
+    defer into.deinit();
+    try source.streamTo(&into.interface, .all);
+    try into.finish();
+
+    const stored = try dest.read(.all);
+    defer allocator.free(stored);
+    try std.testing.expectEqualSlices(u8, &payload, stored);
+    try std.testing.expectEqual(@as(u64, payload.len), progress.expected.load(.acquire));
+    try std.testing.expectEqual(@as(u64, payload.len), progress.transferred.load(.acquire));
+    try std.testing.expectEqual(@as(?f64, 1.0), progress.fraction());
+}
+
+test "http counts a compressed body as it travelled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/gzip");
+    defer node.deinit();
+    var progress: mod.Progress = .{};
+    node.progress = &progress;
+
+    const bytes = try node.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("as stored", bytes);
+
+    // The announced length is the encoding's, and the count reaches it exactly.
+    const expected = progress.expected.load(.acquire);
+    try std.testing.expect(expected != 0 and expected != "as stored".len);
+    try std.testing.expectEqual(expected, progress.transferred.load(.acquire));
+}
+
+test "http counts a body of unknown length without a fraction" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/chunked");
+    defer node.deinit();
+    var progress: mod.Progress = .{};
+    node.progress = &progress;
+
+    const bytes = try node.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("in pieces", bytes);
+    try std.testing.expectEqual(@as(u64, "in pieces".len), progress.transferred.load(.acquire));
+    try std.testing.expectEqual(@as(?f64, null), progress.fraction());
+}
+
+test "http clears a previous transfer's count when the next one fails" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("store/never-stored.bin");
+    defer node.deinit();
+    // As a finished download would leave it.
+    var progress: mod.Progress = .{};
+    progress.begin(4);
+    progress.advance(4);
+    node.progress = &progress;
+
+    try std.testing.expectError(mod.StorageError.NotFound, node.read(.all));
+    try std.testing.expectEqual(@as(u64, 0), progress.transferred.load(.acquire));
+    try std.testing.expectEqual(@as(?f64, null), progress.fraction());
+}
+
+test "http reports a sink that refuses the body as permanent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/chunked");
+    defer node.deinit();
+    // Too small for the body: the caller's writer fails, not the network.
+    // SAFETY: the writer fills the prefix it reports; nothing else is read.
+    var storage: [2]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&storage);
+    try std.testing.expectError(mod.StorageError.Permanent, node.streamTo(&sink, .all));
+}
+
+test "http leaves a file as it was when its download fails" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    var dest = try scratch.node("kept.bin");
+    defer dest.deinit();
+    var before: std.Io.Reader = .fixed("before");
+    try dest.streamFrom(&before);
+
+    var source = try fixture.node("store/missing.bin");
+    defer source.deinit();
+    {
+        // SAFETY: the writer fills the prefix it reports; nothing else is read.
+        var buffer: [64]u8 = undefined;
+        var into = try dest.writer(&buffer);
+        defer into.deinit();
+        try std.testing.expectError(mod.StorageError.NotFound, source.streamTo(&into.interface, .all));
+    }
+
+    const stored = try dest.read(.all);
+    defer allocator.free(stored);
+    try std.testing.expectEqualStrings("before", stored);
 }
 
 test "http bounds a request with a deadline" {

@@ -181,19 +181,19 @@ pub const BundleBackend = struct {
         return self.file.read(io, &resolved, range);
     }
 
-    /// Writes up to `range` bytes of the bundled resource into `writer`.
+    /// Writes up to `range` bytes of the bundled resource into `sink`.
     ///
     /// Streams for the same reason as every other backend: a bundled asset can be
     /// large, and nothing should have to hold it whole to hand it out.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
-    /// - `writer`: Where the bytes are written.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.streamTo(io, &resolved, writer, range);
+        return self.file.streamTo(io, &resolved, sink, range);
     }
 
     /// Refuses to begin a replacement, which a bundle can never satisfy.

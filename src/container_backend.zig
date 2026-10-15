@@ -186,7 +186,7 @@ pub const ContainerBackend = struct {
         return self.file.read(io, &resolved, range);
     }
 
-    /// Writes up to `range` bytes of the resolved asset into `writer`.
+    /// Writes up to `range` bytes of the resolved asset into `sink`.
     ///
     /// Resolves the address and hands the work to the file backend, which is the
     /// whole of what this scheme adds: the directory is derived rather than
@@ -194,12 +194,12 @@ pub const ContainerBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
-    /// - `writer`: Where the bytes are written.
+    /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
-    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, writer: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
+    pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
-        return self.file.streamTo(io, &resolved, writer, range);
+        return self.file.streamTo(io, &resolved, sink, range);
     }
 
     /// Begins a replacement of the resolved asset, staged until `save` commits it.
@@ -1118,16 +1118,14 @@ test "container backend opens files and resolves links inside the container, and
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "box");
-    try tmp.dir.writeFile(io, .{ .sub_path = "box/inside.txt", .data = "in" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "out" });
-    try tmp.dir.symLink(io, "inside.txt", "box/alias", .{});
-    try tmp.dir.symLink(io, "../outside.txt", "box/escape", .{});
-    const base = try tmp.dir.realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(base);
-    const box = try std.Io.Dir.path.join(allocator, &.{ base, "box" });
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "box");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "box/inside.txt", .data = "in" });
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "out" });
+    try scratch.tmp.dir.symLink(io, "inside.txt", "box/alias", .{});
+    try scratch.tmp.dir.symLink(io, "../outside.txt", "box/escape", .{});
+    const box = try scratch.path("box");
     defer allocator.free(box);
 
     var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///alias");
