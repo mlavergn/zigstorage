@@ -24,12 +24,19 @@ const mod = @import("module.zig");
 pub const Progress = struct {
     const Self = @This();
 
+    /// The counters are `usize`, not `u64`: 32-bit targets (the Android consumers)
+    /// have no native 64-bit atomics, and `@atomicStore`/`@atomicRmw` reject a type
+    /// wider than a register. `usize` is u32 there and u64 on 64-bit hosts, which is
+    /// where HTTP transfers (the only reporter) actually run, so no real transfer
+    /// loses range. Values at the API boundary stay `u64` to match `Content-Length`.
+    const Count = usize;
+
     /// Bytes received so far, as they travelled.
-    transferred: std.atomic.Value(u64) = .init(0),
+    transferred: std.atomic.Value(Count) = .init(0),
 
     /// How many bytes the transfer announced it would carry; zero while that is
     /// unknown, which a server sending no `Content-Length` leaves it.
-    expected: std.atomic.Value(u64) = .init(0),
+    expected: std.atomic.Value(Count) = .init(0),
 
     /// Starts counting a new transfer from nothing.
     ///
@@ -39,13 +46,14 @@ pub const Progress = struct {
     /// - `expected`: What the transfer announced, or null when it announced nothing.
     pub fn begin(self: *Self, expected: ?u64) void {
         self.transferred.store(0, .release);
-        self.expected.store(expected orelse 0, .release);
+        // Saturate rather than wrap on a 32-bit target asked to count past 4 GiB.
+        self.expected.store(std.math.cast(Count, expected orelse 0) orelse std.math.maxInt(Count), .release);
     }
 
     /// Counts bytes that have just arrived.
     ///
     /// - `count`: How many arrived.
-    pub fn advance(self: *Self, count: u64) void {
+    pub fn advance(self: *Self, count: usize) void {
         _ = self.transferred.fetchAdd(count, .acq_rel);
     }
 
@@ -71,7 +79,7 @@ test "progress knows no fraction until a length is announced" {
     progress.begin(null);
     progress.advance(10);
     try std.testing.expectEqual(@as(?f64, null), progress.fraction());
-    try std.testing.expectEqual(@as(u64, 10), progress.transferred.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 10), progress.transferred.load(.acquire));
 }
 
 test "progress counts toward the announced length and never past it" {
