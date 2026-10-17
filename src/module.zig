@@ -14,8 +14,25 @@ pub const is_darwin: bool = builtin.os.tag.isDarwin();
 /// True on Windows, where path and rename semantics diverge from POSIX.
 pub const is_windows: bool = builtin.os.tag == .windows;
 
+/// True on x86_64, where Darwin publishes its 64-bit-inode `statfs` under a
+/// suffixed symbol.
+pub const is_x86_64: bool = builtin.cpu.arch == .x86_64;
+
 /// Constants supplied by `build.zig`, sourced from `build.zig.zon`.
 pub const build_options = @import("build_options");
+
+/// The logging configuration of the static library, whose root module this is.
+///
+/// `std.log` reads `std_options` from the root module alone, so without this the
+/// shipped library logs through `std.log.defaultLog` to the host's stderr and
+/// `inferise_storage_set_log_callback` never hears a thing. Every level is compiled
+/// in and `Logger`'s runtime threshold does the filtering, so a host can turn
+/// diagnostics up without a rebuild. An executable importing this module as a
+/// dependency is its own root and keeps its own `std_options`.
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = Logger.logFn,
+};
 
 // -----------------------------------------------------------------------------
 // Library types

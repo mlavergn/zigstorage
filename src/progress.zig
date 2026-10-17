@@ -50,11 +50,19 @@ pub const Progress = struct {
         self.expected.store(std.math.cast(Count, expected orelse 0) orelse std.math.maxInt(Count), .release);
     }
 
-    /// Counts bytes that have just arrived.
+    /// Counts bytes that have just arrived, saturating rather than wrapping.
+    ///
+    /// The counters are `usize`, so on a 32-bit target a transfer past 4 GiB would
+    /// otherwise wrap and send `fraction` back towards zero — `begin` already
+    /// saturates `expected` for the same reason.
     ///
     /// - `count`: How many arrived.
     pub fn advance(self: *Self, count: usize) void {
-        _ = self.transferred.fetchAdd(count, .acq_rel);
+        var current = self.transferred.load(.monotonic);
+        while (true) {
+            const next = std.math.add(usize, current, count) catch std.math.maxInt(usize);
+            current = self.transferred.cmpxchgWeak(current, next, .acq_rel, .monotonic) orelse return;
+        }
     }
 
     /// Reports how much of the transfer is done.
@@ -93,4 +101,13 @@ test "progress counts toward the announced length and never past it" {
     // A new transfer starts from nothing.
     progress.begin(8);
     try std.testing.expectEqual(@as(?f64, 0.0), progress.fraction());
+}
+
+test "progress saturates rather than wrapping" {
+    var progress: mod.Progress = .{};
+    progress.begin(std.math.maxInt(usize));
+    progress.advance(std.math.maxInt(usize) - 1);
+    progress.advance(5);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), progress.transferred.load(.acquire));
+    try std.testing.expectEqual(@as(?f64, 1.0), progress.fraction());
 }

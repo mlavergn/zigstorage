@@ -20,6 +20,9 @@ Behaviour is driven by the request path:
   /control/ignore     answers 200 with the whole body however the range was asked
   /control/stall/<ms> waits <ms> milliseconds, then answers 200
   /control/hops/<n>   redirects <n> more times, then answers 200 with a body
+  /control/oversize   answers any Range with a 206 longer than the range asked for
+  /control/elsewhere  redirects to an address outside http and https
+  /control/corrupt    answers 200 claiming gzip, with a body that is not
   /control/gzip       answers 200 with a fixed body, gzip-compressed whenever the
                       request's Accept-Encoding allows it, as a CDN would
   /control/chunked    answers 200 with a fixed body sent chunked, so no length
@@ -203,6 +206,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, b"arrived")
             else:
                 self.answer(302, b"", {"Location": f"/control/hops/{remaining - 1}"})
+            return True
+        if rest == "oversize":
+            # A misbehaving server: a partial answer carrying more than was asked
+            # for, which the client must never hand a caller who sized a buffer
+            # by the request.
+            payload = b"x" * 1024
+            self.answer(206, payload, {"Content-Range": f"bytes 0-{len(payload) - 1}/{len(payload)}"})
+            return True
+        if rest == "corrupt":
+            # Announced as gzip and not gzip at all, so a client can tell a body it
+            # cannot decode from a connection that failed.
+            self.answer(200, b"definitely not gzip", {"Content-Encoding": "gzip"})
+            return True
+        if rest == "elsewhere":
+            self.answer(302, b"", {"Location": "ftp://example.invalid/asset"})
             return True
         if rest == "gzip":
             payload = b"as stored"

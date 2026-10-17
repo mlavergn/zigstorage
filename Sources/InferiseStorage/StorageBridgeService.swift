@@ -5,8 +5,10 @@ import Foundation
 struct StorageOutcomeModel: Sendable {
     /// Bytes delivered by a read, already copied out of library memory.
     let data: Data?
-    /// The answer from an existence check.
+    /// The answer from an existence check, or whether `value` is known.
     let isPresent: Bool
+    /// The number an operation answered with, meaningful only when `isPresent`.
+    let value: UInt64
 }
 
 /// Carries a suspended Swift continuation across the C boundary.
@@ -55,7 +57,7 @@ private let storageCompletion: inferise_storage_completion = { context, result i
         data = Data()
         inferise_storage_free(payload.bytes, 0)
     }
-    box.resume(.success(StorageOutcomeModel(data: data, isPresent: payload.present)))
+    box.resume(.success(StorageOutcomeModel(data: data, isPresent: payload.present, value: payload.value)))
 }
 
 /// Turns the C completion API into Swift `async`.

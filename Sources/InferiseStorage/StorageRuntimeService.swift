@@ -35,19 +35,32 @@ public enum StorageRuntimeService {
     /// Initialises the Zig core if it is not already running.
     ///
     /// Called from every entry point that could be the first one a caller touches,
-    /// so no explicit setup step is ever required of them.
-    public static func activate() {
+    /// so no explicit setup step is ever required of them. Reports whether the core
+    /// is running, so a caller that cannot proceed without it says so rather than
+    /// failing later for a reason that names something else.
+    /// - Returns: Whether the core is running.
+    @discardableResult
+    public static func activate() -> Bool {
         self.activation.lock()
         defer { Self.activation.unlock() }
-        guard !self.isActive else { return }
+        guard !self.isActive else { return true }
 
         let code: inferise_storage_error = inferise_storage_init(nil)
         guard code == INFERISE_STORAGE_OK else {
             storageLog.error("storage init failed: \(code.rawValue, privacy: .public)")
-            return
+            return false
         }
-        inferise_storage_set_log_callback(storageLogCallback)
+        Self.routeDiagnostics()
         Self.isActive = true
+        return true
+    }
+
+    /// Routes the core's diagnostics into `os.Logger`.
+    ///
+    /// Split out of `activate()` so a test that installs a callback of its own can
+    /// hand the route back afterwards.
+    static func routeDiagnostics() {
+        inferise_storage_set_log_callback(storageLogCallback)
     }
 
     /// Waits for in-flight work, then releases the core.

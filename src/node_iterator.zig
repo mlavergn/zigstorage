@@ -44,6 +44,8 @@ const DiskWalk = struct {
             // Directories are structure, not assets — only regular files are
             // enumerated, matching the Swift package.
             if (entry.kind != .file) continue;
+            // A session's staging, not an asset.
+            if (mod.FileBackend.isTempName(entry.basename)) continue;
 
             self.current.clearRetainingCapacity();
             Self.writeUrl(&self.current.writer, self.base, entry.path) catch {
@@ -81,13 +83,14 @@ const DiskWalk = struct {
     /// - `path`: The entry's path, relative to `base`.
     fn writeUrl(writer: *std.Io.Writer, base: []const u8, path: []const u8) std.Io.Writer.Error!void {
         try writer.writeAll("file://");
-        try writer.writeAll(mod.NodeUrl.default_host);
-        // A POSIX base is already rooted; a Windows one opens with its drive letter
-        // and would otherwise run straight into the authority.
-        if (!std.mem.startsWith(u8, base, "/")) try writer.writeAll("/");
-        try mod.NodeUrl.encodePath(writer, base);
-        if (!std.mem.endsWith(u8, base, "/")) try writer.writeAll("/");
-        try mod.NodeUrl.encodePath(writer, path);
+        // Segment by segment through the rule `initPath` uses, so a Windows walk's
+        // `\\` separates as it does there — escaped whole, `sub\\f.txt` decoded into a
+        // name that no node built from the same file would carry. A UNC base names
+        // its server in the authority, as `initPath` spells it.
+        const unc = if (mod.is_windows) mod.NodeUrl.uncPath(base) else null;
+        try writer.writeAll(if (unc) |found| found.server else mod.NodeUrl.default_host);
+        _ = try mod.NodeUrl.writeSegments(writer, if (unc) |found| found.rest else base, mod.is_windows);
+        _ = try mod.NodeUrl.writeSegments(writer, path, mod.is_windows);
     }
 };
 

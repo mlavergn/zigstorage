@@ -91,6 +91,7 @@ pub const Conformance = struct {
         try context.moveRelocatesADirectoryAddressedWithoutASlash();
         try context.moveOntoAPopulatedNestTargetIsRefused();
         try context.existsReportsPresence();
+        try context.availableSpaceCreatesNothing();
         try context.fetchAttributesPopulatesSize();
         try context.fetchAttributesMissingIsNotFound();
         try context.enumerateFindsAssetsUnderPrefix();
@@ -142,7 +143,8 @@ pub const Conformance = struct {
     }
 
     /// Asserts that a backend with no files behind its addresses refuses a raw file
-    /// handle and link resolution with `Unsupported`.
+    /// handle and link resolution with `Unsupported`, and answers free space with
+    /// null.
     ///
     /// For `memory://`, `bundle://` and `http://`. Every mode is tried, created or
     /// not, on a directory address and an asset one, so no argument can slip a
@@ -166,6 +168,9 @@ pub const Conformance = struct {
                 }
             }
             try std.testing.expectError(mod.StorageError.Unsupported, backend.resolveLinks(io, &node));
+            // Nor a volume: the free-space question has no answer here, which is
+            // null rather than a refusal.
+            try std.testing.expectEqual(@as(?u64, null), try backend.availableSpace(io, &node));
         }
     }
 
@@ -1035,6 +1040,18 @@ pub const Conformance = struct {
                 var present = try self.seed("exists-present.bin", "x");
                 defer present.deinit();
                 try std.testing.expect(try self.backend.exists(self.io, &present));
+            }
+
+            /// Asserts that asking for free space beneath an address creates nothing.
+            ///
+            /// The question is meant for an address about to be created, so it is
+            /// asked about one that is absent: the answer is a positive count or
+            /// null for unknown, never zero, and the address is still absent after.
+            fn availableSpaceCreatesNothing(self: Case) !void {
+                var absent = try self.node("space-absent/leaf.bin");
+                defer absent.deinit();
+                if (try self.backend.availableSpace(self.io, &absent)) |free| try std.testing.expect(free > 0);
+                try std.testing.expect(!try self.backend.exists(self.io, &absent));
             }
 
             /// Asserts that `fetchAttributes` fills in the size and modification

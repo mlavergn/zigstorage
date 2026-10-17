@@ -81,6 +81,15 @@ pub const Node = struct {
     /// Last-modified time, Unix seconds.
     modified: ?i64 = null,
     owner: ?[:0]const u8 = null,
+    /// Guards the three attribute strings, and nothing else.
+    ///
+    /// Overlapping operations on one node each populate the attributes — the FFI
+    /// submits them concurrently — so two replacements of one string would
+    /// otherwise free the same old value twice. Held for a swap or a copy, never
+    /// across an `Io` operation. A string read straight off the field is still
+    /// borrowed and dies at the next replacement; `contentTypeCopy` is the form for
+    /// a caller holding it across one.
+    attributes_lock: std.Io.Mutex = .init,
 
     /// Where a transfer through this node reports how far it has got, or null.
     ///
@@ -201,6 +210,22 @@ pub const Node = struct {
         return self.url.host();
     }
 
+    /// Reports the port the address named, never a scheme default.
+    ///
+    /// - Returns: The port, or null when the address named none.
+    pub fn port(self: *const Self) ?u16 {
+        return self.url.port();
+    }
+
+    /// Reports the query exactly as written, without its leading `?`.
+    ///
+    /// Never decoded, since folding an escape would re-spell one parameter as two.
+    ///
+    /// - Returns: The query, borrowed until this node is released, or null when there is none.
+    pub fn query(self: *const Self) ?[]const u8 {
+        return self.url.query();
+    }
+
     /// Reports the address with every escape decoded, for display.
     ///
     /// **Not an address to pass back in.** Decoding is lossy for the characters
@@ -264,9 +289,22 @@ pub const Node = struct {
         return self.content_type orelse self.inferredContentType();
     }
 
+    /// Copies the content type a commit will record for this asset.
+    ///
+    /// `effectiveContentType` as an owned value, for a caller that holds it across
+    /// I/O: another operation on this node may replace the borrowed one meanwhile.
+    ///
+    /// - `allocator`: Allocator the copy is drawn from.
+    /// - Returns: The content type, owned by the caller.
+    pub fn contentTypeCopy(self: *Self, allocator: std.mem.Allocator) mod.StorageError![]u8 {
+        self.attributes_lock.lockUncancelable(self.io);
+        defer self.attributes_lock.unlock(self.io);
+        return allocator.dupe(u8, self.effectiveContentType()) catch mod.StorageError.OutOfMemory;
+    }
+
     /// Reports whether two nodes address the same asset.
     ///
-    /// The decoded address is the whole identity, so two spellings of one address
+    /// The canonical address is the whole identity, so two spellings of one address
     /// compare equal and nothing else about either node is consulted — neither the
     /// backend nor the attributes each happens to have read.
     ///
@@ -283,7 +321,7 @@ pub const Node = struct {
     /// with `eql`, and is stable for a node's whole life since the address is frozen
     /// at `init`.
     ///
-    /// - Returns: A hash of the decoded address.
+    /// - Returns: A hash of the canonical address.
     pub fn hash(self: *const Self) u64 {
         return self.url.hash();
     }
@@ -292,10 +330,16 @@ pub const Node = struct {
     ///
     /// Without one, the type is inferred from the path extension. Setting it is how
     /// a caller stores a body whose type the URL does not state — JSON under a
-    /// `.dat` name, say. `value` need not outlive the call.
+    /// `.dat` name, say. `value` need not outlive the call. A control character is
+    /// `Permanent`: the type travels as an HTTP header, where a CR or LF would end
+    /// it and begin another.
     ///
     /// - `value`: The new content type, or null to fall back to the URL's.
     pub fn setContentType(self: *Self, value: ?[]const u8) mod.StorageError!void {
+        if (value) |text| for (text) |byte| if (std.ascii.isControl(byte)) {
+            log.debug("{s}:{d} :: control character in a content type", .{ @src().file, @src().line });
+            return mod.StorageError.Permanent;
+        };
         try self.replaceOwned(&self.content_type, value);
     }
 
@@ -336,12 +380,13 @@ pub const Node = struct {
         self.size = null;
         self.created = null;
         self.modified = null;
-        if (self.content_type) |value| self.allocator.free(value);
-        if (self.etag) |value| self.allocator.free(value);
-        if (self.owner) |value| self.allocator.free(value);
+        self.attributes_lock.lockUncancelable(self.io);
+        const strings = [_]?[:0]const u8{ self.content_type, self.etag, self.owner };
         self.content_type = null;
         self.etag = null;
         self.owner = null;
+        self.attributes_lock.unlock(self.io);
+        for (strings) |held| if (held) |value| self.allocator.free(value);
     }
 
     // -------------------------------------------------------------------------
@@ -406,21 +451,22 @@ pub const Node = struct {
         // would freeze every `memory://` operation in the process. Draining through
         // `append` takes the lock per chunk, so a stalled source blocks nothing but
         // this node's own session.
-        try self.open();
-        errdefer self.close();
-
+        //
+        // That session is `NodeWriter`'s, rather than a second copy of it here: it
+        // opens, appends a page per drain, commits at `finish`, and discards on any
+        // failure — the source's included.
+        // SAFETY: the writer fills the prefix it reports; nothing else is read.
         var buffer: [Self.stream_chunk]u8 = undefined;
-        while (true) {
-            const count = source.readSliceShort(&buffer) catch |err| {
-                log.debug("{s}:{d} :: stream source failed [{s}] [{t}]", .{
-                    @src().file, @src().line, self.urlString(), err,
-                });
+        var into = try self.writer(&buffer);
+        defer into.deinit();
+        _ = source.streamRemaining(&into.interface) catch |err| switch (err) {
+            error.ReadFailed => {
+                log.debug("{s}:{d} :: stream source failed [{s}]", .{ @src().file, @src().line, self.urlString() });
                 return mod.StorageError.Permanent;
-            };
-            if (count == 0) break;
-            try self.append(buffer[0..count]);
-        }
-        try self.save();
+            },
+            error.WriteFailed => return into.err orelse mod.StorageError.Permanent,
+        };
+        try into.finish();
     }
 
     /// Begins replacing this asset's contents, staged until `save`.
@@ -646,6 +692,21 @@ pub const Node = struct {
         };
     }
 
+    /// Reports the bytes free to this user on the volume holding this address.
+    ///
+    /// `file://` and `container://` measure the filesystem (on Darwin; elsewhere
+    /// they report null), using the nearest existing ancestor when the address does
+    /// not exist yet, so a caller can ask before creating a directory. A path that
+    /// exists but cannot be reached is `Permission`. `memory://`, `bundle://` and
+    /// `http://` report null: none has a volume to measure.
+    ///
+    /// - Returns: The available bytes, or null when unknown.
+    pub fn availableSpace(self: *Self) mod.StorageError!?u64 {
+        return switch (self.backend) {
+            inline else => |*backend| backend.availableSpace(self.io, self),
+        };
+    }
+
     /// Creates the directory this address names, and every missing parent above it.
     ///
     /// Succeeds when the directory is already there, so a caller preparing a tree
@@ -830,23 +891,28 @@ pub const Node = struct {
     /// the FFI and the tests set.
     ///
     /// - `arrived`: The node built from the address this one produced.
-    fn inheritConfinement(self: *const Self, arrived: *Self) mod.StorageError!void {
+    fn inheritConfinement(self: *Self, arrived: *Self) mod.StorageError!void {
         // The inner arms cannot miss: `arrived` was built from an address this node
         // produced, so it routes to the same scheme. They are written as a `switch`
         // rather than an assertion because a mismatch that cannot happen is not worth
         // a crash path.
         switch (self.backend) {
-            .file => |source| {
-                const root = source.root orelse return;
+            .file => |*source| {
+                // Copied out under the source's lock, as for `container://` below.
+                const root = try source.rootCopy(self.io) orelse return;
+                defer self.allocator.free(root);
                 switch (arrived.backend) {
-                    .file => |*target| try target.setRoot(root),
+                    .file => |*target| try target.setRoot(arrived.io, root),
                     else => {},
                 }
             },
-            .container => |source| {
-                const root = source.root orelse return;
+            .container => |*source| {
+                // Copied out under the source's lock: a per-call override may be
+                // replacing it on another thread.
+                const root = try source.rootOverride(self.io) orelse return;
+                defer self.allocator.free(root);
                 switch (arrived.backend) {
-                    .container => |*target| try target.setRoot(root),
+                    .container => |*target| try target.setRoot(arrived.io, root),
                     else => {},
                 }
             },
@@ -880,14 +946,24 @@ pub const Node = struct {
     ///
     /// The previous value survives when the copy cannot be made, so a failed set
     /// never leaves an attribute dangling or half-assigned. `value` need not outlive
-    /// the call, and the old text is invalidated once the copy succeeds.
+    /// the call. An equal value changes nothing, so the old text stays valid;
+    /// otherwise it is invalidated once the copy succeeds.
     ///
     /// - `field`: The attribute field to replace.
     /// - `value`: The replacement text, or null to clear.
     fn replaceOwned(self: *Self, field: *?[:0]const u8, value: ?[]const u8) mod.StorageError!void {
         const replacement: ?[:0]const u8 = if (value) |text| try self.allocator.dupeSentinel(u8, text, 0) else null;
-        if (field.*) |old| self.allocator.free(old);
-        field.* = replacement;
+        self.attributes_lock.lockUncancelable(self.io);
+        // Refetching an unchanged asset is the common case, and keeping the string
+        // it already had leaves every borrow of it valid.
+        const unchanged = if (field.*) |current|
+            (if (replacement) |next| std.mem.eql(u8, current, next) else false)
+        else
+            replacement == null;
+        const previous = if (unchanged) replacement else field.*;
+        if (!unchanged) field.* = replacement;
+        self.attributes_lock.unlock(self.io);
+        if (previous) |old| self.allocator.free(old);
     }
 };
 
@@ -1510,4 +1586,52 @@ test "resolve follows a link, a chain of them, and refuses a dangling one" {
     var dangling = try mod.Node.initPath(allocator, io, .{ .block = .empty }, dangling_path);
     defer dangling.deinit();
     try std.testing.expectError(mod.StorageError.NotFound, dangling.resolve());
+}
+
+test "concurrent attribute fetches on one node never free a value twice" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///node/attributes-contended.bin");
+    defer node.deinit();
+    try node.open();
+    try node.append("contended");
+    try node.save();
+
+    // The FFI submits operations on one node concurrently, and each repopulates the
+    // attribute strings; a write between fetches changes the etag every time.
+    const Worker = struct {
+        /// Fetches repeatedly from a task of its own.
+        ///
+        /// - `target`: The node every task fetches through.
+        fn run(target: *mod.Node) void {
+            var index: usize = 0;
+            while (index < 200) : (index += 1) {
+                target.fetchAttributes() catch {};
+                target.setContentType(if (index % 2 == 0) "text/plain" else "application/json") catch {};
+            }
+        }
+    };
+
+    var group: std.Io.Group = .init;
+    var workers: usize = 0;
+    while (workers < 4) : (workers += 1) {
+        group.concurrent(io, Worker.run, .{&node}) catch Worker.run(&node);
+    }
+    var writes: usize = 0;
+    while (writes < 50) : (writes += 1) try node.append("x");
+    group.await(io) catch group.cancel(io);
+
+    try node.fetchAttributes();
+    try std.testing.expect(node.etag != null);
+}
+
+test "a content type carrying a control character is refused" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node/header.bin");
+    defer node.deinit();
+
+    try std.testing.expectError(mod.StorageError.Permanent, node.setContentType("text/plain\r\nX-Injected: yes"));
+    try std.testing.expectEqual(@as(?[:0]const u8, null), node.content_type);
+    try node.setContentType("text/plain; charset=utf-8");
 }

@@ -3,6 +3,7 @@
 // rather than optional style. The rule cannot tell exported names from Zig ones.
 
 const std = @import("std");
+const log = std.log.scoped(.zigstorage_ffi);
 const mod = @import("module.zig");
 
 /// The storage error set, as it crosses into C.
@@ -63,40 +64,64 @@ pub const ErrorCode = enum(c_int) {
 /// The outcome of an asynchronous operation.
 ///
 /// One shape for every operation, so the header carries a single callback type.
-/// `bytes` is populated only by `read` and is owned by the caller from the moment
-/// the callback fires: it must be released with `inferise_storage_free`.
+/// `bytes` is populated by the operations that hand back bytes or an address, and
+/// is owned by the caller from the moment the callback fires: it must be released
+/// with `inferise_storage_free`.
 pub const Result = extern struct {
     code: ErrorCode,
     bytes: ?[*]const u8 = null,
     length: usize = 0,
-    /// The answer from `exists`; false for every other operation.
+    /// The answer from a yes-or-no operation, whether a document was found, or
+    /// whether `value` is known; false otherwise.
     present: bool = false,
+    /// The number `inferise_storage_available_space` answered, meaningful only
+    /// when `present` is true; zero for every other operation.
+    ///
+    /// Its own field rather than `length`, which is a `size_t` and would truncate
+    /// a volume's free bytes on a 32-bit target.
+    value: u64 = 0,
 };
 
 /// Invoked exactly once per submitted operation, on whichever thread ran it.
 pub const Completion = *const fn (context: ?*anyopaque, result: *const Result) callconv(.c) void;
 
-/// Per-call overrides carrying the Swift façades' per-instance configuration.
+/// The configuration one call runs under, carrying the Swift façades' per-instance
+/// settings.
 ///
 /// This is how `StorageContainerService(applicationSupport:)` and
 /// `StorageBundleService(bundle:)` reach the backends without a process-global
 /// setter: the values travel with the call, so two service instances configured
-/// differently cannot interfere.
+/// differently cannot interfere. **A call's options describe it in full**: a field
+/// left null — or the whole struct — takes the process default from
+/// `inferise_storage_init`, so one call's override never leaks into the next.
 pub const Options = extern struct {
-    /// Overrides the resolved container directory for `container://`, in full.
+    /// Replaces the resolved container directory for `container://`, in full.
     container_root: ?[*:0]const u8 = null,
-    /// Overrides the default bundle for `bundle://`.
+    /// Replaces the default bundle for `bundle://`.
     bundle_path: ?[*:0]const u8 = null,
-    /// How long one `http://` or `https://` request may take, in milliseconds.
+    /// How long one `http://` or `https://` request may take, in milliseconds,
+    /// when `has_timeout_ms` is set; zero then means no bound.
     ///
-    /// Zero means no bound, which needs no companion `has_` flag — the same
-    /// reasoning as `Range`'s saturating length. **Per request, not per session**:
-    /// a session is several calls across this surface, each its own submission, so
-    /// an `open` and a `save` under a five-second timeout get five seconds each
-    /// rather than five between them.
-    ///
+    /// **Per request, not per session**: a session is several calls across this
+    /// surface, each its own submission, so an `open` and a `save` under a
+    /// five-second timeout get five seconds each rather than five between them.
     /// Ignored by every other scheme, which has no request to bound.
     timeout_ms: u64 = 0,
+    /// Whether `timeout_ms` says anything for this call, rather than leaving the
+    /// process default. Read only per call: `inferise_storage_init` takes
+    /// `timeout_ms` as the default either way.
+    has_timeout_ms: bool = false,
+    /// Confines `file://` beneath this directory: every address resolves under it,
+    /// and one that climbs out — by `..` or through a link — is `invalidUrl`.
+    file_root: ?[*:0]const u8 = null,
+    /// The most bytes an `http://` or `https://` response body may decode to, when
+    /// `has_max_body_bytes` is set; zero then means no cap. Counted after
+    /// decompression, so it bounds a compressed body's expansion too. A body past it
+    /// is `permanent`.
+    max_body_bytes: u64 = 0,
+    /// Whether `max_body_bytes` says anything for this call, rather than leaving the
+    /// process default. Read only per call, as `has_timeout_ms` is.
+    has_max_body_bytes: bool = false,
 };
 
 /// A node's attributes, flattened for C.
@@ -159,9 +184,13 @@ const Runtime = struct {
     /// Owned copies of the process-wide defaults, if any were supplied.
     container_root: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
+    file_root: ?[]const u8 = null,
     /// The process-wide request timeout for the network schemes, in milliseconds.
     /// Zero means no bound, which is also the default.
     timeout_ms: u64 = 0,
+    /// The process-wide cap on a decoded `http://` body, in bytes. Zero means no cap,
+    /// which is also the default.
+    max_body_bytes: u64 = 0,
 
     /// The `Io` every operation and every node handle runs on.
     ///
@@ -207,7 +236,10 @@ const Runtime = struct {
             created.container_root = try dupeOptional(allocation, config.container_root);
             errdefer if (created.container_root) |root| allocation.free(root);
             created.bundle_path = try dupeOptional(allocation, config.bundle_path);
+            errdefer if (created.bundle_path) |path| allocation.free(path);
+            created.file_root = try dupeOptional(allocation, config.file_root);
             created.timeout_ms = config.timeout_ms;
+            created.max_body_bytes = config.max_body_bytes;
         }
         return created;
     }
@@ -289,6 +321,13 @@ var runtime_guard: std.atomic.Value(bool) = .init(false);
 /// window.
 var runtime_users: std.atomic.Value(usize) = .init(0);
 
+/// Whether this thread is inside a caller's callback — a completion or a chunk.
+///
+/// `inferise_storage_deinit` waits for every operation in flight, and the one whose
+/// callback is running is among them: called from there it would wait for itself
+/// forever. This is how it notices and refuses instead.
+threadlocal var in_callback: bool = false;
+
 /// Takes the runtime guard.
 ///
 /// A spin lock rather than a mutex field: it is held for a pointer read and
@@ -357,6 +396,10 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
 ///
 /// The worker pool is deliberately left running — see `Runtime.threaded`.
 export fn inferise_storage_deinit() void {
+    if (in_callback) {
+        log.warn("{s}:{d} :: inferise_storage_deinit called from a callback; refused, since it would wait for that callback's own operation", .{ @src().file, @src().line });
+        return;
+    }
     lockRuntime();
     const current = runtime orelse {
         unlockRuntime();
@@ -375,6 +418,7 @@ export fn inferise_storage_deinit() void {
     current.node_async.deinit();
     if (current.container_root) |root| allocator.free(root);
     if (current.bundle_path) |path| allocator.free(path);
+    if (current.file_root) |root| allocator.free(root);
     allocator.destroy(current);
 }
 
@@ -388,12 +432,13 @@ export fn inferise_storage_version() [*:0]const u8 {
     return mod.Version.c_string.ptr;
 }
 
-/// Releases bytes handed out by a `read` completion.
+/// Releases bytes a completion handed out.
 ///
 /// The only correct way to release them: they come from the library's allocator
-/// rather than the host's, so `free` on the C side is undefined. Every read
-/// completion hands out a buffer the caller then owns, and nothing else does.
-/// Accepts null, and is independent of the library's initialisation state.
+/// rather than the host's, so `free` on the C side is undefined. Every completion
+/// whose result carries non-null `bytes` hands over a buffer the caller then owns —
+/// `read`, the JSON loads, `move`, `resolve` and `list` among them. Accepts null, and
+/// is independent of the library's initialisation state.
 ///
 /// - `bytes`: The buffer a completion handed out, or null to do nothing.
 /// - `length`: How many bytes it holds.
@@ -422,8 +467,11 @@ export fn inferise_storage_set_log_callback(callback: ?mod.LogCallback) void {
 /// delivered is unaffected.
 ///
 /// - `level`: The lowest severity that is still delivered.
-export fn inferise_storage_set_log_level(level: mod.LogLevel) void {
-    mod.Logger.setLevel(level);
+export fn inferise_storage_set_log_level(level: c_int) void {
+    // Taken as the raw integer: a C caller can pass any value, and an exhaustive
+    // Zig enum holding one it does not name is undefined behaviour.
+    const known = std.enums.fromInt(mod.LogLevel, level) orelse return;
+    mod.Logger.setLevel(known);
 }
 
 // -----------------------------------------------------------------------------
@@ -446,17 +494,11 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
     defer releaseRuntime();
     const text = url orelse return null;
 
-    const allocator = Runtime.allocator();
-    const node = allocator.create(mod.Node) catch return null;
     // The real process environment, read through a hand-declared libc block, so a
     // `~` address and `container://`'s derived directory resolve here exactly as
-    // they do for a Zig caller. An explicit root still overrides it, below.
-    node.* = mod.Node.init(allocator, Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch {
-        allocator.destroy(node);
-        return null;
-    };
-    adoptDefaults(current, node);
-    return node;
+    // they do for a Zig caller. An explicit root still overrides it.
+    const node = mod.Node.init(Runtime.allocator(), Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch return null;
+    return adoptHandle(current, node);
 }
 
 /// Addresses a filesystem path, handing back a `file://` node handle.
@@ -475,14 +517,8 @@ export fn inferise_storage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
     defer releaseRuntime();
     const text = path orelse return null;
 
-    const allocator = Runtime.allocator();
-    const node = allocator.create(mod.Node) catch return null;
-    node.* = mod.Node.initPath(allocator, Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch {
-        allocator.destroy(node);
-        return null;
-    };
-    adoptDefaults(current, node);
-    return node;
+    const node = mod.Node.initPath(Runtime.allocator(), Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch return null;
+    return adoptHandle(current, node);
 }
 
 /// Releases a node handle.
@@ -580,6 +616,37 @@ export fn inferise_storage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]co
     return text.ptr;
 }
 
+/// Reports the port the address named.
+///
+/// The caller's port, never a scheme default: `https://h/a` names none and
+/// `https://h:443/a` names 443, and the two are different addresses. Only the network
+/// schemes carry one.
+///
+/// - `handle`: The node whose port is wanted.
+/// - `port`: Set to the port when there is one; left alone otherwise.
+/// - Returns: Whether the address named a port.
+export fn inferise_storage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
+    const node = handle orelse return false;
+    const value = node.port() orelse return false;
+    if (port) |out| out.* = value;
+    return true;
+}
+
+/// Reports the query, without its leading `?`, exactly as it was written.
+///
+/// Never decoded: folding an escape would re-spell one parameter as two. The bytes
+/// are borrowed for the node's lifetime and are not NUL-terminated.
+///
+/// - `handle`: The node whose query is wanted.
+/// - `length`: Set to the query's byte count, or null when the caller does not want it.
+/// - Returns: The query bytes, or null when the address carries none.
+export fn inferise_storage_node_query(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+    const node = handle orelse return null;
+    const value = node.query() orelse return null;
+    if (length) |out| out.* = value.len;
+    return value.ptr;
+}
+
 /// Reports whether the address denotes a directory rather than an asset.
 ///
 /// Answered from the address alone — a trailing separator is the only marker — so no
@@ -646,6 +713,12 @@ export fn inferise_storage_node_hash(handle: ?*mod.Node) u64 {
 /// Independent of the library's initialisation state, like the other handle-free
 /// entry points.
 export fn inferise_storage_memory_reset() void {
+    // Before the first init there is no `Io` to take the store's lock through —
+    // and nothing the C surface could have stored to discard.
+    lockRuntime();
+    const started = Runtime.threaded_started;
+    unlockRuntime();
+    if (!started) return;
     mod.MemoryBackend.reset(Runtime.io());
 }
 
@@ -790,7 +863,10 @@ export fn inferise_storage_node_attributes(handle: ?*mod.Node, out: ?*Attributes
     }
     // Attribute strings are stored as slices; expose them only when they happen to
     // be NUL-terminable without copying, which the setters guarantee by allocating
-    // through the same allocator that owns the node.
+    // through the same allocator that owns the node. Read under the node's lock, so
+    // an operation populating them concurrently cannot be caught mid-swap.
+    node.attributes_lock.lockUncancelable(node.io);
+    defer node.attributes_lock.unlock(node.io);
     attributes.content_type = terminated(node.content_type);
     attributes.etag = terminated(node.etag);
     attributes.owner = terminated(node.owner);
@@ -841,14 +917,16 @@ export fn inferise_storage_read(handle: ?*mod.Node, request: ?*const ReadRequest
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
 export fn inferise_storage_open(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
-    const node = handle orelse return .invalidState;
-    // Recorded before submitting: the backend reads it off the node when the
-    // session commits.
-    if (parameters.content_type) |text| {
-        node.setContentType(std.mem.span(text)) catch return .outOfMemory;
-    }
-
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
+    // Recorded before submitting, since the backend reads it off the node when the
+    // session commits — but only once the call is certain to be submitted, so a
+    // refused call leaves the node as it found it.
+    if (parameters.content_type) |text| {
+        call.node.setContentType(std.mem.span(text)) catch |err| {
+            call.abandon();
+            return ErrorCode.from(err);
+        };
+    }
     call.submit(mod.Node.open, .{}, Bridge.empty);
     return .ok;
 }
@@ -1024,9 +1102,9 @@ export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, opt
         call.abandon();
         return .invalidState;
     };
-    // The same overrides govern the destination's backend too: one `Options`
+    // The same options govern the destination's backend too: one `Options`
     // describes the move, not the request that happens to be sent first.
-    applyOverrides(target, options) catch {
+    applyOptions(call.current, target, options) catch {
         call.abandon();
         return .outOfMemory;
     };
@@ -1112,6 +1190,42 @@ export fn inferise_storage_fetch_attributes(handle: ?*mod.Node, options: ?*const
     return .ok;
 }
 
+/// Lists the immediate children of the directory the node addresses, on the pool.
+///
+/// `inferise_storage_list_open` with the work off the caller's thread: the children
+/// arrive in the result's bytes as canonical addresses separated by `\n`, which no
+/// canonical address can hold, and are released with `inferise_storage_free`.
+///
+/// - `handle`: The directory whose children are listed.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_list(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(listAddresses, .{}, Bridge.bytes);
+    return .ok;
+}
+
+/// Reports the bytes free to this user on the volume holding the address.
+///
+/// `file://` and `container://` measure the filesystem on Darwin, using the nearest
+/// existing ancestor when the address does not exist yet, so a caller can ask
+/// before creating a directory; a path that exists but cannot be reached reports
+/// `permission`. Every other scheme, and every other platform, answers with
+/// `present` false, for unknown. The answer is in `value`.
+///
+/// - `handle`: The node the operation runs against.
+/// - `options`: Per-call overrides, or null for the process defaults.
+/// - `context`: The caller's opaque context, passed back untouched.
+/// - `completion`: Invoked exactly once when the operation finishes.
+/// - Returns: `ok` once the operation is submitted, or the code for why it was not.
+export fn inferise_storage_available_space(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+    const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
+    call.submit(mod.Node.availableSpace, .{}, Bridge.quantity);
+    return .ok;
+}
+
 /// Streams a read into the caller's chunk callback.
 ///
 /// Unlike `read`, the asset is never held whole. The transfer runs against one
@@ -1132,6 +1246,10 @@ export fn inferise_storage_stream(handle: ?*mod.Node, request: ?*const ReadReque
     const sink = chunk orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
 
+    if (!call.context.bufferChunks()) {
+        call.abandon();
+        return .outOfMemory;
+    }
     call.context.chunk = sink;
     call.submit(mod.Node.streamTo, .{ &call.context.writer, parameters.range() }, Bridge.empty);
     return .ok;
@@ -1218,19 +1336,7 @@ export fn inferise_storage_set_permissions(handle: ?*mod.Node, mode: u32, option
 /// - `out`: Where the open walk is written; the caller must close it.
 /// - Returns: `ok`, or the code for why the walk could not be opened.
 export fn inferise_storage_enumerate_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
-    const node = handle orelse return .invalidState;
-    if (acquireRuntime() == null) return .invalidState;
-    defer releaseRuntime();
-    const out_iterator = out orelse return .invalidState;
-
-    const allocator = Runtime.allocator();
-    const iterator = allocator.create(mod.NodeIterator) catch return .outOfMemory;
-    iterator.* = openWalk(node, options) catch |err| {
-        allocator.destroy(iterator);
-        return ErrorCode.from(err);
-    };
-    out_iterator.* = iterator;
-    return .ok;
+    return openIterator(handle, options, out, mod.Node.enumerate);
 }
 
 /// Opens a listing of the immediate children of the directory the node addresses.
@@ -1250,19 +1356,7 @@ export fn inferise_storage_enumerate_open(handle: ?*mod.Node, options: ?*const O
 /// - `out`: Where the open listing is written; the caller must close it.
 /// - Returns: `ok`, or the code for why the listing could not be opened.
 export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
-    const node = handle orelse return .invalidState;
-    if (acquireRuntime() == null) return .invalidState;
-    defer releaseRuntime();
-    const out_iterator = out orelse return .invalidState;
-
-    const allocator = Runtime.allocator();
-    const iterator = allocator.create(mod.NodeIterator) catch return .outOfMemory;
-    iterator.* = openListing(node, options) catch |err| {
-        allocator.destroy(iterator);
-        return ErrorCode.from(err);
-    };
-    out_iterator.* = iterator;
-    return .ok;
+    return openIterator(handle, options, out, mod.Node.list);
 }
 
 /// Opens the file behind the address as a raw handle, which the caller then owns.
@@ -1283,14 +1377,17 @@ export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Option
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `out`: Where the handle is written; untouched on failure.
 /// - Returns: `ok`, or the code for why the file could not be opened.
-export fn inferise_storage_open_file(handle: ?*mod.Node, mode: OpenMode, create: bool, truncate: bool, options: ?*const Options, out: ?*FileHandle) ErrorCode {
+export fn inferise_storage_open_file(handle: ?*mod.Node, mode: c_int, create: bool, truncate: bool, options: ?*const Options, out: ?*FileHandle) ErrorCode {
     const node = handle orelse return .invalidState;
-    if (acquireRuntime() == null) return .invalidState;
+    const current = acquireRuntime() orelse return .invalidState;
     defer releaseRuntime();
     const out_handle = out orelse return .invalidState;
+    // Taken as the raw integer and checked: a value the enum does not name would be
+    // undefined behaviour the moment it became one.
+    const known = std.enums.fromInt(OpenMode, mode) orelse return .invalidState;
 
-    applyOverrides(node, options) catch |err| return ErrorCode.from(err);
-    const file = node.openFile(.{ .mode = mode.mode(), .create = create, .truncate = truncate }) catch |err| return ErrorCode.from(err);
+    applyOptions(current, node, options) catch |err| return ErrorCode.from(err);
+    const file = node.openFile(.{ .mode = known.mode(), .create = create, .truncate = truncate }) catch |err| return ErrorCode.from(err);
     out_handle.* = file.handle;
     return .ok;
 }
@@ -1422,10 +1519,9 @@ const Call = struct {
 
     /// Submits `method` against this call's node, and lets go of the runtime.
     ///
-    /// Per-call overrides are written onto the node's own backend by `begin`, not
+    /// The call's options are written onto the node's own backend by `begin`, not
     /// routed to a separate instance: a node owns its backend, so there is nothing
-    /// shared for two calls to race over, and an override that persists is what lets
-    /// a session span several calls.
+    /// shared between nodes for two calls to race over.
     ///
     /// - `operation`: The library function to invoke, taking the node first.
     /// - `extra`: Arguments beyond the node.
@@ -1462,10 +1558,10 @@ const Call = struct {
 /// The first thing every asynchronous entry point does, and the thing that takes the
 /// runtime: exactly one of `submit` or `abandon` must be reached on every path out of
 /// that entry point, or the runtime is never handed back and
-/// `inferise_storage_deinit` cannot drain. Per-call overrides are written onto the
-/// node's own backend here rather than routed to a separate instance, so they persist
-/// for a session spanning several calls. Nothing has been submitted when it fails, so
-/// no completion will fire and the caller learns the outcome from the return value.
+/// `inferise_storage_deinit` cannot drain. The call's options are written onto the
+/// node's own backend here, every field stated, so no earlier call's override
+/// survives into this one. Nothing has been submitted when it fails, so no completion
+/// will fire and the caller learns the outcome from the return value.
 ///
 /// - `handle`: The caller's node handle.
 /// - `user`: The caller's opaque context.
@@ -1479,7 +1575,7 @@ fn begin(handle: ?*mod.Node, user: ?*anyopaque, completion: ?Completion, options
     errdefer releaseRuntime();
     const node = handle orelse return BeginError.Uninitialised;
     const callback = completion orelse return BeginError.Uninitialised;
-    applyOverrides(node, options) catch return BeginError.NoMemory;
+    applyOptions(current, node, options) catch return BeginError.NoMemory;
     const context = CallContext.create(callback, user, options) orelse return BeginError.NoMemory;
     return .{ .current = current, .node = node, .context = context };
 }
@@ -1511,55 +1607,74 @@ fn beginCode(err: BeginError) ErrorCode {
     };
 }
 
-/// Writes the process-wide defaults onto a new node's own backend.
+/// Builds a node handle on the runtime's allocator, `Io` and environment.
 ///
-/// - `current`: The runtime's defaults.
-/// - `node`: The node just made.
-fn adoptDefaults(current: *const Runtime, node: *mod.Node) void {
-    // The node owns its backend, so a process-wide default is written onto that
-    // backend rather than onto anything shared — two handles cannot interfere.
+/// The shared tail of the two constructors, which differ only in how the address
+/// is read.
+///
+/// - `current`: The runtime whose defaults the node adopts.
+/// - `node`: The node to place on the heap, owned by the handle on success.
+/// - Returns: The handle, or null when it could not be made.
+fn adoptHandle(current: *const Runtime, node: mod.Node) ?*mod.Node {
+    const allocator = Runtime.allocator();
+    var built = node;
+    const handle = allocator.create(mod.Node) catch {
+        built.deinit();
+        return null;
+    };
+    handle.* = built;
+    applyOptions(current, handle, null) catch {
+        handle.deinit();
+        allocator.destroy(handle);
+        return null;
+    };
+    return handle;
+}
+
+/// Writes one call's configuration onto the node's own backend, every field stated.
+///
+/// A field the call leaves null — or the whole struct — takes the process default,
+/// so a configured call's override is gone again by the next call that does not
+/// repeat it: options describe the call, not the node. Copied rather than borrowed,
+/// for two reasons: the caller's strings need only survive submission, and a handle
+/// outlives `inferise_storage_deinit`, which frees the runtime's own. A session is
+/// unaffected by a later call changing them, since it fixed its destination at
+/// `open`.
+///
+/// Safe because the backend belongs to this node alone, and the setters swap under
+/// a lock while readers take copies — an earlier call on this node may still be
+/// resolving through the value being replaced. Overlapping calls with different
+/// options on one node each run under whichever was written last; that is the
+/// caller's ordering to choose, as for two `write(2)`s.
+///
+/// - `current`: The runtime whose defaults fill what the call leaves unset.
+/// - `node`: The node whose backend is configured.
+/// - `options`: The call's options, or null for the process defaults throughout.
+fn applyOptions(current: *const Runtime, node: *mod.Node, options: ?*const Options) mod.StorageError!void {
+    const config: Options = if (options) |given| given.* else .{};
+    const io = Runtime.io();
     switch (node.backend) {
-        .container => |*container| {
-            if (current.container_root) |root| container.root = root;
-        },
-        .bundle => |*bundle| {
-            if (current.bundle_path) |path| bundle.default_bundle_path = path;
-        },
+        .file => |*file| try file.setRoot(io, spanOptional(config.file_root) orelse current.file_root),
+        .container => |*container| try container.setRoot(io, spanOptional(config.container_root) orelse current.container_root),
+        .bundle => |*bundle| try bundle.setDefaultBundlePath(io, spanOptional(config.bundle_path) orelse current.bundle_path),
+        // A flag rather than zero for "unset", because zero is a real value here —
+        // it means "no bound" — and a struct carrying only a root must not clear a
+        // process default by saying nothing.
         .http, .https => |*http| {
-            http.timeout_ms = current.timeout_ms;
+            http.timeout_ms = if (config.has_timeout_ms) config.timeout_ms else current.timeout_ms;
+            http.max_body_bytes = if (config.has_max_body_bytes) config.max_body_bytes else current.max_body_bytes;
         },
-        else => {},
+        .memory => {},
     }
 }
 
-/// Writes this call's overrides onto the node's own backend.
+/// Borrows an optional C string as a slice.
 ///
-/// Safe because the backend belongs to this node alone: two calls carrying
-/// different roots touch different backends and cannot interfere. The values are
-/// copied, so they outlive the call — which a session needs, spanning as it does an
-/// `open`, several appends, and a `save`.
-///
-/// - `node`: The node whose backend is configured.
-/// - `options`: Per-call overrides, or null to leave the backend as it is.
-fn applyOverrides(node: *mod.Node, options: ?*const Options) mod.StorageError!void {
-    const config = options orelse return;
-    const backend = &node.backend;
-    switch (backend.*) {
-        .container => |*container| {
-            if (config.container_root) |root| try container.setRoot(std.mem.span(root));
-        },
-        .bundle => |*bundle| {
-            if (config.bundle_path) |path| try bundle.setDefaultBundlePath(std.mem.span(path));
-        },
-        // Unconditional, unlike the two above: zero is a real value here — it means
-        // "no bound" — so there is no spelling of "leave it alone" to check for.
-        // A supplied options struct therefore describes the call in full, and one
-        // carrying no timeout clears any process-wide default for that call.
-        .http, .https => |*http| {
-            http.timeout_ms = config.timeout_ms;
-        },
-        else => {},
-    }
+/// - `text`: The C string, or null.
+/// - Returns: The text without its terminator, or null.
+fn spanOptional(text: ?[*:0]const u8) ?[]const u8 {
+    const value = text orelse return null;
+    return std.mem.span(value);
 }
 
 /// Carries the C callback and the caller's context through a Zig completion.
@@ -1575,8 +1690,11 @@ const CallContext = struct {
     user: ?*anyopaque,
     /// Where streamed chunks go, when this call is a stream.
     chunk: ?Chunk = null,
-    /// Buffer backing `writer`.
-    writer_buffer: [ChunkSink.buffer_size]u8,
+    /// Buffer backing `writer`, allocated only for a stream.
+    ///
+    /// Not inline: every call carries a context, and a 64 KiB one is past the
+    /// allocator's largest size class, so each `exists` cost a `mmap` and `munmap`.
+    writer_buffer: ?[]u8 = null,
     /// The sink handed to the byte layer for a streamed read.
     writer: std.Io.Writer,
     /// Owned copy of the caller's write payload.
@@ -1609,18 +1727,24 @@ const CallContext = struct {
             .allocator = allocator,
             .completion = completion,
             .user = user,
-            // SAFETY: scratch the sink fills before anything reads it.
-            .writer_buffer = undefined,
-            // SAFETY: rebound on the next line, which is the first point at which
-            // the buffer it must borrow has a stable address.
-            .writer = undefined,
+            // Unbuffered until `bufferChunks`: only a stream writes through it.
+            .writer = .{ .vtable = &ChunkSink.vtable, .buffer = &.{} },
         };
-        context.writer = .{ .vtable = &ChunkSink.vtable, .buffer = &context.writer_buffer };
 
         // Overrides are not held here: `begin` writes them onto the node's own
         // backend, which is what lets them outlive a single call.
         _ = options;
         return context;
+    }
+
+    /// Gives a stream's sink a buffer, so small writes coalesce into fewer chunks.
+    ///
+    /// - Returns: Whether the buffer could be allocated.
+    fn bufferChunks(self: *Self) bool {
+        const buffer = self.allocator.alloc(u8, ChunkSink.buffer_size) catch return false;
+        self.writer_buffer = buffer;
+        self.writer.buffer = buffer;
+        return true;
     }
 
     /// Takes an owned copy of the caller's write payload.
@@ -1658,6 +1782,7 @@ const CallContext = struct {
         const allocator = self.allocator;
         if (self.payload) |bytes| allocator.free(bytes);
         if (self.key) |text| allocator.free(text);
+        if (self.writer_buffer) |buffer| allocator.free(buffer);
         allocator.destroy(self);
     }
 
@@ -1671,6 +1796,8 @@ const CallContext = struct {
         const completion = self.completion;
         const user = self.user;
         self.release();
+        in_callback = true;
+        defer in_callback = false;
         completion(user, payload);
     }
 
@@ -1710,6 +1837,8 @@ const ChunkSink = struct {
     fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const context: *CallContext = @fieldParentPtr("writer", writer);
         const sink = context.chunk orelse return error.WriteFailed;
+        in_callback = true;
+        defer in_callback = false;
 
         // Buffered bytes come first, then each slice in order.
         if (writer.end > 0) {
@@ -1843,35 +1972,71 @@ const Bridge = struct {
         } else |err| payload.code = ErrorCode.from(err);
         CallContext.unwrap(context).finish(&payload);
     }
+
+    /// Completes an operation that answered with a number, or with "unknown".
+    ///
+    /// Carries the number in `value` and whether there is one in `present`, so an
+    /// unknown answer is never mistaken for zero.
+    ///
+    /// - `context`: The caller's opaque context, passed back untouched.
+    /// - `result`: The operation's outcome.
+    fn quantity(context: ?*anyopaque, result: mod.StorageError!?u64) void {
+        var payload: Result = .{ .code = .ok };
+        if (result) |answer| {
+            if (answer) |value| {
+                payload.value = value;
+                payload.present = true;
+            }
+        } else |err| payload.code = ErrorCode.from(err);
+        CallContext.unwrap(context).finish(&payload);
+    }
 };
 
-/// Opens a walk, honouring any per-call override.
+/// Opens a walk or a listing, honouring the call's options, and hands it to C.
 ///
-/// Split from the exported entry point so the failure paths can release the
-/// runtime exactly once, which an `errdefer` in a function returning a plain code
-/// could not do.
+/// The whole of `inferise_storage_enumerate_open` and `inferise_storage_list_open`,
+/// which differ only in which of the node's two iterators they open.
 ///
-/// - `node`: The directory whose contents are walked.
-/// - `options`: Per-call overrides, or null for the process defaults.
-/// - Returns: An open walk; the caller must close it.
-fn openWalk(node: *mod.Node, options: ?*const Options) mod.StorageError!mod.NodeIterator {
+/// - `handle`: The directory to iterate.
+/// - `options`: The call's options, or null for the process defaults.
+/// - `out`: Where the open iterator is written; untouched on failure.
+/// - `operation`: `Node.enumerate` or `Node.list`.
+/// - Returns: `ok`, or the code for why it could not be opened.
+fn openIterator(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator, comptime operation: fn (*mod.Node) mod.StorageError!mod.NodeIterator) ErrorCode {
+    const node = handle orelse return .invalidState;
+    const current = acquireRuntime() orelse return .invalidState;
+    defer releaseRuntime();
+    const out_iterator = out orelse return .invalidState;
+
     // Written onto the node's own backend, exactly as `begin` does for the
-    // submitted operations — there is no shared state left to avoid touching.
-    try applyOverrides(node, options);
-    return node.enumerate();
+    // submitted operations.
+    applyOptions(current, node, options) catch |err| return ErrorCode.from(err);
+    const allocator = Runtime.allocator();
+    const iterator = allocator.create(mod.NodeIterator) catch return .outOfMemory;
+    iterator.* = operation(node) catch |err| {
+        allocator.destroy(iterator);
+        return ErrorCode.from(err);
+    };
+    out_iterator.* = iterator;
+    return .ok;
 }
 
-/// Opens a listing, honouring any per-call override.
-///
-/// The listing counterpart of `openWalk`, split out for the same reason: the
-/// failure paths must release the runtime exactly once.
+/// Collects one level of a listing as newline-separated canonical addresses.
 ///
 /// - `node`: The directory whose children are listed.
-/// - `options`: Per-call overrides, or null for the process defaults.
-/// - Returns: An open listing; the caller must close it.
-fn openListing(node: *mod.Node, options: ?*const Options) mod.StorageError!mod.NodeIterator {
-    try applyOverrides(node, options);
-    return node.list();
+/// - Returns: The addresses, owned by the caller and drawn from the node's allocator.
+fn listAddresses(node: *mod.Node) mod.StorageError![]u8 {
+    var listing = try node.list();
+    defer listing.close();
+    var text: std.Io.Writer.Allocating = .init(node.allocator);
+    errdefer text.deinit();
+    var first = true;
+    while (try listing.next()) |url| {
+        if (!first) text.writer.writeByte('\n') catch return mod.StorageError.OutOfMemory;
+        text.writer.writeAll(url) catch return mod.StorageError.OutOfMemory;
+        first = false;
+    }
+    return text.toOwnedSlice() catch mod.StorageError.OutOfMemory;
 }
 
 /// Copies an optional C string.

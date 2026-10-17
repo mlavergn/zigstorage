@@ -40,6 +40,25 @@ pub const Scratch = struct {
         return std.Io.Dir.path.join(std.testing.allocator, &.{ self.base, name });
     }
 
+    /// Spells a `file://` address beneath the directory.
+    ///
+    /// The directory's path is escaped as `Node.initPath` escapes one; `rest` is
+    /// appended as it stands, so it is URL text and an escape in it stays one. Empty
+    /// `rest` names the directory itself, without a trailing slash.
+    ///
+    /// - `rest`: The URL path beneath the directory, or empty.
+    /// - Returns: The address, owned by the testing allocator.
+    pub fn url(self: *const Self, rest: []const u8) ![]u8 {
+        var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        errdefer text.deinit();
+        try mod.NodeUrl.writeFileUrl(&text.writer, self.base, false);
+        if (rest.len > 0) {
+            try text.writer.writeByte('/');
+            try text.writer.writeAll(rest);
+        }
+        return text.toOwnedSlice();
+    }
+
     /// Addresses a name in the directory as a file node.
     ///
     /// - `name`: The name, which may name a path beneath the directory.

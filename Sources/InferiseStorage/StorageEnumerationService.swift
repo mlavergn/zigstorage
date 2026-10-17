@@ -5,7 +5,9 @@ import Foundation
 ///
 /// The iterator is closed on normal termination **and** on cancellation — a
 /// disk-backed walk holds an open directory handle, so abandoning the stream
-/// without closing would leak it.
+/// without closing would leak it. Each step of a disk walk reads a directory on
+/// the task's thread, which is the cooperative pool: the walk is pulled one entry
+/// at a time, so there is no completion to hand it off to.
 enum StorageEnumerationService {
     /// Assets yielded per page.
     private static let pageSize: Int = 128
@@ -42,8 +44,13 @@ enum StorageEnumerationService {
                     }
                     guard let bytes, length > 0 else { break }
 
-                    let text: String = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
-                    guard let url = URL(string: text) else { continue }
+                    // An address the core produced and Foundation cannot read is the same
+                    // failure `list` reports, not something to skip in silence.
+                    let text: String = StorageTextService.copy(bytes, length: length)
+                    guard let url = URL(string: text) else {
+                        continuation.finish(throwing: StorageError.invalidURL)
+                        return
+                    }
                     do {
                         try page.append(StorageNode(url))
                     } catch {
@@ -64,33 +71,23 @@ enum StorageEnumerationService {
 
     /// Lists the immediate children of `node`, directories included.
     ///
-    /// The core collects one level when the listing opens, so reading it back does
-    /// no further I/O and the whole of it is returned at once. The listing is closed
-    /// on every path out, including a child whose address cannot be rebuilt.
+    /// Collected on the core's pool rather than the caller's thread, so a large
+    /// directory never blocks the cooperative pool or the main actor while it is
+    /// read. The addresses arrive together and are rebuilt into nodes here.
     /// - Parameters:
     ///   - node: The directory whose children are listed.
     ///   - options: Per-call configuration.
     /// - Returns: A node for each child, in no guaranteed order.
-    static func list(_ node: StorageNode, options: StorageOptionsModel) throws(StorageError) -> [StorageNode] {
-        var iterator: OpaquePointer?
-        let opened: inferise_storage_error = options.withCOptions { optionsPointer in
-            inferise_storage_list_open(node.handle, optionsPointer, &iterator)
+    static func list(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> [StorageNode] {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_list(node.handle, optionsPointer, context, completion)
+            }
         }
-        guard opened == INFERISE_STORAGE_OK, let iterator else {
-            throw StorageError.from(opened)
-        }
-        defer { inferise_storage_enumerate_close(iterator) }
-
+        guard let data = outcome.data, !data.isEmpty else { return [] }
         var children: [StorageNode] = []
-        while true {
-            var bytes: UnsafePointer<UInt8>?
-            var length: Int = 0
-            let code: inferise_storage_error = inferise_storage_enumerate_next(iterator, &bytes, &length)
-            guard code == INFERISE_STORAGE_OK else { throw StorageError.from(code) }
-            guard let bytes, length > 0 else { break }
-
-            let text: String = String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
-            guard let url = URL(string: text) else { throw StorageError.invalidURL }
+        for line: Data.SubSequence in data.split(separator: UInt8(ascii: "\n")) {
+            guard let text = String(bytes: line, encoding: .utf8), let url = URL(string: text) else { throw StorageError.invalidURL }
             try children.append(StorageNode(url))
         }
         return children

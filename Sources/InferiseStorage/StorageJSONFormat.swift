@@ -26,12 +26,13 @@ public enum StorageJSONFormat {
     /// - Parameters:
     ///   - type: The type to decode into.
     ///   - from: The asset to decode.
+    ///   - service: The service whose configuration the call carries, or nil for the defaults.
     /// - Returns: The decoded value, or nil when absent or undecodable.
-    public static func load<T: Decodable>(_ type: T.Type, from node: StorageNode) async -> T? {
+    public static func load<T: Decodable>(_ type: T.Type, from node: StorageNode, using service: (any StorageServiceProtocol)? = nil) async -> T? {
         do {
             // Absent, unreadable, and malformed all arrive as no data: the core
             // draws that line so both layers cannot draw it differently.
-            guard let data: Data = try await StorageOperationService.jsonLoad(node, options: .none) else { return nil }
+            guard let data: Data = try await StorageOperationService.jsonLoad(node, options: service?.options ?? .none) else { return nil }
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
             jsonLog.debug("load \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")
@@ -51,14 +52,15 @@ public enum StorageJSONFormat {
     /// - Parameters:
     ///   - value: The value to encode.
     ///   - to: The asset to write.
+    ///   - service: The service whose configuration the call carries, or nil for the defaults.
     /// - Returns: Whether the write landed.
     @discardableResult
-    public static func save<T: Encodable>(_ value: T, to node: StorageNode) async -> Bool {
+    public static func save<T: Encodable>(_ value: T, to node: StorageNode, using service: (any StorageServiceProtocol)? = nil) async -> Bool {
         do {
             // Plain encoder: the core re-serialises what it is given, so formatting
             // is decided in exactly one place rather than agreed in two.
             let data: Data = try JSONEncoder().encode(value)
-            return try await StorageOperationService.jsonSave(node, data: data, options: .none)
+            return try await StorageOperationService.jsonSave(node, data: data, options: service?.options ?? .none)
         } catch {
             jsonLog.debug("save \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")
             return false
@@ -73,10 +75,11 @@ public enum StorageJSONFormat {
     ///   - type: The type to decode into.
     ///   - forKey: The top-level key to read.
     ///   - from: The asset to read the key from.
+    ///   - service: The service whose configuration the call carries, or nil for the defaults.
     /// - Returns: The decoded value, or nil when the asset or key is absent.
-    public static func loadKey<T: Decodable>(_ type: T.Type, forKey key: String, from node: StorageNode) async -> T? {
+    public static func loadKey<T: Decodable>(_ type: T.Type, forKey key: String, from node: StorageNode, using service: (any StorageServiceProtocol)? = nil) async -> T? {
         do {
-            guard let data: Data = try await StorageOperationService.jsonGetKey(node, key: key, options: .none) else { return nil }
+            guard let data: Data = try await StorageOperationService.jsonGetKey(node, key: key, options: service?.options ?? .none) else { return nil }
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
             jsonLog.debug("loadKey \(key, privacy: .public) in \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")
@@ -98,12 +101,13 @@ public enum StorageJSONFormat {
     ///   - value: The value to encode.
     ///   - forKey: The top-level key to set.
     ///   - in: The asset to update.
+    ///   - service: The service whose configuration the call carries, or nil for the defaults.
     /// - Returns: Whether the write landed.
     @discardableResult
-    public static func updateKey<T: Encodable>(_ value: T, forKey key: String, in node: StorageNode) async -> Bool {
+    public static func updateKey<T: Encodable>(_ value: T, forKey key: String, in node: StorageNode, using service: (any StorageServiceProtocol)? = nil) async -> Bool {
         do {
             let data: Data = try JSONEncoder().encode(value)
-            return try await StorageOperationService.jsonSetKey(node, key: key, data: data, options: .none)
+            return try await StorageOperationService.jsonSetKey(node, key: key, data: data, options: service?.options ?? .none)
         } catch {
             jsonLog.debug("updateKey \(key, privacy: .public) in \(node.path, privacy: .public): \(String(describing: error), privacy: .public)")
             return false

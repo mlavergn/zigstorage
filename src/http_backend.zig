@@ -115,6 +115,14 @@ const HttpDate = struct {
     }
 };
 
+/// What one request came back with: an answer, or a redirect to follow.
+const Hop = union(enum) {
+    /// The exchange is over.
+    done: Exchange,
+    /// The `Location` to follow, copied out of the response before it was released.
+    redirect: []const u8,
+};
+
 /// What one HTTP exchange reports back to the operation that ran it.
 ///
 /// Deliberately scalars only. Every header value borrows from the response head,
@@ -172,6 +180,9 @@ const RequestSpec = struct {
     /// Whether to send the node's content type.
     send_content_type: bool = false,
 
+    /// A content type to send in place of the node's, borrowed for the request.
+    content_type: ?[]const u8 = null,
+
     /// Whether to copy the response headers onto the node.
     apply_attributes: bool = false,
 
@@ -180,14 +191,39 @@ const RequestSpec = struct {
     /// every other backend and has to stay one here.
     empty_when_unsatisfiable: bool = false,
 
+    /// The most bytes the response body may decode to; zero means no cap. Copied
+    /// from the backend by `exchange`, so the static request path can see it.
+    max_body_bytes: u64 = 0,
+
     /// What a deadline expiring during this request reports.
     ///
     /// Defaults to the retryable answer, which is right for a read and for a
-    /// session commit — a commit replaces, so repeating it is safe. An
-    /// out-of-session mutation sets `NotDurable` instead: whether the server
+    /// session commit — a commit replaces, so repeating it is safe. Every
+    /// out-of-session mutation sets `NotDurable` instead — `write`, `append`,
+    /// `truncate`, `remove`, and both halves of `move` — because whether the server
     /// applied it before the deadline is unknowable from here, and retrying an
     /// `append` that already landed would append twice.
     on_timeout: mod.StorageError = mod.StorageError.Transient,
+};
+
+/// One process-wide client, for one `Io`.
+///
+/// Kept per `Io` rather than once per process: a client does every connection's I/O
+/// and its certificate rescans through the `Io` it was built with, so one shared
+/// client ran every later caller's requests through whichever `Io` came first — the
+/// wrong one for a caller with its own, and a dangling one once that `Io` was gone.
+const SharedClient = struct {
+    /// The `Io` the client was built with, compared by identity.
+    io: std.Io,
+    /// The client itself, at a stable address: the connection pool holds intrusive
+    /// lists into it, so it must never move once a connection has been made.
+    client: std.http.Client,
+    /// When the trust store was last checked for staleness, in whole seconds since
+    /// the epoch. A `u32` because 32-bit targets have no 64-bit atomic
+    /// read-modify-write; it lasts until 2106.
+    trust_checked: std.atomic.Value(u32),
+    /// The next client in the process-wide list.
+    next: ?*SharedClient,
 };
 
 /// The `http://` and `https://` backend: the byte API over HTTP verbs.
@@ -227,11 +263,14 @@ const RequestSpec = struct {
 /// to, `enumerate`, is `Unsupported` here anyway, so `isDirectory` is advisory on
 /// this backend and load-bearing on the others.
 ///
-/// **Reads follow up to three redirects; the mutations never do.** A request
-/// carrying a body is not repeatable, so a `PUT` or `DELETE` reaches the address
-/// it names or fails — which is what stops a write landing somewhere the caller
-/// did not choose. A redirected read keeps the node's address unchanged, so
-/// identity and content diverge for that call rather than the address drifting.
+/// **Reads follow up to three redirects; the mutations never do.** A `GET` or
+/// `HEAD` follows within `http`/`https`, and never from `https` down to `http`. A
+/// `PUT` or `DELETE` reaches the address it names or fails `Permanent` — which is
+/// what stops a write, or a deletion, landing somewhere the caller did not
+/// choose. The following is done here rather than by `std.http.Client`, which
+/// would follow a `DELETE` since it carries no body. A redirected read keeps the
+/// node's address unchanged, so identity and content diverge for that call rather
+/// than the address drifting.
 pub const HttpBackend = struct {
     const Self = @This();
 
@@ -244,11 +283,17 @@ pub const HttpBackend = struct {
     /// How much of a response body is held while streaming it onward.
     const transfer_buffer_size: usize = std.heap.page_size_min;
 
-    /// Room for the redirect chain `receiveHead` follows.
+    /// Room for one redirect's `Location`, and the resolution built beside it.
     ///
     /// RFC 9110 recommends servers accept at least 8000 bytes of request line, and
-    /// this holds the URIs of the hops taken rather than any body.
+    /// this holds a hop's address rather than any body.
     const redirect_buffer_size: usize = 8192;
+
+    /// How many redirects a read follows before it gives up.
+    ///
+    /// The bound `std.http.Client` applies by default, kept now that the following
+    /// is done here.
+    const max_redirects: u8 = 3;
 
     /// Where the shared client's own allocations are drawn from.
     ///
@@ -256,22 +301,26 @@ pub const HttpBackend = struct {
     /// construction, which `std.http.Client` requires of it.
     var client_allocator: std.mem.Allocator = std.heap.smp_allocator;
 
-    /// Guards the one-time construction of `client`.
+    /// Guards `clients`, the list of process-wide clients.
+    ///
+    /// Taken shared to find a client, which is every request after the first per
+    /// `Io`, and exclusively only to add one — an exclusive hold on every request was
+    /// a process-wide choke point.
     var client_lock: std.Io.RwLock = .init;
 
-    /// The shared client. Valid only once `client_started` is set.
-    ///
-    /// A `var` rather than an optional so its address is stable: the connection
-    /// pool holds intrusive lists, so a client that moved after its first
-    /// connection would leave them pointing at the old location.
-    // SAFETY: built by `sharedClient` before anything reads it, under
-    // `client_lock`, and `client_started` is what records that it has been. It
-    // cannot be initialised here because it needs the `Io` at run time.
-    var client: std.http.Client = undefined;
+    /// Every client built so far, one per `Io`. Never torn down: `Client.deinit`
+    /// asserts no connection is in use, and a backend being released says nothing
+    /// about what other nodes are doing.
+    var clients: ?*SharedClient = null;
 
-    /// Whether `client` has been constructed. Read and written under
-    /// `client_lock`.
-    var client_started: bool = false;
+    /// How long the certificate store, and the time certificates are judged
+    /// against, may stand before they are refreshed, in seconds.
+    ///
+    /// `std.http.Client` scans the store once and records that moment as the time
+    /// every later certificate is checked against, for the client's whole life —
+    /// and these clients live as long as the process. Without a refresh a renewed
+    /// certificate is refused as not yet valid, and an expired one still accepted.
+    const trust_refresh_seconds: u32 = 60 * 60;
 
     /// The node's allocator — for results the caller frees, and nothing else.
     allocator: std.mem.Allocator,
@@ -293,6 +342,15 @@ pub const HttpBackend = struct {
     /// that accepts a connection and then stalls — the caller's choice to make,
     /// but a choice rather than an accident.
     timeout_ms: u64 = 0,
+
+    /// The most bytes a response body may decode to; `0` means no cap.
+    ///
+    /// Counted after decompression, so one bound covers a plain body and a
+    /// compressed one alike — a whole-body `GET` accepts `gzip`, at which a server
+    /// sending a megabyte can ask for a gigabyte. A body that exceeds it is
+    /// `Permanent`; what was streamed before the cap was reached has already gone to
+    /// the sink, and a `read` discards it.
+    max_body_bytes: u64 = 0,
 
     /// Creates a backend over the process-wide client.
     ///
@@ -344,7 +402,7 @@ pub const HttpBackend = struct {
         var collected: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer collected.deinit();
 
-        const result = try self.exchange(io, node, .{
+        _ = try self.exchange(io, node, .{
             .method = .GET,
             .range = range,
             // A range starting past the end is an empty read on every other
@@ -353,14 +411,8 @@ pub const HttpBackend = struct {
             .empty_when_unsatisfiable = true,
         }, &collected.writer);
 
-        // A server free to ignore `Range` answers `200` with everything; the
-        // contract is the caller's range regardless, so rebase here.
-        if (result.status == .ok and (range.offset > 0 or range.length != mod.Range.unlimited)) {
-            const whole = collected.toOwnedSlice() catch return mod.StorageError.OutOfMemory;
-            defer self.allocator.free(whole);
-            const bounds = range.clamp(whole.len);
-            return self.allocator.dupe(u8, whole[@intCast(bounds.start)..][0..@intCast(bounds.count)]);
-        }
+        // The range is already the caller's: a `200` that ignored it and a `206`
+        // longer than it are both cut to it as the body arrives.
         return collected.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 
@@ -370,9 +422,9 @@ pub const HttpBackend = struct {
     /// still be handed out — the transfer runs straight from the response body into
     /// the caller's writer.
     ///
-    /// Unlike `read`, a server that ignores `Range` cannot be corrected after the
-    /// fact: the bytes have already gone to the caller. A `200` answer to a ranged
-    /// stream therefore delivers the whole asset.
+    /// A server free to ignore `Range` answers `200` with everything, and the caller's
+    /// range is cut from it as it arrives — the bytes before the offset are read and
+    /// dropped, so such a server costs the transfer but never hands over more.
     ///
     /// Redirects are followed on the same terms as `read`, so the bytes may come
     /// from an address other than this node's while the node keeps its own.
@@ -495,12 +547,14 @@ pub const HttpBackend = struct {
     /// a piece at a time. Outside one the backend has to discover the end first —
     /// `append` carries no offset — so it asks with `HEAD` and then writes at the
     /// length that came back, which is two round trips and races any other writer.
+    /// A server that announces no length leaves no end to write at, which is
+    /// `Permanent`.
     ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The asset to extend.
     /// Appending nothing is a no-op: neither request is made, so it reports neither a
     /// missing asset nor a refusal.
     ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
         {
@@ -522,7 +576,9 @@ pub const HttpBackend = struct {
             log.debug("{s}:{d} :: append needs a content length [{s}]", .{
                 @src().file, @src().line, node.urlString(),
             });
-            return mod.StorageError.Unsupported;
+            // `Permanent`, as the Swift package has it: the server could append, it
+            // just did not say where the end is, and asking again will not tell it.
+            return mod.StorageError.Permanent;
         };
         _ = try self.exchange(io, node, .{
             .method = .PUT,
@@ -577,7 +633,7 @@ pub const HttpBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        _ = try self.exchange(io, node, .{ .method = .DELETE }, null);
+        _ = try self.exchange(io, node, .{ .method = .DELETE, .on_timeout = mod.StorageError.NotDurable }, null);
     }
 
     /// Moves the asset to `dest`, returning the address it landed at.
@@ -613,17 +669,24 @@ pub const HttpBackend = struct {
             return self.allocator.dupe(u8, node.urlString()) catch mod.StorageError.OutOfMemory;
         }
 
-        const body = try self.read(io, node, mod.Range.all);
-        defer self.allocator.free(body);
+        // Fetched with its attributes, so the type the source was stored under goes
+        // with it: inferring one from the destination's name re-typed `a.dat` stored
+        // as JSON into an octet stream the moment it moved.
+        var body: std.Io.Writer.Allocating = .init(self.allocator);
+        defer body.deinit();
+        _ = try self.exchange(io, node, .{ .method = .GET, .apply_attributes = true }, &body.writer);
+        const kind = try node.contentTypeCopy(self.allocator);
+        defer self.allocator.free(kind);
 
         _ = try self.exchange(io, dest, .{
             .method = .PUT,
-            .body = body,
-            .send_content_type = true,
+            .body = body.written(),
+            .content_type = kind,
+            .on_timeout = mod.StorageError.NotDurable,
         }, null);
 
         // Only after the destination holds the bytes.
-        _ = try self.exchange(io, node, .{ .method = .DELETE }, null);
+        _ = try self.exchange(io, node, .{ .method = .DELETE, .on_timeout = mod.StorageError.NotDurable }, null);
 
         return self.allocator.dupe(u8, dest.urlString()) catch mod.StorageError.OutOfMemory;
     }
@@ -642,14 +705,15 @@ pub const HttpBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to commit.
     pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var committing: std.ArrayList(u8) = blk: {
-            try self.lockExclusive(io);
-            defer self.lock.unlock(io);
+        // Held across the commit, the one request a session sends: released before
+        // it, an `append` racing the commit saw no session, read the old length, and
+        // landed its `Content-Range` at a stale offset after the new body.
+        // Serialising the session is the semantics, as on the other backends.
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
 
-            const staged = self.staged orelse return;
-            self.staged = null;
-            break :blk staged;
-        };
+        var committing = self.staged orelse return;
+        self.staged = null;
         defer committing.deinit(self.allocator);
 
         _ = try self.exchange(io, node, .{
@@ -770,6 +834,19 @@ pub const HttpBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
+    /// Reports no available space: http:// has no volume to measure.
+    ///
+    /// A server reports no free space through any standard verb, so the answer is
+    /// unknown rather than refused.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: Null, always, for unknown.
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+        _ = .{ self, io, node };
+        return null;
+    }
+
     /// Refuses to list a remote endpoint, for the reason `enumerate` does.
     ///
     /// There is no standard listing verb, and one level of a listing is still a
@@ -793,8 +870,17 @@ pub const HttpBackend = struct {
     /// - `status`: The status the server answered with.
     /// - Returns: The error the status maps to, or null when it is a success.
     pub fn mapStatus(status: std.http.Status) ?mod.StorageError {
+        // Any 2xx, as the Swift package and HTTP itself have it: a proxy's `203` or a
+        // server's `207` is still the request having worked.
+        return if (status.class() == .success) null else Self.mapFailure(status);
+    }
+
+    /// Maps a status that is not a success onto the storage error set.
+    ///
+    /// - `status`: A status outside 2xx.
+    /// - Returns: The error it maps to.
+    fn mapFailure(status: std.http.Status) mod.StorageError {
         return switch (status) {
-            .ok, .created, .accepted, .no_content, .partial_content => null,
             .not_found, .gone => mod.StorageError.NotFound,
             .unauthorized, .forbidden => mod.StorageError.Permission,
             // "Not implemented" is wholesale equivalent to unsupported. "Method not
@@ -808,24 +894,101 @@ pub const HttpBackend = struct {
         };
     }
 
-    /// Hands back the process-wide client, building it on first use.
+    /// Hands back the process-wide client for `io`, building it on first use.
     ///
     /// Process-wide because a connection pool and a certificate bundle that did not
-    /// outlive one request would be neither. Never torn down: `Client.deinit`
-    /// asserts no connection is in use, and a backend being released says nothing
-    /// about what other nodes are doing.
+    /// outlive one request would be neither; one per `Io` because a client runs all
+    /// its I/O through the one it was built with.
     ///
     /// - `io`: I/O implementation the client runs under.
-    /// - Returns: The shared client.
+    /// - Returns: The client for `io`.
     fn sharedClient(io: std.Io) mod.StorageError!*std.http.Client {
-        Self.client_lock.lock(io) catch return mod.StorageError.Cancelled;
-        defer Self.client_lock.unlock(io);
+        // Read before the lock is taken: the clock is reached through `Io`, and a
+        // lock is never held across an `Io` operation.
+        const now = Self.epochSeconds(std.Io.Clock.real.now(io));
+        const entry = found: {
+            {
+                Self.client_lock.lockShared(io) catch return mod.StorageError.Cancelled;
+                defer Self.client_lock.unlockShared(io);
+                if (Self.findClient(io)) |existing| break :found existing;
+            }
+            Self.client_lock.lock(io) catch return mod.StorageError.Cancelled;
+            defer Self.client_lock.unlock(io);
+            // Another caller may have added it between the two holds.
+            if (Self.findClient(io)) |existing| break :found existing;
+            const created = Self.client_allocator.create(SharedClient) catch return mod.StorageError.OutOfMemory;
+            created.* = .{
+                .io = io,
+                .client = .{ .allocator = Self.client_allocator, .io = io },
+                .trust_checked = .init(now),
+                .next = Self.clients,
+            };
+            Self.clients = created;
+            break :found created;
+        };
 
-        if (!Self.client_started) {
-            Self.client = .{ .allocator = Self.client_allocator, .io = io };
-            Self.client_started = true;
+        // Claimed with a compare-and-swap, so one caller refreshes and the rest go on.
+        const checked = entry.trust_checked.load(.monotonic);
+        if (now -% checked >= Self.trust_refresh_seconds) {
+            if (entry.trust_checked.cmpxchgStrong(checked, now, .monotonic, .monotonic) == null) {
+                Self.refreshTrust(io, &entry.client);
+            }
         }
-        return &Self.client;
+        return &entry.client;
+    }
+
+    /// Finds the client built for `io`. Must be called with `client_lock` held.
+    ///
+    /// - `io`: The `Io` to match, by identity.
+    /// - Returns: Its client, or null when none has been built.
+    fn findClient(io: std.Io) ?*SharedClient {
+        var cursor = Self.clients;
+        while (cursor) |entry| : (cursor = entry.next) {
+            if (entry.io.userdata == io.userdata and entry.io.vtable == io.vtable) return entry;
+        }
+        return null;
+    }
+
+    /// Reduces a timestamp to whole seconds since the epoch, saturating.
+    ///
+    /// - `timestamp`: The time to reduce.
+    /// - Returns: The seconds, clamped to what a `u32` holds.
+    fn epochSeconds(timestamp: std.Io.Timestamp) u32 {
+        const seconds = @divTrunc(timestamp.nanoseconds, std.time.ns_per_s);
+        return std.math.cast(u32, @max(seconds, 0)) orelse std.math.maxInt(u32);
+    }
+
+    /// Rescans the certificate store and moves the client's clock to now.
+    ///
+    /// Best effort: a failed scan keeps the store and the time it had. Does
+    /// nothing before the client has made its own first scan, which it does on
+    /// its first `https://` request anyway. The client's time is replaced but
+    /// never cleared — `std.http.Client` reads it unlocked while connecting, and
+    /// would trip on a null.
+    ///
+    /// - `io`: I/O implementation the scan runs under.
+    /// - `shared`: The client whose store is refreshed.
+    fn refreshTrust(io: std.Io, shared: *std.http.Client) void {
+        if (comptime std.http.Client.disable_tls) return;
+        {
+            shared.ca_bundle_lock.lockShared(io) catch return;
+            defer shared.ca_bundle_lock.unlockShared(io);
+            if (shared.now == null) return;
+        }
+
+        var bundle: std.crypto.Certificate.Bundle = .empty;
+        defer bundle.deinit(shared.allocator);
+        const now = std.Io.Clock.real.now(io);
+        bundle.rescan(shared.allocator, io, now) catch |err| {
+            log.debug("{s}:{d} :: certificate rescan failed [{t}]", .{ @src().file, @src().line, err });
+            return;
+        };
+
+        shared.ca_bundle_lock.lock(io) catch return;
+        defer shared.ca_bundle_lock.unlock(io);
+        shared.now = now;
+        // The old store comes out here and is released by the `defer` above.
+        std.mem.swap(std.crypto.Certificate.Bundle, &shared.ca_bundle, &bundle);
     }
 
     /// Runs one request, bounded by the node's timeout when it has one.
@@ -842,10 +1005,12 @@ pub const HttpBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset the request addresses.
-    /// - `spec`: What to send and what to do with the answer.
+    /// - `request_spec`: What to send and what to do with the answer; the cap is filled in here.
     /// - `sink`: Where the response body is written, or null to discard it.
     /// - Returns: The status and content length the server answered with.
-    fn exchange(self: *Self, io: std.Io, node: *mod.Node, spec: RequestSpec, sink: ?*std.Io.Writer) mod.StorageError!Exchange {
+    fn exchange(self: *Self, io: std.Io, node: *mod.Node, request_spec: RequestSpec, sink: ?*std.Io.Writer) mod.StorageError!Exchange {
+        var spec = request_spec;
+        spec.max_body_bytes = self.max_body_bytes;
         if (self.timeout_ms == 0) return Self.transact(io, node, spec, sink);
 
         var event: std.Io.Event = .unset;
@@ -857,10 +1022,17 @@ pub const HttpBackend = struct {
             return mod.StorageError.Transient;
         };
 
-        event.waitTimeout(io, .{ .duration = .{
-            .raw = .fromMilliseconds(@intCast(self.timeout_ms)),
-            .clock = .real,
-        } }) catch |err| switch (err) {
+        // Saturated rather than cast: a C caller spelling "effectively forever" as
+        // `UINT64_MAX` must get a very long bound, not a panic.
+        const bound = std.math.cast(i64, self.timeout_ms) orelse std.math.maxInt(i64);
+        event.waitTimeout(io, .{
+            .duration = .{
+                .raw = .fromMilliseconds(bound),
+                // Monotonic: a wall clock stepped by NTP or by hand would stretch the
+                // bound or cut it short.
+                .clock = .awake,
+            },
+        }) catch |err| switch (err) {
             error.Timeout => {
                 // The result is whatever the request had managed by the time it
                 // was interrupted, and the caller is getting the deadline error
@@ -895,12 +1067,14 @@ pub const HttpBackend = struct {
         return Self.transact(io, node, spec, sink);
     }
 
-    /// Sends one request and reads its answer.
+    /// Sends one request, following a read's redirects, and reads its answer.
     ///
-    /// The whole of the network path, in one frame deliberately: `Response` points
-    /// back at its `Request`, and the header slices point into a buffer the request
-    /// owns, so neither can outlive this call. Anything the caller needs from a
-    /// header is therefore copied onto the node here, while it is still valid.
+    /// Redirects are followed here rather than by `std.http.Client`, which would
+    /// follow them for every bodiless method — a `DELETE` among them — and would
+    /// let an `https://` read fall back to plain `http://`. A `GET` or `HEAD`
+    /// follows up to `max_redirects` hops, within the two network schemes and never
+    /// from `https` down to `http`; every other method reports a redirect as the
+    /// failure it is for a mutation, `Permanent`.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset the request addresses.
@@ -909,7 +1083,7 @@ pub const HttpBackend = struct {
     /// - Returns: The status and content length the server answered with.
     fn transact(io: std.Io, node: *mod.Node, spec: RequestSpec, sink: ?*std.Io.Writer) mod.StorageError!Exchange {
         const shared = try Self.sharedClient(io);
-        const uri = std.Uri.parse(node.urlString()) catch |err| {
+        var uri = std.Uri.parse(node.urlString()) catch |err| {
             log.debug("{s}:{d} :: canonical address is not a uri [{s}] [{t}]", .{
                 @src().file, @src().line, node.urlString(), err,
             });
@@ -934,32 +1108,130 @@ pub const HttpBackend = struct {
         if (spec.write_offset) |offset| {
             const body_len = if (spec.body) |bytes| bytes.len else 0;
             // `bytes <first>-<last>/*`: the total is unknown to us and the server
-            // is the one that knows it, which is what `*` says.
+            // is the one that knows it, which is what `*` says. An empty body has
+            // no last byte, and an offset that leaves no room for this one has no
+            // spelling either — both are refused rather than wrapped.
+            const last = if (body_len == 0) null else std.math.add(u64, offset, body_len - 1) catch null;
+            const end = last orelse {
+                log.debug("{s}:{d} :: no content range for {d} bytes at {d}", .{ @src().file, @src().line, body_len, offset });
+                return mod.StorageError.Permanent;
+            };
             const value = std.fmt.bufPrint(&content_range_buffer, "bytes {d}-{d}/*", .{
-                offset, offset + body_len - 1,
+                offset, end,
             }) catch return mod.StorageError.Permanent;
             headers[header_count] = .{ .name = "Content-Range", .value = value };
             header_count += 1;
         }
 
-        // Only a whole body may travel compressed, and it is decoded on arrival. A
-        // range or a size is of the asset's own bytes, and a server asked for one
-        // of an encoding would answer about the encoding instead.
-        const compressible = spec.method == .GET and sink != null and !ranged;
+        // Copied for the request's life rather than borrowed: another operation on
+        // this node may replace the type while this one is still sending it.
+        const copied: ?[]u8 = if (spec.content_type == null and spec.send_content_type) try node.contentTypeCopy(node.allocator) else null;
+        defer if (copied) |text| node.allocator.free(text);
+        const content_type: ?[]const u8 = spec.content_type orelse copied;
 
         // Reset before anything is sent, so a request that fails before a body
         // arrives never leaves the previous transfer's counts on show.
         if (sink != null) if (node.progress) |progress| progress.begin(null);
 
+        const follows = spec.method == .GET or spec.method == .HEAD;
+        // Each hop's address is re-spelled into its own allocation: a resolved
+        // location can keep slices of the address it was resolved against, so no
+        // buffer may be reused while a later hop still points into it.
+        var hop_text: ?[]u8 = null;
+        defer if (hop_text) |text| node.allocator.free(text);
+        // SAFETY: each hop's `Location` is copied in before anything reads it.
+        var location_buffer: [Self.redirect_buffer_size]u8 = undefined;
+
+        var hops: u8 = 0;
+        while (true) : (hops += 1) {
+            const outcome = try Self.attempt(shared, node, spec, sink, uri, headers[0..header_count], content_type, ranged, follows, &location_buffer);
+            const location = switch (outcome) {
+                .done => |answer| return answer,
+                .redirect => |text| text,
+            };
+            if (hops == Self.max_redirects) {
+                log.debug("{s}:{d} :: more than {d} redirects [{s}]", .{ @src().file, @src().line, Self.max_redirects, node.urlString() });
+                return mod.StorageError.Permanent;
+            }
+
+            var unused: []u8 = &location_buffer;
+            const next = uri.resolveInPlace(location.len, &unused) catch |err| {
+                log.debug("{s}:{d} :: unusable redirect [{t}]", .{ @src().file, @src().line, err });
+                return mod.StorageError.Permanent;
+            };
+            const from = mod.Scheme.parse(uri.scheme);
+            const to = mod.Scheme.parse(next.scheme);
+            if (to != .http and to != .https) {
+                log.debug("{s}:{d} :: redirect leaves the network schemes [{s}]", .{ @src().file, @src().line, next.scheme });
+                return mod.StorageError.Permanent;
+            }
+            // A read the caller addressed over TLS is never quietly fetched in the
+            // clear: the node keeps its `https` address, so the bytes would pass
+            // for authenticated when they were not.
+            if (from == .https and to == .http) {
+                log.debug("{s}:{d} :: refusing a redirect from https to http [{s}]", .{ @src().file, @src().line, node.urlString() });
+                return mod.StorageError.Permanent;
+            }
+
+            // Userinfo and a fragment are left out: neither is ever sent, and a
+            // credential named by a server's `Location` is not one the caller gave.
+            const respelled = std.fmt.allocPrint(node.allocator, "{f}", .{next.fmt(.{
+                .scheme = true,
+                .authority = true,
+                .path = true,
+                .query = true,
+            })}) catch return mod.StorageError.OutOfMemory;
+            if (hop_text) |previous| node.allocator.free(previous);
+            hop_text = respelled;
+            uri = std.Uri.parse(respelled) catch return mod.StorageError.Permanent;
+        }
+    }
+
+    /// Sends one request and reads its answer, or hands back where it redirects.
+    ///
+    /// The whole of one exchange, in one frame deliberately: `Response` points back
+    /// at its `Request`, and the header slices point into a buffer the request
+    /// owns, so neither can outlive this call. Anything the caller needs from a
+    /// header is therefore copied onto the node here, while it is still valid — and
+    /// a redirect's `Location` into `location_buffer`.
+    ///
+    /// - `shared`: The process-wide client.
+    /// - `node`: The asset the request addresses.
+    /// - `spec`: What to send and what to do with the answer.
+    /// - `sink`: Where the response body is written, or null to discard it.
+    /// - `uri`: The address this hop is sent to.
+    /// - `headers`: The `Range` or `Content-Range` to send, if any.
+    /// - `content_type`: The content type to send, or null to send none.
+    /// - `ranged`: Whether a `Range` is among `headers`.
+    /// - `follows`: Whether a redirect is followed rather than refused.
+    /// - `location_buffer`: Where a redirect's `Location` is copied.
+    /// - Returns: The answer, or the location to follow.
+    fn attempt(
+        shared: *std.http.Client,
+        node: *mod.Node,
+        spec: RequestSpec,
+        sink: ?*std.Io.Writer,
+        uri: std.Uri,
+        headers: []const std.http.Header,
+        content_type: ?[]const u8,
+        ranged: bool,
+        follows: bool,
+        location_buffer: []u8,
+    ) mod.StorageError!Hop {
+        // Only a whole body may travel compressed, and it is decoded on arrival. A
+        // range or a size is of the asset's own bytes, and a server asked for one
+        // of an encoding would answer about the encoding instead.
+        const compressible = spec.method == .GET and sink != null and !ranged;
+
         var request = shared.request(spec.method, uri, .{
-            .extra_headers = headers[0..header_count],
+            .extra_headers = headers,
             .headers = .{
-                .content_type = if (spec.send_content_type)
-                    .{ .override = node.effectiveContentType() }
-                else
-                    .default,
+                .content_type = if (content_type) |text| .{ .override = text } else .default,
                 .accept_encoding = if (compressible) .default else .{ .override = "identity" },
             },
+            // Every redirect comes back here, to be followed by `transact` or
+            // refused — never followed by the client on a method's behalf.
+            .redirect_behavior = .unhandled,
         }) catch |err| return Self.mapTransport(err);
         defer request.deinit();
         if (!compressible) {
@@ -978,12 +1250,23 @@ pub const HttpBackend = struct {
             request.sendBodiless() catch |err| return Self.mapTransport(err);
         }
 
-        var redirect_buffer: [Self.redirect_buffer_size]u8 = undefined;
-        var response = request.receiveHead(&redirect_buffer) catch |err| return Self.mapTransport(err);
+        var response = request.receiveHead(&.{}) catch |err| return Self.mapTransport(err);
 
         const status = response.head.status;
+        if (follows and Self.isFollowedRedirect(status)) {
+            const location = response.head.location orelse {
+                log.debug("{s}:{d} :: redirect without a location [{s}]", .{ @src().file, @src().line, node.urlString() });
+                return mod.StorageError.Permanent;
+            };
+            if (location.len > location_buffer.len) {
+                log.debug("{s}:{d} :: redirect location too long [{d}]", .{ @src().file, @src().line, location.len });
+                return mod.StorageError.Permanent;
+            }
+            @memcpy(location_buffer[0..location.len], location);
+            return .{ .redirect = location_buffer[0..location.len] };
+        }
         if (spec.empty_when_unsatisfiable and status == .range_not_satisfiable) {
-            return .{ .status = status, .content_length = 0 };
+            return .{ .done = .{ .status = status, .content_length = 0 } };
         }
         if (Self.mapStatus(status)) |err| {
             log.debug("{s}:{d} :: {s} {s} answered {d}", .{
@@ -1001,6 +1284,13 @@ pub const HttpBackend = struct {
         const encoded = response.head.content_encoding != .identity;
 
         if (sink) |writer| {
+            // A body announcing more than the cap is refused before a byte of it is
+            // read; a compressed one only says how long the encoding is, so it is
+            // counted as it decodes instead.
+            if (spec.max_body_bytes > 0 and !encoded) if (content_length) |announced| if (announced > spec.max_body_bytes) {
+                log.debug("{s}:{d} :: body of {d} bytes exceeds the cap of {d}", .{ @src().file, @src().line, announced, spec.max_body_bytes });
+                return mod.StorageError.Permanent;
+            };
             // Only what `accept_encoding` offered gets past `receiveHead`, so the
             // encoding is one `std.http.Decompress` can take.
             const encoding = response.head.content_encoding;
@@ -1024,17 +1314,95 @@ pub const HttpBackend = struct {
             // SAFETY: initialised by `init` before anything reads it.
             var decompress: std.http.Decompress = undefined;
             const reader = decompress.init(arriving, window, encoding);
-            _ = reader.streamRemaining(writer) catch |err| {
+            // A `200` to a ranged request ignored the range, and a `206` may send more
+            // than it was asked for; either way the caller's range is cut from the
+            // body as it arrives, so the sink never holds more than it asked for.
+            const wanted: ?mod.Range = if (ranged) spec.range else null;
+            const skip: u64 = if (wanted) |range| (if (status == .ok) range.offset else 0) else 0;
+            const limit: ?u64 = if (wanted) |range| (if (range.length == mod.Range.unlimited) null else range.length) else null;
+            Self.streamBody(reader, writer, spec.max_body_bytes, skip, limit) catch |err| {
                 log.debug("{s}:{d} :: response body failed [{t}]", .{ @src().file, @src().line, err });
                 // A failed sink is the caller's writer refusing, which a retry cannot
-                // fix and which every other backend reports as `Permanent`.
+                // fix and which every other backend reports as `Permanent`; so is a
+                // body past the cap, which the same server will send again.
                 return switch (err) {
-                    error.WriteFailed => mod.StorageError.Permanent,
-                    error.ReadFailed => mod.StorageError.Transient,
+                    error.WriteFailed, error.BodyTooLarge => mod.StorageError.Permanent,
+                    // A failure of the connection is worth retrying; one the
+                    // connection did not report is the decoder refusing a corrupt
+                    // body, which the same server will send again.
+                    error.ReadFailed => if (response.bodyErr() != null) mod.StorageError.Transient else mod.StorageError.Permanent,
                 };
             };
+        } else if (spec.body != null) {
+            // The client closes a connection whose request carried a body unless
+            // the response was read to its end, so every `PUT` would otherwise pay
+            // for a fresh connection — and a TLS handshake — on the next request.
+            // The body is the server's commentary on a success; a failure to drain
+            // it costs only the connection.
+            var drained = response.reader(&.{});
+            _ = drained.discardRemaining() catch |err| {
+                log.debug("{s}:{d} :: response body not drained [{t}]", .{ @src().file, @src().line, err });
+            };
         }
-        return .{ .status = status, .content_length = if (encoded) null else content_length };
+        return .{ .done = .{ .status = status, .content_length = if (encoded) null else content_length } };
+    }
+
+    /// Streams a decoded body into `writer`: `skip` bytes dropped, then at most
+    /// `limit` delivered, failing once more than `cap` would be.
+    ///
+    /// The range is a silent stop — the rest of the body is simply not read, which
+    /// costs the connection rather than the caller — while the cap is a failure:
+    /// exactly `cap` bytes are allowed, and one more is `BodyTooLarge`, found by
+    /// peeking so nothing past it is buffered for the sink.
+    ///
+    /// - `reader`: The decoded body.
+    /// - `writer`: Where it goes.
+    /// - `cap`: The most bytes allowed; zero means no cap.
+    /// - `skip`: Bytes to drop first, for a server that ignored the range's offset.
+    /// - `limit`: The most bytes to deliver, or null for the rest of the body.
+    fn streamBody(reader: *std.Io.Reader, writer: *std.Io.Writer, cap: u64, skip: u64, limit: ?u64) (error{ ReadFailed, WriteFailed, BodyTooLarge })!void {
+        var to_skip = skip;
+        while (to_skip > 0) {
+            to_skip -= reader.discard(.limited64(to_skip)) catch |err| switch (err) {
+                error.EndOfStream => return,
+                error.ReadFailed => return error.ReadFailed,
+            };
+        }
+
+        const capped: ?u64 = if (cap > 0) cap else null;
+        const stop: ?u64 = if (limit) |wanted| (if (capped) |most| @min(wanted, most) else wanted) else capped;
+        var remaining = stop orelse {
+            _ = try reader.streamRemaining(writer);
+            return;
+        };
+        while (remaining > 0) {
+            remaining -= reader.stream(writer, .limited64(remaining)) catch |err| switch (err) {
+                error.EndOfStream => return,
+                error.ReadFailed, error.WriteFailed => |failure| return failure,
+            };
+        }
+        // Stopped by the range rather than the cap: what follows is not wanted.
+        if (limit) |wanted| if (capped == null or wanted <= capped.?) return;
+        _ = reader.peekByte() catch |err| switch (err) {
+            error.EndOfStream => return,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        return error.BodyTooLarge;
+    }
+
+    /// Reports whether a status is a redirect a read follows.
+    ///
+    /// The five that name a new location for the same request; `304` is a cache
+    /// answer to a conditional request, which nothing here sends, and `300` offers
+    /// a choice rather than making one.
+    ///
+    /// - `status`: The status the server answered with.
+    /// - Returns: Whether it is followed.
+    fn isFollowedRedirect(status: std.http.Status) bool {
+        return switch (status) {
+            .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => true,
+            else => false,
+        };
     }
 
     /// Copies the attributes a response carries onto the node.
@@ -1046,7 +1414,9 @@ pub const HttpBackend = struct {
     /// - `node`: The asset whose attributes are filled in.
     /// - `response`: The response to read them from.
     fn applyAttributes(node: *mod.Node, response: *std.http.Client.Response) mod.StorageError!void {
-        node.size = response.head.content_length;
+        // A compressed body's length is the encoding's, not the asset's — which is the
+        // size every other operation reports — so it is left unknown instead.
+        node.size = if (response.head.content_encoding == .identity) response.head.content_length else null;
         // No HTTP header carries a creation time, so it stays unset — the same
         // divergence `file://` already documents.
         node.created = null;
@@ -2011,4 +2381,230 @@ test "http treats a trailing slash as an ordinary address" {
     const stored = try node.read(.all);
     defer allocator.free(stored);
     try std.testing.expectEqualStrings("an index page", stored);
+}
+
+test "http never follows a redirect for a deletion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // A `DELETE` carries no body, so the client would have followed it to the next
+    // hop and deleted whatever the server pointed at.
+    var node = try fixture.node("control/hops/1");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Permanent, node.remove());
+
+    const seen = try fixture.journal();
+    defer allocator.free(seen);
+    try std.testing.expect(std.mem.find(u8, seen, "/control/hops/0") == null);
+}
+
+test "http follows a redirect for a head request as a read does" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/hops/2");
+    defer node.deinit();
+    // `read` arrives; `exists` must agree rather than report the redirect itself.
+    try std.testing.expect(try node.exists());
+}
+
+test "http refuses a redirect out of the network schemes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/elsewhere");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Permanent, node.read(.all));
+}
+
+test "http hands back no more than the range asked for, whatever the server sends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/oversize");
+    defer node.deinit();
+    const bytes = try node.read(.{ .offset = 0, .length = 64 });
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 64), bytes.len);
+}
+
+test "http refuses a partial write whose last byte has no offset" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("store/edge.bin");
+    defer node.deinit();
+    // `offset + len - 1` past `u64`: refused before anything is sent, not wrapped
+    // or trapped.
+    try std.testing.expectError(mod.StorageError.Permanent, node.write("xy", std.math.maxInt(u64), 2));
+}
+
+test "http takes the largest timeout as a bound rather than a fault" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/hops/0");
+    defer node.deinit();
+    node.backend.http.timeout_ms = std.math.maxInt(u64);
+    const bytes = try node.read(.all);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("arrived", bytes);
+}
+
+test "http refuses a body past its cap, however it is framed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // Exactly the cap is allowed: "arrived" is seven bytes.
+    var plain = try fixture.node("control/hops/0");
+    defer plain.deinit();
+    plain.backend.http.max_body_bytes = 7;
+    const exact = try plain.read(.all);
+    defer allocator.free(exact);
+    try std.testing.expectEqualStrings("arrived", exact);
+
+    // One past it is refused — from the announced length, before reading.
+    plain.backend.http.max_body_bytes = 6;
+    try std.testing.expectError(mod.StorageError.Permanent, plain.read(.all));
+
+    // A body with no length is counted as it arrives.
+    var chunked = try fixture.node("control/chunked");
+    defer chunked.deinit();
+    chunked.backend.http.max_body_bytes = 5;
+    try std.testing.expectError(mod.StorageError.Permanent, chunked.read(.all));
+
+    // A compressed one is counted as it decodes, which is what bounds its expansion.
+    var compressed = try fixture.node("control/gzip");
+    defer compressed.deinit();
+    compressed.backend.http.max_body_bytes = 4;
+    try std.testing.expectError(mod.StorageError.Permanent, compressed.read(.all));
+    compressed.backend.http.max_body_bytes = 64;
+    const decoded = try compressed.read(.all);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualStrings("as stored", decoded);
+}
+
+test "http keeps the source's content type across a move" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var source = try fixture.node("store/typed.dat");
+    defer source.deinit();
+    try source.setContentType("application/json");
+    try source.open();
+    try source.append("{}");
+    try source.save();
+
+    // Inferred from its name, the destination would be an octet stream.
+    var dest = try fixture.node("store/moved.dat");
+    defer dest.deinit();
+    var landed = try source.moveTo(&dest);
+    defer landed.deinit();
+    try landed.fetchAttributes();
+    try std.testing.expectEqualStrings("application/json", landed.content_type.?);
+}
+
+test "http counts every 2xx as success" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    for ([_][]const u8{ "control/status/203", "control/status/207" }) |path| {
+        var node = try fixture.node(path);
+        defer node.deinit();
+        try std.testing.expect(try node.exists());
+    }
+}
+
+test "http streams only the range asked for when the server ignores it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // The fixture answers `200` with "0123456789" however the range was asked.
+    var node = try fixture.node("control/ignore");
+    defer node.deinit();
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+    try node.streamTo(&sink.writer, .{ .offset = 2, .length = 3 });
+    try std.testing.expectEqualStrings("234", sink.written());
+
+    var oversize = try fixture.node("control/oversize");
+    defer oversize.deinit();
+    var bounded: std.Io.Writer.Allocating = .init(allocator);
+    defer bounded.deinit();
+    try oversize.streamTo(&bounded.writer, .{ .offset = 0, .length = 16 });
+    try std.testing.expectEqual(@as(usize, 16), bounded.written().len);
+}
+
+test "http keeps one client per io and reuses it" {
+    const first = try HttpBackend.sharedClient(std.testing.io);
+    const again = try HttpBackend.sharedClient(std.testing.io);
+    try std.testing.expectEqual(first, again);
+}
+
+test "http reports an append the server cannot place as permanent" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    // Chunked, so a `HEAD` announces no length and there is no end to append at.
+    var node = try fixture.node("control/chunked");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Permanent, node.append("more"));
+}
+
+test "http reports a body it cannot decode as permanent, not retryable" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/corrupt");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Permanent, node.read(.all));
+}
+
+test "http reports a deletion cut off by its deadline as of unknown effect" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("control/stall/1000");
+    defer node.deinit();
+    node.backend.http.timeout_ms = 50;
+    try std.testing.expectError(mod.StorageError.NotDurable, node.remove());
 }

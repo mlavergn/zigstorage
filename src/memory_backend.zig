@@ -173,7 +173,7 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to replace.
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         try Self.lockExclusive(io);
         defer Self.lock.unlock(io);
@@ -226,7 +226,7 @@ pub const MemoryBackend = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         try Self.lockShared(io);
         defer Self.lock.unlockShared(io);
@@ -238,29 +238,23 @@ pub const MemoryBackend = struct {
         return self.allocator.dupe(u8, entry.data.items[start..][0..count]);
     }
 
-    /// Writes up to `range` bytes into `sink`, without materialising a copy.
+    /// Writes up to `range` bytes into `sink`, from a snapshot taken under the lock.
     ///
-    /// Runs under the read lock for the whole transfer, so unlike the disk
-    /// backend nothing can change the asset underneath it.
+    /// The bytes are copied out under the read lock and written after it is
+    /// released, so the transfer still sees the asset from before a commit or after
+    /// it and never a mix. Writing under the lock instead deadlocked a `memory://`
+    /// sink — a `NodeWriter` appending to another node wants the store's write
+    /// lock, which waits on this very reader — and stalled every writer in the
+    /// process behind a slow one. The cost is one copy of the range.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to stream.
     /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
     pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
-        // The receiver is the dispatch shape every backend shares, not state this
-        // operation needs: the assets it reads are static.
-        _ = self;
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
-
-        try Self.lockShared(io);
-        defer Self.lock.unlockShared(io);
-
-        const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
-        const clamped = range.clamp(entry.data.items.len);
-        const start: usize = @intCast(clamped.start);
-        const count: usize = @intCast(clamped.count);
-        sink.writeAll(entry.data.items[start..][0..count]) catch |err| {
+        const snapshot = try self.read(io, node, range);
+        defer self.allocator.free(snapshot);
+        sink.writeAll(snapshot) catch |err| {
             log.debug("{s}:{d} :: stream failed [{t}]", .{ @src().file, @src().line, err });
             return mod.StorageError.Permanent;
         };
@@ -280,7 +274,7 @@ pub const MemoryBackend = struct {
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
     pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -289,13 +283,15 @@ pub const MemoryBackend = struct {
         defer Self.lock.unlock(io);
 
         if (self.staged) |*staged| {
-            const start: usize = @intCast(offset);
-            if (start > staged.items.len) {
+            // Compared before it is narrowed: on a 32-bit target an offset past
+            // 4 GiB does not fit a `usize`, and casting first trapped.
+            if (offset > staged.items.len) {
                 log.debug("{s}:{d} :: staged write offset {d} beyond end {d}", .{
-                    @src().file, @src().line, start, staged.items.len,
+                    @src().file, @src().line, offset, staged.items.len,
                 });
                 return mod.StorageError.Permanent;
             }
+            const start: usize = @intCast(offset);
             const count = mod.Range.cap(length, bytes.len);
             const end = start + count;
             if (end > staged.items.len) try staged.resize(Self.store_allocator, end);
@@ -304,21 +300,23 @@ pub const MemoryBackend = struct {
         }
 
         const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
-        const start: usize = @intCast(offset);
-        if (start > entry.data.items.len) {
+        if (offset > entry.data.items.len) {
             log.debug("{s}:{d} :: write offset {d} beyond end {d}", .{
-                @src().file, @src().line, start, entry.data.items.len,
+                @src().file, @src().line, offset, entry.data.items.len,
             });
             return mod.StorageError.Permanent;
         }
+        const start: usize = @intCast(offset);
 
+        const etag = try Self.newEtag(now);
+        errdefer Self.store_allocator.free(etag);
         const count = mod.Range.cap(length, bytes.len);
         const end = start + count;
         if (end > entry.data.items.len) {
             try entry.data.resize(Self.store_allocator, end);
         }
         @memcpy(entry.data.items[start..end], bytes[0..count]);
-        try Self.refresh(now, node, entry);
+        Self.stamp(now, node, entry, etag);
     }
 
     /// Appends to the end of an asset that must already exist.
@@ -330,7 +328,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -343,8 +341,10 @@ pub const MemoryBackend = struct {
         }
 
         const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
+        const etag = try Self.newEtag(now);
+        errdefer Self.store_allocator.free(etag);
         try entry.data.appendSlice(Self.store_allocator, bytes);
-        try Self.refresh(now, node, entry);
+        Self.stamp(now, node, entry, etag);
     }
 
     /// Shrinks an asset to at most `length` bytes.
@@ -359,7 +359,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -373,9 +373,10 @@ pub const MemoryBackend = struct {
         }
 
         const entry = Self.cache.getPtr(node.urlString()) orelse return mod.StorageError.NotFound;
+        const etag = try Self.newEtag(now);
         const target = mod.Range.cap(length, entry.data.items.len);
         entry.data.shrinkRetainingCapacity(target);
-        try Self.refresh(now, node, entry);
+        Self.stamp(now, node, entry, etag);
     }
 
     /// Commits a staged replacement, or does nothing when none is staged.
@@ -411,10 +412,13 @@ pub const MemoryBackend = struct {
         // would hold two of them at once. An existing entry is refilled rather than
         // re-inserted: `put` would replace the value and strand the old key.
         if (Self.cache.getPtr(node.urlString())) |existing| {
+            // Before the swap, so a failure leaves the previous contents standing.
+            const etag = try Self.newEtag(now);
             existing.data.deinit(Self.store_allocator);
             existing.data = staged;
             staged = .empty;
-            return Self.refresh(now, node, existing);
+            Self.stamp(now, node, existing, etag);
+            return;
         }
         const owned = staged;
         staged = .empty;
@@ -446,7 +450,13 @@ pub const MemoryBackend = struct {
             var entries = Self.cache.iterator();
             while (entries.next()) |entry| {
                 if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
-                try urls.append(self.allocator, try self.allocator.dupe(u8, entry.key_ptr.*));
+                // Owned before it is appended, so a failed append cannot strand it
+                // outside the list the `errdefer` above releases.
+                const url = try self.allocator.dupe(u8, entry.key_ptr.*);
+                urls.append(self.allocator, url) catch |err| {
+                    self.allocator.free(url);
+                    return err;
+                };
             }
         }
 
@@ -491,7 +501,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         _ = self;
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
 
         try Self.lockExclusive(io);
         defer Self.lock.unlock(io);
@@ -527,6 +537,11 @@ pub const MemoryBackend = struct {
     /// - Returns: The canonical address the asset landed at, owned by the caller.
     pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
         if (dest.scheme() != .memory) return mod.StorageError.InvalidUrl;
+        // The root names every asset under its host; moving it is moving the store.
+        if (node.path().len == 0) {
+            log.debug("{s}:{d} :: refusing to move the root [{s}]", .{ @src().file, @src().line, node.urlString() });
+            return mod.StorageError.InvalidUrl;
+        }
 
         // Read before the lock. The clock dispatches through the `Io` vtable like
         // every other operation, and nothing here may hold the lock across one.
@@ -546,7 +561,7 @@ pub const MemoryBackend = struct {
         // Ordered so the scan only follows a miss: an asset stored at the exact key
         // wins, which is a state a filesystem could not have produced but this store
         // can.
-        const source_is_directory = node.isDirectory() or blk: {
+        const source_is_directory = Self.namesDirectory(node) or blk: {
             if (Self.cache.contains(node.urlString())) break :blk false;
             const prefix = try self.directoryPrefix(node);
             defer self.allocator.free(prefix);
@@ -561,10 +576,12 @@ pub const MemoryBackend = struct {
             self.allocator.dupe(u8, dest.urlString()) catch return mod.StorageError.OutOfMemory;
         errdefer self.allocator.free(target_url);
 
+        const dest_path = try Self.scopedPath(self.allocator, dest);
+        defer self.allocator.free(dest_path);
         const target_path = if (nests)
-            try self.childPath(dest.path(), name, source_is_directory)
+            try self.childPath(dest_path, name, source_is_directory)
         else
-            self.allocator.dupe(u8, dest.path()) catch return mod.StorageError.OutOfMemory;
+            self.allocator.dupe(u8, dest_path) catch return mod.StorageError.OutOfMemory;
         defer self.allocator.free(target_path);
 
         // Moving onto the asset it already names does nothing, which is what
@@ -578,11 +595,28 @@ pub const MemoryBackend = struct {
         // directory address — `isDirectory` true, so every byte operation on it
         // refused — leaving it written and unreachable. A directory source is the
         // other half of `mv`'s rule and renames onto that name instead.
-        if (dest.isDirectory() and !nests and !source_is_directory) {
+        if (Self.namesDirectory(dest) and !nests and !source_is_directory) {
             log.debug("{s}:{d} :: destination directory absent [{s}]", .{
                 @src().file, @src().line, dest.urlString(),
             });
             return mod.StorageError.NotFound;
+        }
+
+        if (source_is_directory) {
+            // `mv dir file` is `ENOTDIR`: a directory cannot replace an asset, and
+            // here it would sit beside it, both answering at one address.
+            if (!nests and Self.cache.contains(dest.urlString())) {
+                log.debug("{s}:{d} :: a directory cannot replace an asset [{s}]", .{ @src().file, @src().line, dest.urlString() });
+                return mod.StorageError.NotADirectory;
+            }
+            // Nor can it move inside itself, which `rename(2)` refuses with `EINVAL`:
+            // the rewrite would chase its own tail through the keys it is moving.
+            const source_prefix = try self.directoryPrefix(node);
+            defer self.allocator.free(source_prefix);
+            if (std.mem.startsWith(u8, target_path, source_prefix)) {
+                log.debug("{s}:{d} :: a directory cannot move inside itself [{s}]", .{ @src().file, @src().line, target_url });
+                return mod.StorageError.InvalidUrl;
+            }
         }
 
         try Self.requireParentLocked(target_path);
@@ -630,9 +664,10 @@ pub const MemoryBackend = struct {
     /// - `node`: The directory to create.
     /// - `mode`: Accepted for the shared shape, and ignored.
     pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
-        _ = self;
         _ = mode;
-        const leaf = std.mem.trimEnd(u8, node.path(), "/");
+        const scoped = try Self.scopedPath(self.allocator, node);
+        defer self.allocator.free(scoped);
+        const leaf = std.mem.trimEnd(u8, scoped, "/");
 
         try Self.lockShared(io);
         defer Self.lock.unlockShared(io);
@@ -677,11 +712,13 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory to remove.
     pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        const leaf = std.mem.trimEnd(u8, node.path(), "/");
-        if (leaf.len == 0) {
+        if (std.mem.trimEnd(u8, node.path(), "/").len == 0) {
             log.debug("{s}:{d} :: refusing to empty the whole store [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.InvalidUrl;
         }
+        const scoped = try Self.scopedPath(self.allocator, node);
+        defer self.allocator.free(scoped);
+        const leaf = std.mem.trimEnd(u8, scoped, "/");
         const prefix = try self.allocator.print("{s}/", .{leaf});
         defer self.allocator.free(prefix);
 
@@ -733,6 +770,19 @@ pub const MemoryBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
+    /// Reports no available space: memory:// has no volume to measure.
+    ///
+    /// The store is bounded by process memory, which is no volume and not this
+    /// backend's to report; null says "unknown" rather than inventing a figure.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: Null, always, for unknown.
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+        _ = .{ self, io, node };
+        return null;
+    }
+
     /// Snapshots the immediate children of the keypath the address names.
     ///
     /// A child directory is inferred from a stored path that runs on past the next
@@ -746,13 +796,12 @@ pub const MemoryBackend = struct {
     /// - `node`: The directory whose children are listed.
     /// - Returns: An open listing; the caller must close it.
     pub fn list(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
-        // Built here rather than by `directoryPrefix`, because the root keypath has
-        // to match every stored path rather than none of them.
-        const leaf = std.mem.trimEnd(u8, node.path(), "/");
-        const prefix = if (leaf.len == 0)
-            try self.allocator.dupe(u8, "")
-        else
-            try self.allocator.print("{s}/", .{leaf});
+        // Host-qualified like every stored path, so the root keypath is `host/` and
+        // matches exactly what is stored under that host.
+        const scoped = try Self.scopedPath(self.allocator, node);
+        defer self.allocator.free(scoped);
+        const leaf = std.mem.trimEnd(u8, scoped, "/");
+        const prefix = try self.allocator.print("{s}/", .{leaf});
         defer self.allocator.free(prefix);
 
         // Keyed by the child's URL so a directory with many entries beneath it is
@@ -861,10 +910,12 @@ pub const MemoryBackend = struct {
         const key = try Self.store_allocator.dupe(u8, node.urlString());
         errdefer Self.store_allocator.free(key);
 
-        const path = try Self.store_allocator.dupe(u8, node.path());
+        const path = try Self.scopedPath(Self.store_allocator, node);
         errdefer Self.store_allocator.free(path);
 
-        const content_type = try Self.store_allocator.dupe(u8, node.effectiveContentType());
+        // Copied under the node's own lock: another operation on it may be
+        // replacing the type while this one commits.
+        const content_type = try node.contentTypeCopy(Self.store_allocator);
         errdefer Self.store_allocator.free(content_type);
 
         const etag = try Self.store_allocator.print("{d}", .{now});
@@ -886,24 +937,37 @@ pub const MemoryBackend = struct {
         try Self.cache.put(Self.store_allocator, key, entry);
     }
 
-    /// Refreshes an entry's attributes after a mutation and copies them onto the node.
+    /// Allocates the etag a mutation at `now` will carry.
     ///
-    /// Restamps size, etag, and modification time, so the etag changes on every
-    /// mutation and a caller watching one entry can tell it moved. Must be called with
-    /// the write lock held.
+    /// Called before the mutation, so the one step of restamping that can fail
+    /// fails while the asset is still untouched: allocating it afterwards reported
+    /// an error for a write that had already landed, and left the old etag on
+    /// changed bytes.
     ///
-    /// Takes the time rather than reading it, because the caller holds the lock and
-    /// the clock is reached through `Io`.
+    /// - `now`: Wall-clock nanoseconds; the etag is this timestamp.
+    /// - Returns: The etag, owned by the store's allocator.
+    fn newEtag(now: i96) mod.StorageError![]u8 {
+        return Self.store_allocator.print("{d}", .{now}) catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Marks an entry as mutated at `now` and refills the node's attributes.
     ///
-    /// - `now`: Wall-clock nanoseconds; stamps the entry and becomes its etag.
-    /// - `node`: The asset whose attributes are refreshed.
-    /// - `entry`: The stored entry to copy from.
-    fn refresh(now: i96, node: *mod.Node, entry: *MemoryEntry) mod.StorageError!void {
-        const etag = try Self.store_allocator.print("{d}", .{now});
+    /// Cannot fail: the mutation has landed by now, and saying otherwise would invite
+    /// a retry that applies it twice. The node's attributes are a snapshot, so one
+    /// that cannot be copied is cleared rather than left stale.
+    ///
+    /// - `now`: Wall-clock nanoseconds; becomes the modification time.
+    /// - `node`: The asset whose attributes are refilled.
+    /// - `entry`: The entry that was mutated.
+    /// - `etag`: The etag from `newEtag`, which the entry takes ownership of.
+    fn stamp(now: i96, node: *mod.Node, entry: *MemoryEntry, etag: []u8) void {
         Self.store_allocator.free(entry.etag);
         entry.etag = etag;
         entry.modified = Self.toSeconds(now);
-        try Self.populate(node, entry);
+        Self.populate(node, entry) catch |err| {
+            log.debug("{s}:{d} :: attributes not refilled [{s}] [{t}]", .{ @src().file, @src().line, node.urlString(), err });
+            node.clearAttributes();
+        };
     }
 
     /// Copies an entry's attributes onto the node, honouring the in-place contract.
@@ -930,9 +994,36 @@ pub const MemoryBackend = struct {
     /// - `node`: The directory address.
     /// - Returns: The prefix, owned by the caller.
     fn directoryPrefix(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
-        const path = node.path();
-        if (std.mem.endsWith(u8, path, "/")) return self.allocator.dupe(u8, path);
+        const path = try Self.scopedPath(self.allocator, node);
+        if (std.mem.endsWith(u8, path, "/")) return path;
+        defer self.allocator.free(path);
         return self.allocator.print("{s}/", .{path});
+    }
+
+    /// Builds the host-qualified path an entry is matched by: `host/path`.
+    ///
+    /// Keys carry the host, so two hosts are two stores of assets — and every
+    /// directory operation, which matches on paths rather than keys, has to see the
+    /// host too, or `removeTree` on `memory://a/dir/` empties `memory://b/dir/` as
+    /// well. A host can hold no separator, so the first one always ends it, and the
+    /// root keypath is `host/` rather than an empty prefix matching nothing.
+    ///
+    /// - `allocator`: Allocator the path is drawn from.
+    /// - `node`: The address.
+    /// - Returns: The qualified path, owned by the caller.
+    fn scopedPath(allocator: std.mem.Allocator, node: *const mod.Node) mod.StorageError![]u8 {
+        return allocator.print("{s}/{s}", .{ node.host(), node.path() }) catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Reports whether the address names a directory rather than an asset.
+    ///
+    /// The trailing separator, and the root as well: an empty path is the keypath
+    /// every asset under the host sits beneath, never an asset of its own.
+    ///
+    /// - `node`: The address.
+    /// - Returns: Whether the byte operations refuse it.
+    fn namesDirectory(node: *const mod.Node) bool {
+        return node.isDirectory() or node.path().len == 0;
     }
 
     /// Reports whether any stored asset lies under `prefix`.
@@ -958,7 +1049,7 @@ pub const MemoryBackend = struct {
     /// alongside its key so enumeration can prefix-match without reparsing, so a
     /// move has to produce both spellings of where it landed.
     ///
-    /// - `base`: The directory's decoded path, with or without its trailing slash.
+    /// - `base`: The directory's host-qualified path, with or without its trailing slash.
     /// - `name`: The child's decoded name.
     /// - `is_directory`: Whether the child is itself a directory, which decides the
     ///   trailing slash that makes one addressable.
@@ -985,10 +1076,13 @@ pub const MemoryBackend = struct {
     /// directory existing. A target at the root has no parent to require. Must be
     /// called with the lock held.
     ///
-    /// - `path`: The decoded path the move would land at.
+    /// - `path`: The host-qualified path the move would land at.
     fn requireParentLocked(path: []const u8) mod.StorageError!void {
         const trimmed = std.mem.trimEnd(u8, path, "/");
         const cut = std.mem.findScalarLast(u8, trimmed, '/') orelse return;
+        // The first separator ends the host, so a target directly under it sits at
+        // the root, which has no parent to require.
+        if (cut == std.mem.findScalar(u8, trimmed, '/')) return;
         const parent = trimmed[0 .. cut + 1];
         if (!Self.hasPrefixLocked(parent)) {
             log.debug("{s}:{d} :: destination keypath absent [{s}]", .{ @src().file, @src().line, parent });
@@ -1006,7 +1100,7 @@ pub const MemoryBackend = struct {
     /// - `now`: Wall-clock nanoseconds; restamps the entry and becomes its etag.
     /// - `source_key`: The key the asset is stored under.
     /// - `target_key`: The key it moves to.
-    /// - `target_path`: The decoded path behind `target_key`.
+    /// - `target_path`: The host-qualified path behind `target_key`.
     fn moveEntryLocked(
         now: i96,
         source_key: []const u8,
@@ -1051,7 +1145,7 @@ pub const MemoryBackend = struct {
     /// - `now`: Wall-clock nanoseconds; restamps each entry and becomes its etag.
     /// - `node`: The directory being moved.
     /// - `target_url`: The address the directory lands at.
-    /// - `target_path`: The decoded path behind `target_url`.
+    /// - `target_path`: The host-qualified path behind `target_url`.
     fn moveTreeLocked(
         self: *Self,
         now: i96,
@@ -1107,7 +1201,7 @@ pub const MemoryBackend = struct {
         try Self.cache.ensureUnusedCapacity(Self.store_allocator, @intCast(moved.items.len));
 
         // Nothing below can fail, which is what makes the rewrite indivisible.
-        const stamp = Self.toSeconds(now);
+        const moved_at = Self.toSeconds(now);
         for (moved.items) |item| {
             const removed = Self.cache.fetchRemove(item.from).?;
             Self.store_allocator.free(removed.key);
@@ -1116,7 +1210,7 @@ pub const MemoryBackend = struct {
             Self.store_allocator.free(entry.etag);
             entry.path = item.path;
             entry.etag = item.etag;
-            entry.modified = stamp;
+            entry.modified = moved_at;
             Self.cache.putAssumeCapacity(item.to, entry);
         }
     }
@@ -1365,4 +1459,133 @@ test "memory backend refuses to empty the whole store" {
     defer root.deinit();
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.removeTree(io, &root));
     try std.testing.expect(try backend.exists(io, &keeper));
+}
+
+test "memory backend streams one memory node into another through a writer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var source = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/stream-source.bin");
+    defer source.deinit();
+    var dest = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///backend/stream-dest.bin");
+    defer dest.deinit();
+
+    // Larger than the writer's buffer, so the transfer drains into `append` — which
+    // takes the store's write lock — while the source is still being streamed. That
+    // deadlocked while the source held the read lock across the sink.
+    const payload: [1024]u8 = @splat('m');
+    try source.open();
+    try source.append(&payload);
+    try source.save();
+
+    // SAFETY: the writer fills the prefix it reports; nothing else is read.
+    var buffer: [64]u8 = undefined;
+    var into = try dest.writer(&buffer);
+    defer into.deinit();
+    try source.streamTo(&into.interface, .all);
+    try into.finish();
+
+    const copied = try dest.read(.all);
+    defer allocator.free(copied);
+    try std.testing.expectEqualSlices(u8, &payload, copied);
+}
+
+test "memory backend keeps each host's directories to itself" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var a = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://tenant-a/hosted/x.bin");
+    defer a.deinit();
+    var b = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://tenant-b/hosted/x.bin");
+    defer b.deinit();
+    try a.open();
+    try a.append("a");
+    try a.save();
+    try b.open();
+    try b.append("b");
+    try b.save();
+
+    // Listing one host's directory shows only that host's asset, at its own address.
+    var listed = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://tenant-a/hosted/");
+    defer listed.deinit();
+    var children = try listed.list();
+    defer children.close();
+    try std.testing.expectEqualStrings("memory://tenant-a/hosted/x.bin", (try children.next()).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try children.next());
+
+    // Removing it leaves the other host's directory of the same name alone.
+    try listed.removeTree();
+    try std.testing.expect(!try a.exists());
+    const kept = try b.read(.all);
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("b", kept);
+}
+
+test "memory backend treats the root as the directory every asset sits under" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://rooted/top.bin");
+    defer asset.deinit();
+    try asset.open();
+    try asset.append("top");
+    try asset.save();
+
+    var root = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://rooted/");
+    defer root.deinit();
+    try std.testing.expect(try root.exists());
+    // Never an asset of its own, so nothing can be stored at it.
+    try std.testing.expectError(mod.StorageError.NotADirectory, root.open());
+    try std.testing.expectError(mod.StorageError.NotADirectory, root.read(.all));
+
+    // A move onto the root goes inside it, as onto any populated directory.
+    var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://rooted/deep/inner.bin");
+    defer nested.deinit();
+    try nested.open();
+    try nested.append("inner");
+    try nested.save();
+    var landed = try nested.moveTo(&root);
+    defer landed.deinit();
+    try std.testing.expectEqualStrings("memory://rooted/inner.bin", landed.urlString());
+
+    var children = try root.list();
+    defer children.close();
+    var count: usize = 0;
+    while (try children.next()) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "memory backend refuses the moves mv refuses" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var leaf = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://mv-rules/tree/leaf.bin");
+    defer leaf.deinit();
+    try leaf.open();
+    try leaf.append("leaf");
+    try leaf.save();
+    var deep = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://mv-rules/tree/sub/deep.bin");
+    defer deep.deinit();
+    try deep.open();
+    try deep.append("deep");
+    try deep.save();
+    var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://mv-rules/asset.bin");
+    defer asset.deinit();
+    try asset.open();
+    try asset.append("asset");
+    try asset.save();
+
+    var tree = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://mv-rules/tree/");
+    defer tree.deinit();
+
+    // A directory onto an asset would leave both answering at one address.
+    try std.testing.expectError(mod.StorageError.NotADirectory, tree.moveTo(&asset));
+    // A directory into its own subtree would re-key itself beneath itself.
+    var inside = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://mv-rules/tree/sub/");
+    defer inside.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, tree.moveTo(&inside));
+
+    const still = try leaf.read(.all);
+    defer allocator.free(still);
+    try std.testing.expectEqualStrings("leaf", still);
 }

@@ -80,17 +80,20 @@ release:
 # Compile-only checks. Not part of `validate` — run them at every milestone,
 # since they are the only Linux and Windows coverage this repo has.
 
-# Compile for Linux.
-# The demos are built too: they are not in `validate`, so this is the only place a
-# platform mistake in `cli/` or `web/` is caught at all.
+# Compile for Linux, 64-bit and 32-bit.
+# The demos and the test binaries are built too: neither is otherwise compiled off
+# the host, so this is the only place a platform mistake in `cli/`, `web/` or a test
+# is caught at all. The 32-bit target is ARM, which has no 64-bit atomic
+# read-modify-write — the class of break v1.9.1 fixed.
 linux:
 	zig build -Dtarget=x86_64-linux
-	zig build cli-exe web-exe -Dtarget=x86_64-linux
+	zig build cli-exe web-exe test-exe -Dtarget=x86_64-linux
+	zig build cli-exe web-exe test-exe -Dtarget=arm-linux-gnueabihf
 
-# Compile for Windows.
+# Compile for Windows, the test binaries included.
 windows:
 	zig build -Dtarget=x86_64-windows
-	zig build cli-exe web-exe -Dtarget=x86_64-windows
+	zig build cli-exe web-exe test-exe -Dtarget=x86_64-windows
 
 # List every target Zig can build for.
 targets:

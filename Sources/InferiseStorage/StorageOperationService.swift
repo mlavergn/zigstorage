@@ -131,17 +131,14 @@ enum StorageOperationService {
     ///   - node: The asset to move.
     ///   - destination: Where to move it; a directory address takes it inside.
     ///   - options: Per-call configuration, governing the whole move.
-    /// - Returns: The canonical address the asset landed at.
-    static func move(_ node: StorageNode, destination: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> String {
+    /// - Returns: A node at the address the asset landed at.
+    static func move(_ node: StorageNode, destination: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> StorageNode {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 inferise_storage_move(node.handle, destination.handle, optionsPointer, context, completion)
             }
         }
-        guard let data = outcome.data, let text = String(data: data, encoding: .utf8) else {
-            throw StorageError.permanent
-        }
-        return text
+        return try Self.landedNode(outcome)
     }
 
     /// Resolves the address through every symbolic link.
@@ -150,17 +147,26 @@ enum StorageOperationService {
     /// - Parameters:
     ///   - node: The address to resolve.
     ///   - options: Per-call configuration.
-    /// - Returns: The canonical address.
-    static func resolve(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> String {
+    /// - Returns: A node at the canonical address.
+    static func resolve(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> StorageNode {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 inferise_storage_resolve(node.handle, optionsPointer, context, completion)
             }
         }
-        guard let data = outcome.data, let text = String(data: data, encoding: .utf8) else {
-            throw StorageError.permanent
-        }
-        return text
+        return try Self.landedNode(outcome)
+    }
+
+    /// Builds a node at the address an operation answered with.
+    ///
+    /// `move` and `resolve` both report where something is as text, which is rebuilt
+    /// into a handle here rather than at each of their callers.
+    /// - Parameter outcome: The completed operation, carrying the address.
+    /// - Returns: A node at that address.
+    private static func landedNode(_ outcome: StorageOutcomeModel) throws(StorageError) -> StorageNode {
+        guard let data = outcome.data, let text = String(data: data, encoding: .utf8) else { throw StorageError.permanent }
+        guard let address = URL(string: text) else { throw StorageError.invalidURL }
+        return try StorageNode(address)
     }
 
     /// Opens the file behind the address as a raw handle.
@@ -213,6 +219,23 @@ enum StorageOperationService {
             }
         }
         return outcome.isPresent
+    }
+
+    /// Reports the bytes free to this user on the volume holding the address.
+    ///
+    /// Nil means the backend has no volume to measure, or the platform does not
+    /// say, which is not the same answer as zero.
+    /// - Parameters:
+    ///   - node: The address whose volume to measure.
+    ///   - options: Per-call configuration.
+    /// - Returns: The available bytes, or nil when unknown.
+    static func availableSpace(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> UInt64? {
+        let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
+            options.withCOptions { optionsPointer in
+                inferise_storage_available_space(node.handle, optionsPointer, context, completion)
+            }
+        }
+        return outcome.isPresent ? outcome.value : nil
     }
 
     /// Reports whether the asset is present but holds no bytes.

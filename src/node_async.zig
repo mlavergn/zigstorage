@@ -422,7 +422,11 @@ test "async storage completes a write and an exists check" {
     try node.open();
     try node.append("abc");
     node_async.save(&node, created.completion());
+    // Submissions are unordered, so the commit is drained before the question is
+    // asked; submitting both at once raced `exists` against the rename.
+    node_async.deinit();
 
+    node_async = mod.NodeAsync.init(std.testing.io);
     var present: Recorder(bool) = .{};
     node_async.exists(&node, present.completion());
 

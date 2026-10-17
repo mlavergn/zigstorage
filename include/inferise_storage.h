@@ -114,14 +114,17 @@ typedef enum {
 /*
  * The outcome of one operation.
  *
- * `bytes`/`length` are populated only by read, and are owned by the caller from
- * the moment the callback fires. `present` carries the answer from exists.
+ * `bytes`/`length` are populated by the operations that hand back bytes or an
+ * address, and are owned by the caller from the moment the callback fires.
+ * `present` carries a yes-or-no answer, and for available_space says whether
+ * `value` is known. `value` is zero for every other operation.
  */
 typedef struct {
     inferise_storage_error code;
     const uint8_t *bytes;
     size_t length;
     bool present;
+    uint64_t value;
 } inferise_storage_result;
 
 /*
@@ -141,11 +144,13 @@ typedef void (*inferise_storage_completion)(void *context,
                                             const inferise_storage_result *result);
 
 /*
- * Per-call configuration.
+ * The configuration one call runs under.
  *
- * Overrides travel with the call rather than being stored globally, so two
- * callers configured differently never interfere. Null fields fall back to the
- * defaults supplied at init.
+ * Travels with the call rather than being stored globally, so two callers
+ * configured differently never interfere. A call's options describe it in full: a
+ * null field — or a null struct — takes the default supplied at init, so one call's
+ * override never carries into the next. A session is unaffected by later calls
+ * changing them, since it fixes its destination at open.
  */
 typedef struct {
     /* Container directory container:// resolves beneath, replacing it in full. */
@@ -153,14 +158,35 @@ typedef struct {
     /* Bundle directory used for bundle:// with an empty or localhost host. */
     const char *bundle_path;
     /*
-     * How long one http:// or https:// request may take, in milliseconds; 0
-     * means no bound. Per request, not per session: an open and a save under a
-     * five-second timeout get five seconds each, not five between them.
+     * How long one http:// or https:// request may take, in milliseconds, when
+     * has_timeout_ms is set; 0 then means no bound. Per request, not per session:
+     * an open and a save under a five-second timeout get five seconds each, not
+     * five between them.
      *
      * Left at 0 an http:// operation can block indefinitely on a server that
      * accepts a connection and then stalls. Ignored by every other scheme.
      */
     uint64_t timeout_ms;
+    /*
+     * Whether timeout_ms applies to this call, rather than the default from init.
+     * inferise_storage_init itself takes timeout_ms as the default either way.
+     */
+    bool has_timeout_ms;
+    /*
+     * Directory file:// is confined beneath: every address resolves under it, and
+     * one that climbs out — by `..` or through a symbolic link — is INVALID_URL.
+     */
+    const char *file_root;
+    /*
+     * The most bytes an http:// or https:// response body may decode to, when
+     * has_max_body_bytes is set; 0 then means no cap. Counted after decompression,
+     * so it bounds a compressed body's expansion as well as a plain body. A body
+     * past it is PERMANENT. Left uncapped, a hostile server can exhaust memory —
+     * cheaply, since a whole-body read accepts gzip.
+     */
+    uint64_t max_body_bytes;
+    /* Whether max_body_bytes applies to this call, rather than the default from init. */
+    bool has_max_body_bytes;
 } inferise_storage_options;
 
 /*
@@ -270,6 +296,10 @@ inferise_storage_error inferise_storage_init(const inferise_storage_options *opt
  * pool is deliberately kept alive, because node and iterator handles may outlive
  * this call and releasing one runs through it. Cannot fail, and does nothing when
  * the library was never initialised.
+ *
+ * Must not be called from a completion or chunk callback: that callback's own
+ * operation is one of those in flight, so the wait could never end. Such a call is
+ * refused — logged and ignored — rather than deadlocking.
  */
 void inferise_storage_deinit(void);
 
@@ -285,13 +315,13 @@ void inferise_storage_deinit(void);
 const char *inferise_storage_version(void);
 
 /*
- * Releases bytes delivered by a read callback.
+ * Releases bytes a completion delivered.
  *
  * The only correct way to release them: they come from the library's allocator
- * rather than the host's, so free() on them is undefined. Every read completion
- * hands out a buffer the caller then owns, and nothing else does. A null pointer
- * is accepted and does nothing, and the call works after
- * inferise_storage_deinit.
+ * rather than the host's, so free() on them is undefined. Every completion whose
+ * result carries non-null `bytes` hands over a buffer the caller then owns — read,
+ * the JSON loads, move, resolve and list among them. A null pointer is accepted
+ * and does nothing, and the call works after inferise_storage_deinit.
  *
  * - `bytes`: The buffer a completion delivered, or null to do nothing.
  * - `length`: How many bytes it holds, exactly as the completion reported.
@@ -438,6 +468,26 @@ const uint8_t *inferise_storage_node_host(inferise_storage_node *node, size_t *l
  * - Returns: The path text, or null when `node` is null.
  */
 const uint8_t *inferise_storage_node_path(inferise_storage_node *node, size_t *length);
+
+/*
+ * Reports the port the address named — never a scheme default, so https://h/a and
+ * https://h:443/a are different addresses. Only the network schemes carry one.
+ *
+ * - `node`: The handle whose port is wanted.
+ * - `port`: Set to the port when there is one; left alone otherwise.
+ * - Returns: Whether the address named a port.
+ */
+bool inferise_storage_node_port(inferise_storage_node *node, uint16_t *port);
+
+/*
+ * Reports the query, without its leading `?`, exactly as written — never decoded.
+ * Borrowed for the node's lifetime and not NUL-terminated.
+ *
+ * - `node`: The handle whose query is wanted.
+ * - `length`: Set to the byte count, or null when the caller does not want it.
+ * - Returns: The query text, or null when the address carries none.
+ */
+const uint8_t *inferise_storage_node_query(inferise_storage_node *node, size_t *length);
 
 /*
  * Reports whether the address denotes a directory rather than an asset.
@@ -926,6 +976,26 @@ inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
                                                inferise_storage_completion completion);
 
 /*
+ * Reports the bytes free to this user on the volume holding the address.
+ *
+ * file:// and container:// measure the filesystem on Darwin, using the nearest
+ * existing ancestor when the address does not exist yet, so a caller can ask
+ * before creating a directory; a path that exists but cannot be reached reports
+ * PERMISSION. Every other scheme, and every other platform, answers with
+ * `present` false, for unknown.
+ *
+ * - `node`: The handle the operation runs against.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `value` carries the bytes when `present`.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_available_space(inferise_storage_node *node,
+                                                        const inferise_storage_options *options,
+                                                        void *context,
+                                                        inferise_storage_completion completion);
+
+/*
  * Reports whether the asset is present but holds no bytes.
  *
  * The question exists cannot answer, since a zero-length asset exists. Reports
@@ -1062,6 +1132,27 @@ inferise_storage_error inferise_storage_set_permissions(inferise_storage_node *n
 inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *node,
                                                        const inferise_storage_options *options,
                                                        inferise_storage_iterator **out);
+
+/*
+ * Lists the immediate children of the directory the node addresses, off the
+ * caller's thread.
+ *
+ * inferise_storage_list_open with the work on the library's pool: the children
+ * arrive in the completion's `bytes` as their canonical addresses, one per line and
+ * separated by '\n' — no canonical address can hold one — owned by the caller and
+ * released with inferise_storage_free. An empty directory delivers no bytes. Fails as
+ * inferise_storage_list_open does.
+ *
+ * - `node`: The directory whose children are listed.
+ * - `options`: Per-call overrides, or null for the process defaults.
+ * - `context`: The caller's opaque context, passed back untouched.
+ * - `completion`: Invoked exactly once; `bytes`/`length` carry the addresses.
+ * - Returns: OK once the operation is submitted, or the code for why it was not.
+ */
+inferise_storage_error inferise_storage_list(inferise_storage_node *node,
+                                             const inferise_storage_options *options,
+                                             void *context,
+                                             inferise_storage_completion completion);
 
 /*
  * Opens a listing of the immediate children of the directory the node addresses.

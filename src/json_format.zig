@@ -49,6 +49,11 @@ pub const JsonFormat = struct {
 
         return std.json.parseFromSlice(T, node.allocator, data, .{
             .allocate = .alloc_always,
+            // As Swift's `JSONDecoder` does: a field a newer writer added is not a
+            // reason to read the whole value as absent — and so overwrite it with
+            // defaults on the next save.
+            .ignore_unknown_fields = true,
+            .duplicate_field_behavior = .use_last,
         }) catch |err| {
             log.debug("{s}:{d} :: load decode [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
@@ -111,6 +116,9 @@ pub const JsonFormat = struct {
         const slice = object.value.object.get(key) orelse return null;
         return std.json.parseFromValue(T, node.allocator, slice, .{
             .allocate = .alloc_always,
+            // As `load`: a field a newer writer added must not turn the key into a
+            // miss, which a caller would answer with `setKey` and defaults.
+            .ignore_unknown_fields = true,
         }) catch |err| {
             log.debug("{s}:{d} :: getKey [{s}] in [{s}] [{t}]", .{
                 @src().file, @src().line, key, node.path(), err,
@@ -375,7 +383,9 @@ pub const JsonFormat = struct {
     /// A read that *fails* is reported as an error instead, because a caller that
     /// rewrites the whole document has to tell the two apart — a permission or
     /// resource failure says nothing about what the file holds, and treating it as
-    /// an empty document silently discards it.
+    /// an empty document silently discards it. Running out of memory while parsing
+    /// is such a failure too: it says nothing about the document either. A repeated
+    /// key is not, and the last one wins, as it does in Swift's `JSONSerialization`.
     ///
     /// - `node`: The asset to read.
     /// - Returns: The object and the arena owning it, or null when there is none.
@@ -388,10 +398,15 @@ pub const JsonFormat = struct {
 
         const parsed = std.json.parseFromSlice(std.json.Value, node.allocator, data, .{
             .allocate = .alloc_always,
+            .duplicate_field_behavior = .use_last,
         }) catch |err| {
             log.debug("{s}:{d} :: readObject [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
+            // The one parse failure that says nothing about the bytes: a large,
+            // valid document that did not fit is not a missing one, and resetting
+            // it would write the new key over every sibling.
+            if (err == error.OutOfMemory) return mod.StorageError.OutOfMemory;
             return null;
         };
         if (parsed.value != .object) {
@@ -710,20 +725,9 @@ test "json format setKey keeps siblings when the asset cannot be read" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var seed: [8]u8 = undefined;
-    io.random(&seed);
-    const directory = try allocator.print("/tmp/zigstorage-unreadable-{x}", .{
-        std.mem.readInt(u64, &seed, .little),
-    });
-    defer allocator.free(directory);
-    defer std.Io.Dir.cwd().deleteTree(io, directory) catch |err| {
-        log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
-    };
-
-    const url = try allocator.print("file://{s}/shared.json", .{directory});
-    defer allocator.free(url);
-
-    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    var node = try scratch.node("shared.json");
     defer node.deinit();
 
     try std.testing.expect(mod.JsonFormat.setKey(&node, "alpha", Settings{ .theme = "dark", .scale = 1 }));
@@ -735,7 +739,8 @@ test "json format setKey keeps siblings when the asset cannot be read" {
     // The handle is opened first and held for the whole test, because a mode-0
     // file cannot be reopened by path — restoring the mode has to go through a
     // descriptor that predates it.
-    const path = url["file://".len..];
+    const path = try scratch.path("shared.json");
+    defer allocator.free(path);
     var handle = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only });
     defer handle.close(io);
     try handle.setPermissions(io, .fromMode(0));
@@ -788,23 +793,9 @@ test "json format setKey output stays byte-stable across rewrites" {
 }
 
 test "json format works over the file backend" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var seed: [8]u8 = undefined;
-    io.random(&seed);
-    const directory = try allocator.print("/tmp/zigstorage-json-{x}", .{
-        std.mem.readInt(u64, &seed, .little),
-    });
-    defer allocator.free(directory);
-    defer std.Io.Dir.cwd().deleteTree(io, directory) catch |err| {
-        log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
-    };
-
-    const url = try allocator.print("file://{s}/settings.json", .{directory});
-    defer allocator.free(url);
-
-    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    var node = try scratch.node("settings.json");
     defer node.deinit();
 
     // The format layer is backend-agnostic: identical calls, different scheme.
@@ -886,4 +877,144 @@ test "json data api preserves siblings and reads one key back" {
     try std.testing.expectEqualStrings("{\n  \"theme\": \"dark\"\n}", editor);
 
     try std.testing.expectEqual(@as(?[]u8, null), mod.JsonFormat.getKeyData(&node, "absent"));
+}
+
+/// An allocator that refuses exactly one allocation and then carries on.
+///
+/// `std.testing.FailingAllocator` keeps failing once it has started, which hides
+/// the case that matters here: a parse that runs out of memory followed by a much
+/// smaller write that would succeed.
+const FailOnce = struct {
+    const Self = @This();
+
+    /// Where every allocation but the targeted one comes from.
+    backing: std.mem.Allocator,
+    /// The allocation to refuse, counting from zero.
+    target: usize,
+    /// How many allocations have been asked for so far.
+    index: usize = 0,
+
+    /// Hands back the allocator interface over this state.
+    ///
+    /// - Returns: The allocator.
+    fn allocator(self: *Self) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = Self.alloc,
+            .resize = Self.resize,
+            .remap = Self.remap,
+            .free = Self.free,
+        } };
+    }
+
+    /// Allocates from the backing allocator, except for the one targeted call.
+    ///
+    /// - `context`: This state.
+    /// - `len`: Bytes wanted.
+    /// - `alignment`: Alignment wanted.
+    /// - `ret_addr`: The caller's return address.
+    /// - Returns: The memory, or null for the targeted call.
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Self = @ptrCast(@alignCast(context));
+        defer self.index += 1;
+        if (self.index == self.target) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    /// Resizes through the backing allocator.
+    ///
+    /// - `context`: This state.
+    /// - `memory`: The allocation to resize.
+    /// - `alignment`: Its alignment.
+    /// - `new_len`: The length wanted.
+    /// - `ret_addr`: The caller's return address.
+    /// - Returns: Whether it was resized in place.
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Self = @ptrCast(@alignCast(context));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    /// Remaps through the backing allocator.
+    ///
+    /// - `context`: This state.
+    /// - `memory`: The allocation to remap.
+    /// - `alignment`: Its alignment.
+    /// - `new_len`: The length wanted.
+    /// - `ret_addr`: The caller's return address.
+    /// - Returns: The new address, or null when it cannot move.
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Self = @ptrCast(@alignCast(context));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    /// Frees through the backing allocator.
+    ///
+    /// - `context`: This state.
+    /// - `memory`: The allocation to free.
+    /// - `alignment`: Its alignment.
+    /// - `ret_addr`: The caller's return address.
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Self = @ptrCast(@alignCast(context));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "json format setKey never drops a sibling, wherever an allocation fails" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var seed = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory:///json/failing.json");
+    defer seed.deinit();
+    try std.testing.expect(mod.JsonFormat.saveData(&seed, "{\"a\":[1,2,3,4,5,6,7,8],\"b\":{\"x\":\"y\"}}"));
+
+    // Every allocation point in turn: a parse that ran out of memory is not an
+    // absent document, so it must refuse the write rather than reset the file to
+    // the one key being set.
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var failing: FailOnce = .{ .backing = allocator, .target = target };
+        var node = mod.Node.init(failing.allocator(), io, .{ .block = .empty }, "memory:///json/failing.json") catch continue;
+        defer node.deinit();
+        _ = mod.JsonFormat.setKey(&node, "c", @as(i64, 3));
+
+        const document = mod.JsonFormat.loadData(&seed) orelse return error.TestUnexpectedResult;
+        defer allocator.free(document);
+        try std.testing.expect(std.mem.find(u8, document, "\"a\"") != null);
+        try std.testing.expect(std.mem.find(u8, document, "\"b\"") != null);
+    }
+}
+
+test "json format keeps siblings of a document repeating a key" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///json/repeated.json");
+    defer node.deinit();
+    try node.open();
+    try node.append("{\"a\":1,\"a\":2,\"b\":3}");
+    try node.save();
+
+    try std.testing.expect(mod.JsonFormat.setKey(&node, "c", @as(i64, 4)));
+
+    // The last of the repeated key wins, as it does in Swift.
+    const a = mod.JsonFormat.getKey(&node, "a", i64).?;
+    defer a.deinit();
+    try std.testing.expectEqual(@as(i64, 2), a.value);
+    const b = mod.JsonFormat.getKey(&node, "b", i64).?;
+    defer b.deinit();
+    try std.testing.expectEqual(@as(i64, 3), b.value);
+}
+
+test "json format reads a value carrying fields it does not know" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///json/newer.json");
+    defer node.deinit();
+
+    // Written by a newer build with a field this one has never heard of.
+    try std.testing.expect(mod.JsonFormat.saveData(&node, "{\"editor\":{\"theme\":\"dark\",\"scale\":2,\"ligatures\":true}}"));
+
+    const whole = mod.JsonFormat.load(&node, struct { editor: Settings }).?;
+    defer whole.deinit();
+    try std.testing.expectEqualStrings("dark", whole.value.editor.theme);
+
+    const editor = mod.JsonFormat.getKey(&node, "editor", Settings).?;
+    defer editor.deinit();
+    try std.testing.expectEqual(@as(u32, 2), editor.value.scale);
 }

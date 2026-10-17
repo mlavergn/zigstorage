@@ -2,6 +2,34 @@ const std = @import("std");
 const log = std.log.scoped(.zigstorage_file_backend);
 const mod = @import("module.zig");
 
+/// Darwin's `struct statfs` in its 64-bit-inode layout — the only one on arm64,
+/// and the `$INODE64` variant on x86_64. Block counts are 64-bit here, unlike
+/// `statvfs`, whose 32-bit counts saturate on a large volume.
+const DarwinStatfs = extern struct {
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i32,
+    f_owner: u32,
+    f_type: u32,
+    f_flags: u32,
+    f_fssubtype: u32,
+    f_fstypename: [16]u8,
+    f_mntonname: [1024]u8,
+    f_mntfromname: [1024]u8,
+    f_flagext: u32,
+    f_reserved: [7]u32,
+};
+
+/// Darwin's `statfs(2)`, by the symbol that carries the layout above.
+const darwinStatfs = @extern(*const fn (path: [*:0]const u8, buffer: *DarwinStatfs) callconv(.c) c_int, .{
+    .name = if (mod.is_x86_64) "statfs$INODE64" else "statfs",
+});
+
 /// The `file://` backend: the real filesystem, addressed directly.
 ///
 /// A `file://` node's URL *is* a real path — there is no configured root and no
@@ -88,6 +116,14 @@ pub const FileBackend = struct {
     /// whole.
     const stream_chunk: usize = 64 * 1024;
 
+    /// How a session's temp file is named, before and after its random part.
+    ///
+    /// Hidden on POSIX by the leading dot, and filtered out of `list` and
+    /// `enumerate` everywhere by `isTempName`, so a session in progress never shows
+    /// as an asset.
+    pub const temp_prefix: []const u8 = ".zigstorage-";
+    pub const temp_suffix: []const u8 = ".tmp";
+
     /// How many temp names to try before giving up. A collision needs a 64-bit
     /// random draw to repeat, so more than one attempt already means something is
     /// badly wrong rather than unlucky.
@@ -118,14 +154,23 @@ pub const FileBackend = struct {
     root: ?[]const u8 = null,
     /// Whether `root` was copied here and must be released.
     owns_root: bool = false,
-    /// Guards `staged`, and nothing else — the filesystem arbitrates everything a
-    /// session-less operation touches.
+    /// Guards `root` and `owns_root`, and nothing else.
+    ///
+    /// The FFI writes a call's root onto this backend while an earlier call on the
+    /// same node may still be resolving through the previous one, so a reader takes
+    /// its own copy under this lock rather than borrowing. Held for a copy and never
+    /// across an `Io` operation.
+    root_lock: std.Io.Mutex = .init,
+    /// Guards `staged`, and serialises this node's in-place appends — the
+    /// filesystem arbitrates everything else a session-less operation touches.
     ///
     /// **This is the one lock in the library held across an `Io` operation**, and
     /// deliberately: a session's `append` *is* a write, so the alternative is two
     /// concurrent appends racing `staged.length` — landing on the same offset and
     /// losing an update — or one closing the temp file while the other writes to
-    /// its descriptor, which lands in whatever file inherits that number next.
+    /// its descriptor, which lands in whatever file inherits that number next. An
+    /// in-place append has the same shape, reading the end and then writing at it,
+    /// and is held for the same reason.
     /// Serialising them is the semantics, not a workaround — not a claim that
     /// waiting is cheap. `std.Io.RwLock` defers to the installed `Io`, and on
     /// `std.Io.Threaded` a waiter parks a pool thread like any other blocking
@@ -174,17 +219,45 @@ pub const FileBackend = struct {
     /// Confines this backend to `path`, or releases it back to the whole filesystem.
     ///
     /// The confinement lasts until it is replaced, so it holds across a session's
-    /// `open`, appends, and `save`. `path` need not outlive the call. Passing null
-    /// removes the confinement, which is what an unrooted backend already is.
+    /// `open`, appends, and `save`. `path` need not outlive the call, and an
+    /// operation already resolving through the previous root is unaffected. Passing
+    /// null removes the confinement, which is what an unrooted backend already is.
     ///
+    /// - `io`: I/O implementation the lock waits through.
     /// - `path`: Directory every address should resolve beneath, or null for none.
-    pub fn setRoot(self: *Self, path: ?[]const u8) mod.StorageError!void {
+    pub fn setRoot(self: *Self, io: std.Io, path: ?[]const u8) mod.StorageError!void {
         // Copied so the value outlives the caller's buffer, which for the FFI is a
         // C string that may be freed the moment the submitting call returns.
         const copy = if (path) |text| try self.allocator.dupe(u8, text) else null;
-        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.root_lock.lockUncancelable(io);
+        // The FFI states a root on every call, so an unchanged one is the common
+        // case and costs no swap.
+        const unchanged = if (self.root) |current|
+            (if (copy) |next| std.mem.eql(u8, current, next) else false)
+        else
+            copy == null;
+        if (unchanged) {
+            self.root_lock.unlock(io);
+            if (copy) |text| self.allocator.free(text);
+            return;
+        }
+        const previous = if (self.owns_root) self.root else null;
         self.root = copy;
         self.owns_root = copy != null;
+        self.root_lock.unlock(io);
+        // No reader borrows `root`, so the old one can go as soon as it is unseen.
+        if (previous) |old| self.allocator.free(old);
+    }
+
+    /// Copies the root this backend is confined to, or reports there is none.
+    ///
+    /// - `io`: I/O implementation the lock waits through.
+    /// - Returns: The root, owned by the caller, or null when unconfined.
+    pub fn rootCopy(self: *Self, io: std.Io) mod.StorageError!?[]const u8 {
+        self.root_lock.lockUncancelable(io);
+        defer self.root_lock.unlock(io);
+        const root = self.root orelse return null;
+        return try self.allocator.dupe(u8, root);
     }
 
     /// Releases the backend, discarding any staged replacement and any owned root.
@@ -219,9 +292,18 @@ pub const FileBackend = struct {
             return mod.StorageError.Permanent;
         }
 
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         errdefer self.allocator.free(path);
         try Self.ensureParent(io, path);
+
+        // The rename that commits replaces the destination's inode, and its mode
+        // with it, so a replacement takes the permissions of what it replaces — a
+        // `0600` file must not come back `0644`, nor be readable as `0644` while it
+        // is staged. A new asset takes the platform default, as any create does.
+        const existing: ?std.Io.File.Permissions = if (try Self.statPath(io, path)) |stat|
+            (if (stat.kind == .file) stat.permissions else null)
+        else
+            null;
 
         // Staged in a sibling temp file, so the destination is untouched for the
         // whole session and the rename that commits it never crosses a filesystem.
@@ -235,10 +317,20 @@ pub const FileBackend = struct {
         var attempts: u8 = 0;
         while (true) {
             const temp = try self.temporaryPath(io, path);
-            const file = std.Io.Dir.createFileAbsolute(io, temp, .{ .exclusive = true }) catch |err| {
+            const file = std.Io.Dir.createFileAbsolute(io, temp, .{
+                .exclusive = true,
+                .permissions = existing orelse .default_file,
+            }) catch |err| {
                 self.allocator.free(temp);
                 attempts += 1;
                 if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) continue;
+                return Self.mapError(err);
+            };
+            // `umask` can only narrow the create, so the exact mode is set as well.
+            if (existing) |permissions| file.setPermissions(io, permissions) catch |err| {
+                file.close(io);
+                Self.discardTemp(io, temp);
+                self.allocator.free(temp);
                 return Self.mapError(err);
             };
             self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io };
@@ -286,7 +378,7 @@ pub const FileBackend = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         var file = try Self.openRead(io, node, path);
@@ -322,7 +414,7 @@ pub const FileBackend = struct {
     /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.
     pub fn streamTo(self: *Self, io: std.Io, node: *mod.Node, sink: *std.Io.Writer, range: mod.Range) mod.StorageError!void {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         var file = try Self.openRead(io, node, path);
@@ -405,23 +497,26 @@ pub const FileBackend = struct {
     /// Appends to the end of an asset that must already exist.
     ///
     /// The bytes are visible to readers on return but need not have reached the
-    /// storage medium; `save` is what makes them durable.
+    /// storage medium; `save` is what makes them durable. Two appends through this
+    /// node both land, in an undefined order; two through different nodes at one
+    /// path can still overwrite each other, since `std.Io` has no `O_APPEND`.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        {
-            try self.lockExclusive(io);
-            defer self.lock.unlock(io);
+        // Held across the in-place branch too, not only the session one: the end is
+        // read and then written at, and two appends reading the same end would land
+        // on one offset and lose the first.
+        try self.lockExclusive(io);
+        defer self.lock.unlock(io);
 
-            if (self.staged) |*staged| {
-                staged.file.writePositionalAll(io, bytes, staged.length) catch |err| {
-                    return Self.mapError(err);
-                };
-                staged.length += bytes.len;
-                return;
-            }
+        if (self.staged) |*staged| {
+            staged.file.writePositionalAll(io, bytes, staged.length) catch |err| {
+                return Self.mapError(err);
+            };
+            staged.length += bytes.len;
+            return;
         }
 
         var file = try self.openMutable(io, node);
@@ -526,7 +621,7 @@ pub const FileBackend = struct {
     /// - `node`: The directory whose contents are walked.
     /// - Returns: An open walk; the caller must close it.
     pub fn enumerate(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.NodeIterator {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         errdefer self.allocator.free(path);
 
         var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| {
@@ -552,7 +647,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset whose attributes are filled in.
     pub fn fetchAttributes(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
@@ -586,10 +681,13 @@ pub const FileBackend = struct {
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        const path = try self.absolutePath(node);
+        const path = try self.absoluteLinkPath(io, node);
         defer self.allocator.free(path);
 
-        const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
+        // The leaf itself, not what it points at: a link is unlinked as the entry it
+        // is, so a dangling one — which a following stat reports as absent — can be
+        // removed, and so can one pointing at a directory, as `rm` would.
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return Self.mapError(err);
         if (stat.kind == .directory) return mod.StorageError.NotADirectory;
 
         std.Io.Dir.deleteFileAbsolute(io, path) catch |err| return Self.mapError(err);
@@ -628,15 +726,18 @@ pub const FileBackend = struct {
         // The destination is resolved through *this* backend too, which is only
         // correct because the roots have to match.
         const dest_root = switch (dest.backend) {
-            .file => |backend| backend.root,
+            .file => |*backend| try backend.rootCopy(io),
             else => return mod.StorageError.InvalidUrl,
         };
-        if (!Self.sameRoot(self.root, dest_root)) {
+        defer if (dest_root) |text| self.allocator.free(text);
+        const own_root = try self.rootCopy(io);
+        defer if (own_root) |text| self.allocator.free(text);
+        if (!Self.sameRoot(own_root, dest_root)) {
             log.debug("{s}:{d} :: move between differently rooted backends", .{ @src().file, @src().line });
             return mod.StorageError.InvalidUrl;
         }
 
-        const source_path = try self.absolutePath(node);
+        const source_path = try self.absolutePath(io, node);
         defer self.allocator.free(source_path);
         const source = try Self.statPath(io, source_path) orelse return mod.StorageError.NotFound;
 
@@ -654,6 +755,14 @@ pub const FileBackend = struct {
         // it had just written. Compared after resolution, because nesting is what
         // makes two different-looking addresses converge on one asset.
         if (std.mem.eql(u8, source_path, target.path)) return target.url;
+
+        // A directory cannot move inside itself — `rename(2)` refuses it with
+        // `EINVAL`, which reaches no storage error of its own — so it is refused
+        // here as the malformed request it is, on the same terms as `memory://`.
+        if (source_is_directory and Self.isInside(Self.withoutTrailingSeparator(source_path), target.path)) {
+            log.debug("{s}:{d} :: a directory cannot move inside itself [{s}]", .{ @src().file, @src().line, target.path });
+            return mod.StorageError.InvalidUrl;
+        }
 
         // `mv` refuses rather than building the tree, and so does this. A session
         // creates its parents; a move does not, which is the one place the two
@@ -687,6 +796,45 @@ pub const FileBackend = struct {
         return target.url;
     }
 
+    /// Reports the bytes free to this user on the volume holding the path.
+    ///
+    /// A path that does not exist yet (a directory about to be created) reports
+    /// its nearest existing ancestor's volume. Answered on Darwin only; other
+    /// platforms report null, for unknown. A path the process cannot reach is
+    /// `Permission` rather than a measurement of some ancestor, which could sit on
+    /// a different volume.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address whose volume to measure.
+    /// - Returns: The available bytes, or null when the platform does not say.
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+        if (comptime !mod.is_darwin) return null;
+        // `statfs` has no `std.Io` spelling, so the measurement itself is a plain
+        // blocking syscall; the `Io` serves only the confinement check.
+        const path = try self.absolutePath(io, node);
+        defer self.allocator.free(path);
+        var current: []const u8 = path;
+        while (true) {
+            const terminated = self.allocator.dupeSentinel(u8, current, 0) catch return mod.StorageError.OutOfMemory;
+            defer self.allocator.free(terminated);
+            var stats: DarwinStatfs = undefined;
+            const status = darwinStatfs(terminated.ptr, &stats);
+            if (status == 0) return std.math.mul(u64, stats.f_bavail, stats.f_bsize) catch std.math.maxInt(u64);
+            // Only absence walks up: an ancestor measures the volume a missing path
+            // would be created on, which is not true of a path that is there but
+            // unreachable — a mount point beneath it may be another volume.
+            switch (std.c.errno(status)) {
+                .NOENT, .NOTDIR => {},
+                .ACCES, .PERM => return mod.StorageError.Permission,
+                else => |code| {
+                    log.debug("{s}:{d} :: statfs failed [{s}] [{t}]", .{ @src().file, @src().line, current, code });
+                    return mod.StorageError.Permanent;
+                },
+            }
+            current = std.Io.Dir.path.dirname(current) orelse return null;
+        }
+    }
+
     /// Reports whether anything exists at the path, file or directory.
     ///
     /// Directories count, unlike in `read`, because the question is presence
@@ -696,7 +844,7 @@ pub const FileBackend = struct {
     /// - `node`: The asset or directory to test for.
     /// - Returns: Whether anything exists at the address.
     pub fn exists(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!bool {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
         return try Self.statPath(io, path) != null;
     }
@@ -712,7 +860,7 @@ pub const FileBackend = struct {
     /// - `node`: The directory to create.
     /// - `mode`: The POSIX mode for the leaf, or null for the platform default.
     pub fn createDirectory(self: *Self, io: std.Io, node: *mod.Node, mode: ?u32) mod.StorageError!void {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
         const target = Self.withoutTrailingSeparator(path);
 
@@ -745,7 +893,7 @@ pub const FileBackend = struct {
     /// - `node`: The asset or directory whose mode is set.
     /// - `mode`: The POSIX mode to apply; only the permission bits are used.
     pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         if (try Self.statPath(io, path) == null) return mod.StorageError.NotFound;
@@ -756,21 +904,30 @@ pub const FileBackend = struct {
     ///
     /// The leaf is examined without following links, so an address naming a link to
     /// a directory is `NotADirectory` rather than a way to empty whatever it points
-    /// at; inside the tree every link is unlinked, never descended. An empty path, or
-    /// one resolving to a filesystem root, is refused with `InvalidUrl`. Not atomic
-    /// and not durable.
+    /// at; inside the tree every link is unlinked, never descended. An empty path,
+    /// one whose last segment is `.` or `..`, or one resolving to a filesystem root,
+    /// is refused with `InvalidUrl`. Not atomic and not durable.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory to remove.
     pub fn removeTree(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         // An empty path is the filesystem root, the home, or a rooted backend's own
         // root — never something a caller means to empty by accident.
-        if (std.mem.trimEnd(u8, node.path(), "/").len == 0) {
+        const trimmed = std.mem.trimEnd(u8, node.path(), "/");
+        if (trimmed.len == 0) {
             log.debug("{s}:{d} :: refusing to remove a root [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.InvalidUrl;
         }
+        // Nor is a `.` or `..` leaf, which names its parent or grandparent under a
+        // spelling the check above cannot see: `<root>/.` is the root itself, and
+        // `deleteTree` on it empties every child before failing on the last step.
+        const leaf = std.Io.Dir.path.basenamePosix(trimmed);
+        if (std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) {
+            log.debug("{s}:{d} :: refusing a relative leaf [{s}]", .{ @src().file, @src().line, node.urlString() });
+            return mod.StorageError.InvalidUrl;
+        }
 
-        const path = try self.absolutePath(node);
+        const path = try self.absoluteLinkPath(io, node);
         defer self.allocator.free(path);
         const target = Self.withoutTrailingSeparator(path);
         if (std.Io.Dir.path.dirname(target) == null) {
@@ -805,7 +962,7 @@ pub const FileBackend = struct {
     /// - Returns: The open file; the caller must close it.
     pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         if (options.create) {
@@ -853,7 +1010,9 @@ pub const FileBackend = struct {
 
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
-        if (self.root) |root| {
+        const confined = try self.rootCopy(io);
+        defer if (confined) |root| self.allocator.free(root);
+        if (confined) |root| {
             const inside = try self.beneath(io, root, real);
             mod.NodeUrl.writePathUrl(&text.writer, "file", inside, is_directory) catch return mod.StorageError.OutOfMemory;
         } else {
@@ -871,7 +1030,7 @@ pub const FileBackend = struct {
     /// - `node`: The address to resolve.
     /// - Returns: The real path, owned by the caller; `NotFound` for nothing there or a dangling link.
     pub fn realPathOwned(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]u8 {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io, Self.withoutTrailingSeparator(path), self.allocator) catch |err| {
             log.debug("{s}:{d} :: cannot resolve [{s}] [{t}]", .{ @src().file, @src().line, path, err });
@@ -893,12 +1052,81 @@ pub const FileBackend = struct {
         const real_root = std.Io.Dir.realPathFileAbsoluteAlloc(io, root, self.allocator) catch |err| return Self.mapError(err);
         defer self.allocator.free(real_root);
         if (std.mem.eql(u8, real, real_root)) return real[real.len..];
-        const inside = std.mem.startsWith(u8, real, real_root) and std.Io.Dir.path.isSep(real[real_root.len]);
-        if (!inside) {
+        if (!Self.isInside(real_root, real)) {
             log.debug("{s}:{d} :: links lead out of the root [{s}] [{s}]", .{ @src().file, @src().line, root, real });
             return mod.StorageError.InvalidUrl;
         }
         return real[real_root.len + 1 ..];
+    }
+
+    /// Refuses a path whose links lead out of `root`.
+    ///
+    /// The lexical check sees only the spelling, and every open, stat and chmod
+    /// follows links — so a link inside a rooted tree pointing out of it was a way
+    /// through. The deepest component that exists is resolved and must sit beneath
+    /// the root's own real path; a component that exists but cannot be resolved, a
+    /// dangling link, is refused too, since what it would create cannot be checked.
+    /// A link swapped in after the check can still race it.
+    ///
+    /// - `io`: I/O implementation the resolution runs under.
+    /// - `root`: The root the path was joined onto.
+    /// - `path`: The joined path.
+    /// - `follows_leaf`: Whether a link at `path` itself is followed by the operation.
+    pub fn requireBeneath(self: *Self, io: std.Io, root: []const u8, path: []const u8, follows_leaf: bool) mod.StorageError!void {
+        // Nothing can exist beneath a root that does not, so there is no link to find.
+        const real_root = std.Io.Dir.realPathFileAbsoluteAlloc(io, root, self.allocator) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return Self.mapError(err),
+        };
+        defer self.allocator.free(real_root);
+
+        const trimmed = Self.withoutTrailingSeparator(path);
+        var candidate: []const u8 = if (follows_leaf) trimmed else std.Io.Dir.path.dirname(trimmed) orelse return;
+        while (true) {
+            const real = std.Io.Dir.realPathFileAbsoluteAlloc(io, candidate, self.allocator) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => {
+                    // Absent outright, or present as something that resolves to
+                    // nothing — only the first lets the walk go on up.
+                    if (std.Io.Dir.cwd().statFile(io, candidate, .{ .follow_symlinks = false })) |_| {
+                        log.debug("{s}:{d} :: dangling link inside a root [{s}]", .{ @src().file, @src().line, candidate });
+                        return mod.StorageError.InvalidUrl;
+                    } else |_| {}
+                    candidate = std.Io.Dir.path.dirname(candidate) orelse return;
+                    continue;
+                },
+                else => return Self.mapError(err),
+            };
+            defer self.allocator.free(real);
+            if (std.mem.eql(u8, real, real_root) or Self.isInside(real_root, real)) return;
+            log.debug("{s}:{d} :: links lead out of the root [{s}] [{s}]", .{ @src().file, @src().line, root, real });
+            return mod.StorageError.InvalidUrl;
+        }
+    }
+
+    /// Reports whether a real path sits strictly beneath a real root.
+    ///
+    /// A prefix test alone would put `/rootling` beneath `/root`, so the byte after
+    /// the prefix must be a separator — or the root must itself end in one, as `/`
+    /// does.
+    ///
+    /// - `real_root`: The root's real path.
+    /// - `real`: The real path to place.
+    /// - Returns: Whether `real` is beneath `real_root`.
+    fn isInside(real_root: []const u8, real: []const u8) bool {
+        if (!std.mem.startsWith(u8, real, real_root) or real.len == real_root.len) return false;
+        if (real_root.len > 0 and std.Io.Dir.path.isSep(real_root[real_root.len - 1])) return true;
+        return std.Io.Dir.path.isSep(real[real_root.len]);
+    }
+
+    /// Reports whether a directory entry is a session's temp file.
+    ///
+    /// Such a file is staging, not an asset: it appears for as long as a session is
+    /// open, or for good after a crash, and listing it would show half a write.
+    ///
+    /// - `name`: The entry's name, without its directory.
+    /// - Returns: Whether it is named as a temp file.
+    pub fn isTempName(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, Self.temp_prefix) and std.mem.endsWith(u8, name, Self.temp_suffix);
     }
 
     /// Reports whether a path names a directory, following links.
@@ -938,7 +1166,7 @@ pub const FileBackend = struct {
     /// - `base_url`: The canonical address each child's URL is built beneath.
     /// - Returns: An open listing; the caller must close it.
     pub fn listChildren(self: *Self, io: std.Io, node: *mod.Node, base_url: []const u8) mod.StorageError!mod.NodeIterator {
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| {
@@ -955,6 +1183,7 @@ pub const FileBackend = struct {
         var entries = dir.iterate();
         while (true) {
             const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
+            if (Self.isTempName(entry.name)) continue;
             const is_directory = switch (entry.kind) {
                 .directory => true,
                 // Resolved through, so a link to a directory lists as the directory
@@ -991,13 +1220,25 @@ pub const FileBackend = struct {
     /// - `path`: The node's decoded path, relative to the root it is joined onto.
     /// - Returns: Whether the path stays inside.
     pub fn isConfined(path: []const u8) bool {
+        return Self.isConfinedOn(path, mod.is_windows);
+    }
+
+    /// `isConfined` for a chosen platform, so the Windows rules are testable on any.
+    ///
+    /// - `path`: The decoded path, without its leading slash.
+    /// - `windows`: Whether `\` separates segments and `:` names a drive.
+    /// - Returns: Whether the path stays beneath whatever it is joined onto.
+    fn isConfinedOn(path: []const u8, windows: bool) bool {
         // An absolute path is not relative to anything, and a `..` segment is the
         // whole of how a relative one climbs out. Both are refused; a `.` segment
-        // is harmless but pointless, and is left alone.
-        if (std.mem.startsWith(u8, path, "/")) return false;
-        if (mod.is_windows and std.mem.findScalar(u8, path, ':') != null) return false;
+        // is harmless but pointless, and is left alone. On Windows a `\` is a
+        // separator too — `%5C` decodes into one — so `..\..\x` is three segments
+        // there, not one name.
+        const separators: []const u8 = if (windows) "/\\" else "/";
+        if (path.len > 0 and std.mem.findScalar(u8, separators, path[0]) != null) return false;
+        if (windows and std.mem.findScalar(u8, path, ':') != null) return false;
 
-        var walk = std.mem.splitScalar(u8, path, '/');
+        var walk = std.mem.splitAny(u8, path, separators);
         while (walk.next()) |segment| {
             if (std.mem.eql(u8, segment, "..")) return false;
         }
@@ -1093,7 +1334,7 @@ pub const FileBackend = struct {
     fn openMutable(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!std.Io.File {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
 
-        const path = try self.absolutePath(node);
+        const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
         return std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }) catch |err| {
@@ -1124,33 +1365,20 @@ pub const FileBackend = struct {
     /// Stats a path, or null when nothing is there.
     ///
     /// Absence is an answer rather than an error, so the callers that ask "is
-    /// anything there" need no error handling at all.
+    /// anything there" need no error handling at all. Links are followed.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The filesystem path to stat.
     /// - Returns: The file's metadata, or null when nothing is there.
     fn statPath(io: std.Io, path: []const u8) mod.StorageError!?std.Io.File.Stat {
-        var file = std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only }) catch |err| {
-            return switch (err) {
-                error.FileNotFound => null,
-                // A directory refuses a plain open on some platforms; fall back to
-                // opening it as a directory so `exists` and `remove` can tell the
-                // difference between "absent" and "not a file".
-                error.IsDir => {
-                    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch |dir_err| {
-                        return switch (dir_err) {
-                            error.FileNotFound => null,
-                            else => Self.mapError(dir_err),
-                        };
-                    };
-                    defer dir.close(io);
-                    return dir.stat(io) catch |stat_err| Self.mapError(stat_err);
-                },
-                else => Self.mapError(err),
-            };
+        // Stat by path rather than through an open: opening a FIFO blocks until a
+        // writer appears, and opening a mode-000 file fails — so `exists` would hang
+        // on the one and report `Permission` for the other, where a stat needs no
+        // access to the file at all.
+        return std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => Self.mapError(err),
         };
-        defer file.close(io);
-        return file.stat(io) catch |err| Self.mapError(err);
     }
 
     /// Sets a path's POSIX mode, or does nothing on Windows, which has none.
@@ -1326,7 +1554,7 @@ pub const FileBackend = struct {
         // Resolved through this backend rather than the destination's own, which the
         // matching-root check in `move` is what makes correct — and it is what puts
         // the escape check on the destination as well as the source.
-        const dest_path = try self.absolutePath(dest);
+        const dest_path = try self.absolutePath(io, dest);
         defer self.allocator.free(dest_path);
 
         const existing = try Self.statPath(io, dest_path);
@@ -1579,8 +1807,12 @@ pub const FileBackend = struct {
         var seed: [8]u8 = undefined;
         io.random(&seed);
         const ticket = sequence.fetchAdd(1, .monotonic);
-        return self.allocator.print("{s}.zigstorage-{x}-{d}.tmp", .{
-            path, std.mem.readInt(u64, &seed, .little), ticket,
+        // A fixed-length name beside the destination rather than its own name plus
+        // a suffix: the suffix pushed any name over about 210 bytes past the
+        // filesystem's limit, and a session on it failed `Permanent`.
+        const directory = std.Io.Dir.path.dirname(path) orelse ".";
+        return self.allocator.print("{s}{c}{s}{x}-{d}{s}", .{
+            directory, std.Io.Dir.path.sep, Self.temp_prefix, std.mem.readInt(u64, &seed, .little), ticket, Self.temp_suffix,
         });
     }
 
@@ -1589,14 +1821,40 @@ pub const FileBackend = struct {
     /// The single translation from address to path, so the platform difference in
     /// how a path is rooted is decided once rather than at each operation.
     ///
+    /// - `io`: I/O implementation the confinement check runs under.
     /// - `node`: The `file://` address to convert.
     /// - Returns: The filesystem path, owned by the caller.
-    fn absolutePath(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
+    fn absolutePath(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]const u8 {
+        return self.resolvePath(io, node, true);
+    }
+
+    /// Converts a `file://` address into a path, for an operation acting on a link
+    /// rather than through it.
+    ///
+    /// `absolutePath` for `remove` and `removeTree`, which unlink or refuse a link
+    /// without following it — so a link leading out of a rooted backend can still be
+    /// removed, while its parents are held to the root as always.
+    ///
+    /// - `io`: I/O implementation the confinement check runs under.
+    /// - `node`: The `file://` address to convert.
+    /// - Returns: The filesystem path, owned by the caller.
+    fn absoluteLinkPath(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]const u8 {
+        return self.resolvePath(io, node, false);
+    }
+
+    /// Converts a `file://` address into the filesystem path it names.
+    ///
+    /// - `io`: I/O implementation the confinement check runs under.
+    /// - `node`: The `file://` address to convert.
+    /// - `follows_leaf`: Whether the operation follows a link at the address itself.
+    /// - Returns: The filesystem path, owned by the caller.
+    fn resolvePath(self: *Self, io: std.Io, node: *mod.Node, follows_leaf: bool) mod.StorageError![]const u8 {
         const path = node.path();
 
         // Confined: the address names a place *inside* the root, so the two are
         // joined and the result has to still be inside it.
-        if (self.root) |root| {
+        if (try self.rootCopy(io)) |root| {
+            defer self.allocator.free(root);
             // A home address resolves to somewhere absolute, which is an escape by
             // any other name — refused here rather than expanded, on the same terms
             // as a `..` segment. This is what keeps the feature from punching a hole
@@ -1616,6 +1874,9 @@ pub const FileBackend = struct {
             const joined = self.allocator.print("{s}/{s}", .{ root, path }) catch {
                 return mod.StorageError.OutOfMemory;
             };
+            errdefer self.allocator.free(joined);
+            // The spelling is beneath the root; a link inside it can still lead out.
+            try self.requireBeneath(io, root, joined, follows_leaf);
             return joined;
         }
 
@@ -1625,9 +1886,31 @@ pub const FileBackend = struct {
         if (Self.homeRelative(node)) |rest| return self.expandHome(rest);
 
         // `Node.path` strips the leading separator; on POSIX the resource is
-        // rooted, while a Windows URL already carries its drive letter.
-        if (mod.is_windows) return self.allocator.dupe(u8, path);
+        // rooted, while a Windows URL already carries its drive letter — or names a
+        // UNC server in its authority.
+        if (mod.is_windows) return Self.windowsPath(self.allocator, node.host(), path);
         return self.allocator.print("/{s}", .{path});
+    }
+
+    /// Spells an unrooted `file://` address as a Windows path.
+    ///
+    /// A `localhost` authority is the local machine, and the path already opens with
+    /// its drive. Any other authority is a UNC server — `file://server/share/f` is
+    /// `\\server\share\f` — which `initPath` spells that way and which, read as a
+    /// drive-relative path, named a different file on the current drive. Taken apart
+    /// from `absolutePath` so the rule is testable off Windows.
+    ///
+    /// - `allocator`: Allocator the path is drawn from.
+    /// - `host`: The address's authority.
+    /// - `path`: The address's path, without its leading slash.
+    /// - Returns: The Windows path, owned by the caller.
+    fn windowsPath(allocator: std.mem.Allocator, host: []const u8, path: []const u8) mod.StorageError![]const u8 {
+        if (std.ascii.eqlIgnoreCase(host, mod.NodeUrl.default_host)) {
+            return allocator.dupe(u8, path) catch mod.StorageError.OutOfMemory;
+        }
+        const spelled = allocator.print("\\\\{s}\\{s}", .{ host, path }) catch return mod.StorageError.OutOfMemory;
+        std.mem.replaceScalar(u8, spelled, '/', '\\');
+        return spelled;
     }
 
     /// Converts an `Io.Timestamp` into Unix seconds.
@@ -1645,70 +1928,14 @@ pub const FileBackend = struct {
 // -----------------------------------------------------------------------------
 // Unit Tests
 
-/// A throwaway directory under the system temp dir, removed on `deinit`.
-const TempDirectory = struct {
-    const Self = @This();
-
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-
-    /// Creates a uniquely named throwaway directory.
-    ///
-    /// Randomly named rather than derived from the label alone, because the suite
-    /// runs in parallel: two cases sharing a directory would delete each other's
-    /// assets, and that failure reads as a bug in the backend rather than in the
-    /// fixture.
-    ///
-    /// - `allocator`: Allocator to draw from.
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `label`: Name fragment, so parallel tests do not collide.
-    /// - Returns: The initialised value.
-    fn init(allocator: std.mem.Allocator, io: std.Io, label: []const u8) !Self {
-        var seed: [8]u8 = undefined;
-        io.random(&seed);
-        const path = try allocator.print("/tmp/zigstorage-{s}-{x}", .{
-            label,
-            std.mem.readInt(u64, &seed, .little),
-        });
-        errdefer allocator.free(path);
-        try std.Io.Dir.cwd().createDirPath(io, path);
-        return .{ .allocator = allocator, .io = io, .path = path };
-    }
-
-    /// Removes the directory and everything under it.
-    ///
-    /// A failure here is logged rather than raised: the directory is under the
-    /// system temp root, so a leaked one is untidy rather than harmful, and
-    /// failing the teardown would mask whatever the test was actually asserting.
-    fn deinit(self: *Self) void {
-        std.Io.Dir.cwd().deleteTree(self.io, self.path) catch |err| {
-            log.warn("{s}:{d} :: leaked temp dir [{s}] [{t}]", .{ @src().file, @src().line, self.path, err });
-        };
-        self.allocator.free(self.path);
-    }
-
-    /// Reports the `file://` URL prefix addressing this directory.
-    ///
-    /// The conformance suite is generic over the backend and addresses assets by
-    /// prefix, so this is what binds those shared cases to this fixture's
-    /// directory.
-    ///
-    /// - `buffer`: Where the URL is written.
-    /// - Returns: The URL prefix, written into `buffer`.
-    fn urlPrefix(self: Self, buffer: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, "file://{s}", .{self.path});
-    }
-};
-
 test "a confined backend resolves beneath its root" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var directory = try TempDirectory.init(allocator, io, "rooted");
+    var directory = try mod.Scratch.init();
     defer directory.deinit();
 
-    var backend = mod.FileBackend.initRooted(allocator, directory.path);
+    var backend = mod.FileBackend.initRooted(allocator, directory.base);
     defer backend.deinit();
 
     // The address names a place inside the root, so it is joined onto it rather
@@ -1729,10 +1956,10 @@ test "a confined backend refuses an address that climbs out" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var directory = try TempDirectory.init(allocator, io, "escape");
+    var directory = try mod.Scratch.init();
     defer directory.deinit();
 
-    var backend = mod.FileBackend.initRooted(allocator, directory.path);
+    var backend = mod.FileBackend.initRooted(allocator, directory.base);
     defer backend.deinit();
 
     // Every spelling of the climb, including the one the URL layer decodes into a
@@ -1754,14 +1981,14 @@ test "an unrooted backend still addresses the filesystem directly" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var directory = try TempDirectory.init(allocator, io, "unrooted");
+    var directory = try mod.Scratch.init();
     defer directory.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    var buffer: [512]u8 = undefined;
-    const url = try std.fmt.bufPrint(&buffer, "file://{s}/plain.txt", .{directory.path});
+    const url = try directory.url("plain.txt");
+    defer allocator.free(url);
     var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
     defer node.deinit();
 
@@ -1777,7 +2004,7 @@ test "confinement survives being replaced" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var directory = try TempDirectory.init(allocator, io, "setroot");
+    var directory = try mod.Scratch.init();
     defer directory.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
@@ -1785,8 +2012,8 @@ test "confinement survives being replaced" {
 
     // Copied rather than borrowed, so a caller's buffer need not outlive the call.
     var scratch: [512]u8 = undefined;
-    const copy = try std.fmt.bufPrint(&scratch, "{s}", .{directory.path});
-    try backend.setRoot(copy);
+    const copy = try std.fmt.bufPrint(&scratch, "{s}", .{directory.base});
+    try backend.setRoot(io, copy);
     @memset(&scratch, 0);
 
     var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///kept.txt");
@@ -1801,14 +2028,14 @@ test "file backend passes the conformance suite" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "conformance");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    var buffer: [128]u8 = undefined;
-    const prefix = try temp.urlPrefix(&buffer);
+    const prefix = try temp.url("");
+    defer allocator.free(prefix);
 
     try mod.Conformance.runAll(mod.FileBackend, &backend, allocator, io, prefix);
 }
@@ -1831,13 +2058,13 @@ test "file backend creates a directory tree with an exact leaf mode" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "mkdir");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/one/two/three/", .{temp.path});
+    const url = try temp.url("one/two/three/");
     defer allocator.free(url);
     var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
     defer node.deinit();
@@ -1845,7 +2072,7 @@ test "file backend creates a directory tree with an exact leaf mode" {
     // A mode the default umask would narrow, so passing proves it was set rather
     // than merely requested at creation.
     try backend.createDirectory(io, &node, 0o770);
-    const leaf = try allocator.print("{s}/one/two/three", .{temp.path});
+    const leaf = try allocator.print("{s}/one/two/three", .{temp.base});
     defer allocator.free(leaf);
     try std.testing.expectEqual(@as(u32, 0o770), try modeOf(io, leaf));
     try std.testing.expect(try backend.exists(io, &node));
@@ -1861,26 +2088,26 @@ test "file backend refuses a directory where an asset stands" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "mkdir-file");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const file_url = try allocator.print("file://{s}/occupied", .{temp.path});
+    const file_url = try temp.url("occupied");
     defer allocator.free(file_url);
     var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
     defer file.deinit();
     try backend.open(io, &file);
     try backend.save(io, &file);
 
-    const leaf_url = try allocator.print("file://{s}/occupied/", .{temp.path});
+    const leaf_url = try temp.url("occupied/");
     defer allocator.free(leaf_url);
     var leaf = try mod.Node.init(allocator, io, .{ .block = .empty }, leaf_url);
     defer leaf.deinit();
     try std.testing.expectError(mod.StorageError.NotADirectory, backend.createDirectory(io, &leaf, null));
 
-    const nested_url = try allocator.print("file://{s}/occupied/below/", .{temp.path});
+    const nested_url = try temp.url("occupied/below/");
     defer allocator.free(nested_url);
     var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, nested_url);
     defer nested.deinit();
@@ -1892,13 +2119,13 @@ test "file backend sets the mode of an asset and a directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "chmod");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const file_url = try allocator.print("file://{s}/secret.txt", .{temp.path});
+    const file_url = try temp.url("secret.txt");
     defer allocator.free(file_url);
     var file = try mod.Node.init(allocator, io, .{ .block = .empty }, file_url);
     defer file.deinit();
@@ -1907,20 +2134,20 @@ test "file backend sets the mode of an asset and a directory" {
     try backend.save(io, &file);
 
     try backend.setPermissions(io, &file, 0o600);
-    const file_path = try allocator.print("{s}/secret.txt", .{temp.path});
+    const file_path = try allocator.print("{s}/secret.txt", .{temp.base});
     defer allocator.free(file_path);
     try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, file_path));
 
-    const dir_url = try allocator.print("file://{s}/", .{temp.path});
+    const dir_url = try temp.url("");
     defer allocator.free(dir_url);
     var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
     defer dir.deinit();
     try backend.setPermissions(io, &dir, 0o750);
-    try std.testing.expectEqual(@as(u32, 0o750), try modeOf(io, temp.path));
+    try std.testing.expectEqual(@as(u32, 0o750), try modeOf(io, temp.base));
     // Restored so the fixture's teardown is not at the mercy of the mode.
     try backend.setPermissions(io, &dir, 0o700);
 
-    const missing_url = try allocator.print("file://{s}/absent.txt", .{temp.path});
+    const missing_url = try temp.url("absent.txt");
     defer allocator.free(missing_url);
     var missing = try mod.Node.init(allocator, io, .{ .block = .empty }, missing_url);
     defer missing.deinit();
@@ -1931,27 +2158,27 @@ test "file backend lists one level, marking directories" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "list");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
     for ([_][]const u8{ "top.txt", "sub/inner.txt" }) |name| {
-        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
+        const url = try temp.url(name);
         defer allocator.free(url);
         var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
         defer asset.deinit();
         try backend.open(io, &asset);
         try backend.save(io, &asset);
     }
-    const empty_url = try allocator.print("file://{s}/empty/", .{temp.path});
+    const empty_url = try temp.url("empty/");
     defer allocator.free(empty_url);
     var empty = try mod.Node.init(allocator, io, .{ .block = .empty }, empty_url);
     defer empty.deinit();
     try backend.createDirectory(io, &empty, null);
 
-    const dir_url = try allocator.print("file://{s}", .{temp.path});
+    const dir_url = try temp.url("");
     defer allocator.free(dir_url);
     var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
     defer dir.deinit();
@@ -1982,7 +2209,7 @@ test "file backend removes a tree without following a link out of it" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "rmtree");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
@@ -1990,31 +2217,31 @@ test "file backend removes a tree without following a link out of it" {
 
     // Something outside the tree, reachable from inside it only through a link.
     for ([_][]const u8{ "outside/keep.txt", "tree/own.txt", "tree/nested/deep.txt" }) |name| {
-        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
+        const url = try temp.url(name);
         defer allocator.free(url);
         var asset = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
         defer asset.deinit();
         try backend.open(io, &asset);
         try backend.save(io, &asset);
     }
-    const outside = try allocator.print("{s}/outside", .{temp.path});
+    const outside = try allocator.print("{s}/outside", .{temp.base});
     defer allocator.free(outside);
-    const inner_link = try allocator.print("{s}/tree/link", .{temp.path});
+    const inner_link = try allocator.print("{s}/tree/link", .{temp.base});
     defer allocator.free(inner_link);
-    const outer_link = try allocator.print("{s}/alias", .{temp.path});
+    const outer_link = try allocator.print("{s}/alias", .{temp.base});
     defer allocator.free(outer_link);
     try std.Io.Dir.symLinkAbsolute(io, outside, inner_link, .{ .is_directory = true });
     try std.Io.Dir.symLinkAbsolute(io, outside, outer_link, .{ .is_directory = true });
 
     // An address naming a link is not a directory to empty, even though following it
     // would reach one.
-    const alias_url = try allocator.print("file://{s}/alias/", .{temp.path});
+    const alias_url = try temp.url("alias/");
     defer allocator.free(alias_url);
     var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, alias_url);
     defer alias.deinit();
     try std.testing.expectError(mod.StorageError.NotADirectory, backend.removeTree(io, &alias));
 
-    const tree_url = try allocator.print("file://{s}/tree/", .{temp.path});
+    const tree_url = try temp.url("tree/");
     defer allocator.free(tree_url);
     var tree = try mod.Node.init(allocator, io, .{ .block = .empty }, tree_url);
     defer tree.deinit();
@@ -2022,7 +2249,7 @@ test "file backend removes a tree without following a link out of it" {
     try std.testing.expect(!try backend.exists(io, &tree));
 
     // The link inside was unlinked, not descended: what it pointed at survives.
-    const keep_url = try allocator.print("file://{s}/outside/keep.txt", .{temp.path});
+    const keep_url = try temp.url("outside/keep.txt");
     defer allocator.free(keep_url);
     var keep = try mod.Node.init(allocator, io, .{ .block = .empty }, keep_url);
     defer keep.deinit();
@@ -2033,13 +2260,13 @@ test "file backend refuses to remove a root" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "rmtree-root");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     // Refused before anything resolves, so none of these can reach the disk.
     var unrooted = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer unrooted.deinit();
-    var rooted = mod.FileBackend.initRooted(allocator, temp.path);
+    var rooted = mod.FileBackend.initRooted(allocator, temp.base);
     defer rooted.deinit();
     for ([_][]const u8{ "file:///", "file://~", "file://~/" }) |text| {
         var node = try mod.Node.init(allocator, io, .{ .block = .empty }, text);
@@ -2058,13 +2285,13 @@ test "file backend creates missing parent directories" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "parents");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/deep/nested/tree/file.bin", .{temp.path});
+    const url = try temp.url("deep/nested/tree/file.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2085,31 +2312,27 @@ test "file backend stores beneath a parent that is a link to a directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "linked-parent");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    const target = try allocator.print("{s}/target", .{temp.path});
+    const target = try allocator.print("{s}/target", .{temp.base});
     defer allocator.free(target);
     try std.Io.Dir.cwd().createDirPath(io, target);
-    const link = try allocator.print("{s}/link", .{temp.path});
+    const link = try allocator.print("{s}/link", .{temp.base});
     defer allocator.free(link);
     try std.Io.Dir.symLinkAbsolute(io, target, link, .{ .is_directory = true });
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/file.bin", .{link});
-    defer allocator.free(url);
-    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
+    var node = try temp.node("link/file.bin");
     defer node.deinit();
 
     try backend.open(io, &node);
     try backend.append(io, &node, "through the link");
     try backend.save(io, &node);
 
-    const written = try allocator.print("file://{s}/file.bin", .{target});
-    defer allocator.free(written);
-    var landed = try mod.Node.init(allocator, io, .{ .block = .empty }, written);
+    var landed = try temp.node("target/file.bin");
     defer landed.deinit();
     const bytes = try backend.read(io, &landed, .all);
     defer allocator.free(bytes);
@@ -2120,13 +2343,13 @@ test "file backend leaves no temp files behind after create" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "atomic");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/atomic.bin", .{temp.path});
+    const url = try temp.url("atomic.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2140,7 +2363,7 @@ test "file backend leaves no temp files behind after create" {
     try backend.append(io, &node, "two");
     try backend.save(io, &node);
 
-    var directory = try std.Io.Dir.openDirAbsolute(io, temp.path, .{ .iterate = true });
+    var directory = try std.Io.Dir.openDirAbsolute(io, temp.base, .{ .iterate = true });
     defer directory.close(io);
     var walker = try directory.walk(allocator);
     defer walker.deinit();
@@ -2157,13 +2380,13 @@ test "file backend sync targets the asset, not a temp file" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "synctarget");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/target.bin", .{temp.path});
+    const url = try temp.url("target.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2180,7 +2403,7 @@ test "file backend sync targets the asset, not a temp file" {
     // The temp file only exists inside `create`, before the rename. A standalone
     // sync opens the destination path itself, so nothing transient is left and the
     // contents are the asset's own.
-    var directory = try std.Io.Dir.openDirAbsolute(io, temp.path, .{ .iterate = true });
+    var directory = try std.Io.Dir.openDirAbsolute(io, temp.base, .{ .iterate = true });
     defer directory.close(io);
     var walker = try directory.walk(allocator);
     defer walker.deinit();
@@ -2201,13 +2424,13 @@ test "file backend sync requires the asset to exist" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "syncmissing");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/absent.bin", .{temp.path});
+    const url = try temp.url("absent.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2220,13 +2443,13 @@ test "file backend does not populate attributes on write" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "attrs");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/attrs.json", .{temp.path});
+    const url = try temp.url("attrs.json");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2252,13 +2475,13 @@ test "file backend reads a slice without loading the whole file" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "slice");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/big.bin", .{temp.path});
+    const url = try temp.url("big.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2280,7 +2503,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "hostile");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
@@ -2290,7 +2513,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
     // at that byte — the walk has to escape them or it names the wrong file.
     const names = [_][]const u8{ "hash%23tag.json", "q%3Fuery.json", "with%20space.json", "plain.json" };
     for (names) |name| {
-        const url = try allocator.print("file://{s}/{s}", .{ temp.path, name });
+        const url = try temp.url(name);
         defer allocator.free(url);
 
         var node = try mod.Node.init(allocator, io, .{ .block = .empty }, url);
@@ -2300,7 +2523,7 @@ test "file backend enumerates a url-hostile filename that still addresses its fi
         try backend.save(io, &node);
     }
 
-    const directory = try allocator.print("file://{s}/", .{temp.path});
+    const directory = try temp.url("");
     defer allocator.free(directory);
     var root = try mod.Node.init(allocator, io, .{ .block = .empty }, directory);
     defer root.deinit();
@@ -2329,13 +2552,13 @@ test "file backend streams a large asset in chunks" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "stream");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
     defer backend.deinit();
 
-    const url = try allocator.print("file://{s}/stream.bin", .{temp.path});
+    const url = try temp.url("stream.bin");
     defer allocator.free(url);
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, url);
@@ -2362,19 +2585,19 @@ test "a move from a rooted backend keeps the root on the node it returns" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "root-move");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
     var source = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///from.bin");
     defer source.deinit();
-    try source.backend.file.setRoot(temp.path);
+    try source.backend.file.setRoot(io, temp.base);
     try source.open();
     try source.append("confined");
     try source.save();
 
     var dest = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///to.bin");
     defer dest.deinit();
-    try dest.backend.file.setRoot(temp.path);
+    try dest.backend.file.setRoot(io, temp.base);
 
     var landed = try source.moveTo(&dest);
     defer landed.deinit();
@@ -2391,12 +2614,12 @@ test "the cross-device fallback copies the bytes and the mode, then drops the so
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "cross-device");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    const source_path = try allocator.print("{s}/program.bin", .{temp.path});
+    const source_path = try allocator.print("{s}/program.bin", .{temp.base});
     defer allocator.free(source_path);
-    const target_path = try allocator.print("{s}/relocated.bin", .{temp.path});
+    const target_path = try allocator.print("{s}/relocated.bin", .{temp.base});
     defer allocator.free(target_path);
 
     const payload = "across the boundary";
@@ -2445,10 +2668,14 @@ const HomeEnviron = struct {
 
     /// Builds an environment whose only variable is `HOME`.
     ///
+    /// Windows has no environment block to stand in for — `std.process.Environ`
+    /// there can only name the real one — so a test built on this is skipped there.
+    ///
     /// - `allocator`: Allocator to draw from.
     /// - `home`: The directory `HOME` names.
-    /// - Returns: The initialised value.
+    /// - Returns: The initialised value; `SkipZigTest` on Windows.
     fn init(allocator: std.mem.Allocator, home: []const u8) !Self {
+        if (comptime mod.is_windows) return error.SkipZigTest;
         const entry = try allocator.printSentinel("HOME={s}", .{home}, 0);
         errdefer allocator.free(entry);
 
@@ -2467,7 +2694,7 @@ const HomeEnviron = struct {
     ///
     /// - Returns: The stand-in environment.
     fn environ(self: *const Self) std.process.Environ {
-        return .{ .block = .{ .slice = self.entries } };
+        return if (comptime mod.is_windows) .empty else .{ .block = .{ .slice = self.entries } };
     }
 };
 
@@ -2493,10 +2720,10 @@ test "a home address resolves beneath the home directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "home");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var fake = try HomeEnviron.init(allocator, temp.path);
+    var fake = try HomeEnviron.init(allocator, temp.base);
     defer fake.deinit();
 
     for ([_][]const u8{ "~/notes.txt", "file://~/notes.txt" }) |text| {
@@ -2509,7 +2736,7 @@ test "a home address resolves beneath the home directory" {
         // The address keeps its tilde; only the path behind it names one home.
         try std.testing.expectEqualStrings("file://~/notes.txt", node.urlString());
 
-        const direct_url = try allocator.print("file://{s}/notes.txt", .{temp.path});
+        const direct_url = try temp.url("notes.txt");
         defer allocator.free(direct_url);
         var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
         defer direct.deinit();
@@ -2525,10 +2752,10 @@ test "an absolute path spelling a tilde is a directory called one" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "home-literal");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var fake = try HomeEnviron.init(allocator, temp.path);
+    var fake = try HomeEnviron.init(allocator, temp.base);
     defer fake.deinit();
 
     // `file:///~/notes.txt` is the absolute path `/~/notes.txt`: the tilde is a path
@@ -2536,7 +2763,7 @@ test "an absolute path spelling a tilde is a directory called one" {
     // `~`. Rooted here so the case can be written without touching the real root.
     var literal = try mod.Node.init(allocator, io, fake.environ(), "file:///~/notes.txt");
     defer literal.deinit();
-    try literal.backend.file.setRoot(temp.path);
+    try literal.backend.file.setRoot(io, temp.base);
     try literal.open();
     try literal.append("not a home");
     try literal.save();
@@ -2545,7 +2772,7 @@ test "an absolute path spelling a tilde is a directory called one" {
     defer home.deinit();
     try std.testing.expect(!literal.eql(&home));
 
-    const direct_url = try allocator.print("file://{s}/~/notes.txt", .{temp.path});
+    const direct_url = try temp.url("~/notes.txt");
     defer allocator.free(direct_url);
     var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
     defer direct.deinit();
@@ -2559,10 +2786,10 @@ test "the home itself is addressable" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "home-bare");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var fake = try HomeEnviron.init(allocator, temp.path);
+    var fake = try HomeEnviron.init(allocator, temp.base);
     defer fake.deinit();
 
     for ([_][]const u8{ "~", "file://~" }) |text| {
@@ -2576,10 +2803,10 @@ test "only the leading tilde is a home marker" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "home-inner");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var fake = try HomeEnviron.init(allocator, temp.path);
+    var fake = try HomeEnviron.init(allocator, temp.base);
     defer fake.deinit();
 
     // The inner tilde is an ordinary directory that happens to be named one, exactly
@@ -2590,7 +2817,7 @@ test "only the leading tilde is a home marker" {
     try node.append("literal");
     try node.save();
 
-    const direct_url = try allocator.print("file://{s}/docs/~/notes.txt", .{temp.path});
+    const direct_url = try temp.url("docs/~/notes.txt");
     defer allocator.free(direct_url);
     var direct = try mod.Node.init(allocator, io, .{ .block = .empty }, direct_url);
     defer direct.deinit();
@@ -2601,17 +2828,17 @@ test "a rooted backend refuses a home address" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "home-rooted");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var fake = try HomeEnviron.init(allocator, temp.path);
+    var fake = try HomeEnviron.init(allocator, temp.base);
     defer fake.deinit();
 
     var node = try mod.Node.init(allocator, io, fake.environ(), "~/escape.txt");
     defer node.deinit();
     // Expanding here would resolve outside the very subtree the root exists to
     // confine, which is an escape by any other name.
-    try node.backend.file.setRoot(temp.path);
+    try node.backend.file.setRoot(io, temp.base);
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, node.exists());
     try std.testing.expectError(mod.StorageError.InvalidUrl, node.read(.all));
@@ -2628,4 +2855,286 @@ test "a home address without a home in the environment is refused" {
     // An environment naming no home cannot resolve the address, and saying so beats
     // resolving it to something else.
     try std.testing.expectError(mod.StorageError.InvalidUrl, node.exists());
+}
+
+test "available space is reported for a path and one not yet created" {
+    if (comptime !mod.is_darwin) return error.SkipZigTest;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var node = try scratch.node("");
+    defer node.deinit();
+    try std.testing.expect((try node.availableSpace()).? > 0);
+
+    // Not there yet: measured on its nearest existing ancestor's volume.
+    var later = try scratch.node("not/yet/here/");
+    defer later.deinit();
+    try std.testing.expect((try later.availableSpace()).? > 0);
+}
+
+test "available space beneath an unreachable directory is refused, not measured above it" {
+    if (comptime !mod.is_darwin) return error.SkipZigTest;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDir(std.testing.io, "sealed", .default_dir);
+    try scratch.tmp.dir.setFilePermissions(std.testing.io, "sealed", .fromMode(0o000), .{});
+    defer scratch.tmp.dir.setFilePermissions(std.testing.io, "sealed", .fromMode(0o700), .{}) catch {};
+
+    var node = try scratch.node("sealed/inside/");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Permission, node.availableSpace());
+}
+
+test "file backend refuses to remove a tree named by a dot leaf" {
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(std.testing.io, "kept/child");
+
+    // Each of these names a directory that holds `kept`, under a spelling the
+    // empty-path guard cannot see. A regression would empty the scratch directory
+    // rather than anything outside it. Spelled as URLs, which keep the dot segments
+    // that `initPath` would collapse.
+    var base: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer base.deinit();
+    try mod.NodeUrl.writeFileUrl(&base.writer, scratch.base, true);
+    for ([_][]const u8{ "kept/child/..", "kept/child/../", "kept/..", "kept/." }) |name| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ base.written(), name });
+        defer std.testing.allocator.free(text);
+        var node = try mod.Node.init(std.testing.allocator, std.testing.io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, node.removeTree());
+    }
+
+    var rooted = mod.FileBackend.initRooted(std.testing.allocator, scratch.base);
+    defer rooted.deinit();
+    for ([_][]const u8{ "file:///.", "file:///./", "file:///kept/.." }) |text| {
+        var node = try mod.Node.init(std.testing.allocator, std.testing.io, .{ .block = .empty }, text);
+        defer node.deinit();
+        try std.testing.expectError(mod.StorageError.InvalidUrl, rooted.removeTree(std.testing.io, &node));
+    }
+
+    const stat = try scratch.tmp.dir.statFile(std.testing.io, "kept/child", .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+}
+
+test "a session commit keeps the mode of the asset it replaces" {
+    if (comptime mod.is_windows) return error.SkipZigTest;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var node = try scratch.node("private.txt");
+    defer node.deinit();
+    var first: std.Io.Reader = .fixed("first");
+    try node.streamFrom(&first);
+    try node.setPermissions(0o600);
+
+    try node.open();
+    try node.append("second");
+    // The staged copy is as private as what it replaces for the whole session.
+    const staged = (try mod.FileBackend.statPath(std.testing.io, node.backend.file.staged.?.temp_path)).?;
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), staged.permissions.toMode() & 0o777);
+    try node.save();
+
+    const path = try scratch.path("private.txt");
+    defer std.testing.allocator.free(path);
+    const stat = (try mod.FileBackend.statPath(std.testing.io, path)).?;
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "a file the process cannot open still exists and can be removed" {
+    if (comptime mod.is_windows) return error.SkipZigTest;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var node = try scratch.node("sealed.txt");
+    defer node.deinit();
+    var source: std.Io.Reader = .fixed("sealed");
+    try node.streamFrom(&source);
+    try node.setPermissions(0o000);
+
+    // Presence and removal need the directory, not the file: neither may open it.
+    try std.testing.expect(try node.exists());
+    try node.fetchAttributes();
+    try std.testing.expectEqual(@as(?u64, 6), node.size);
+    try node.remove();
+    try std.testing.expect(!try node.exists());
+}
+
+test "concurrent appends through one node all land" {
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var node = try scratch.node("contended.bin");
+    defer node.deinit();
+    var empty: std.Io.Reader = .fixed("");
+    try node.streamFrom(&empty);
+
+    // A named type because a task's entry point has to be a function the spawn can
+    // name.
+    const Worker = struct {
+        /// Appends from a task of its own; failures surface as a short file.
+        ///
+        /// - `target`: The node every task appends to.
+        fn run(target: *mod.Node) void {
+            var index: usize = 0;
+            while (index < 50) : (index += 1) target.append("x") catch {};
+        }
+    };
+
+    var group: std.Io.Group = .init;
+    var workers: usize = 0;
+    while (workers < 8) : (workers += 1) {
+        group.concurrent(std.testing.io, Worker.run, .{&node}) catch Worker.run(&node);
+    }
+    group.await(std.testing.io) catch group.cancel(std.testing.io);
+
+    // Two appends reading the same end would land on one offset and lose a byte.
+    const bytes = try node.read(.all);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(8 * 50, bytes.len);
+}
+
+test "a rooted backend refuses to read or write through a link that leads out" {
+    if (comptime mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "root/inside");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside" });
+    try scratch.tmp.dir.symLink(io, "../outside.txt", "root/escape", .{});
+    try scratch.tmp.dir.symLink(io, "..", "root/up", .{});
+    try scratch.tmp.dir.symLink(io, "../nowhere.txt", "root/dangling", .{});
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "root/inside/kept.txt", .data = "kept" });
+    try scratch.tmp.dir.symLink(io, "inside/kept.txt", "root/alias", .{});
+    const root = try scratch.path("root");
+    defer allocator.free(root);
+
+    var backend = mod.FileBackend.initRooted(allocator, root);
+    defer backend.deinit();
+
+    // A link that stays inside is followed as ever.
+    var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///alias");
+    defer alias.deinit();
+    const kept = try backend.read(io, &alias, .all);
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+
+    // One leading out is refused by every operation that would follow it — read,
+    // write, stat, a raw handle — and so is one whose parent leads out.
+    var escape = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///escape");
+    defer escape.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &escape, .all));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.append(io, &escape, "x"));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.exists(io, &escape));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.openFile(io, &escape, .{ .mode = .read }));
+    var through = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///up/outside.txt");
+    defer through.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.read(io, &through, .all));
+
+    // A dangling link cannot be checked, so nothing is created through it.
+    var dangling = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///dangling");
+    defer dangling.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.openFile(io, &dangling, .{ .mode = .write, .create = true }));
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.statFile(io, "nowhere.txt", .{}));
+
+    // Removal acts on the link, not through it, so an escaping one can still go —
+    // and what it pointed at is untouched.
+    try backend.remove(io, &escape);
+    try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.statFile(io, "root/escape", .{ .follow_symlinks = false }));
+    const outside = try scratch.tmp.dir.readFileAlloc(io, "outside.txt", allocator, .limited(64));
+    defer allocator.free(outside);
+    try std.testing.expectEqualStrings("outside", outside);
+
+    var up = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///up/");
+    defer up.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, backend.removeTree(io, &up));
+}
+
+test "the confinement check reads a backslash as a separator on windows" {
+    for ([_][]const u8{ "..\\..\\Windows\\win.ini", "a\\..\\..\\b", "\\absolute", "C:\\x", "a/..\\..", ".." }) |path| {
+        try std.testing.expect(!mod.FileBackend.isConfinedOn(path, true));
+    }
+    for ([_][]const u8{ "a\\b.txt", "a/b/c", "..a\\b..", "" }) |path| {
+        try std.testing.expect(mod.FileBackend.isConfinedOn(path, true));
+    }
+    // A backslash is an ordinary byte in a POSIX name.
+    try std.testing.expect(mod.FileBackend.isConfinedOn("..\\..\\etc", false));
+    try std.testing.expect(!mod.FileBackend.isConfinedOn("/etc", false));
+}
+
+test "file backend removes a dangling link and a link to a directory as links" {
+    if (comptime mod.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "target");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "target/kept.txt", .data = "kept" });
+    try scratch.tmp.dir.symLink(io, "nowhere.txt", "dangling", .{});
+    try scratch.tmp.dir.symLink(io, "target", "to-directory", .{});
+
+    // A following stat called the first absent and the second a directory, so
+    // neither could be removed.
+    for ([_][]const u8{ "dangling", "to-directory" }) |name| {
+        var link = try scratch.node(name);
+        defer link.deinit();
+        try link.remove();
+        try std.testing.expectError(error.FileNotFound, scratch.tmp.dir.statFile(io, name, .{ .follow_symlinks = false }));
+    }
+    const kept = try scratch.tmp.dir.statFile(io, "target/kept.txt", .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, kept.kind);
+}
+
+test "file backend refuses to move a directory inside itself" {
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "tree/sub");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "tree/leaf.txt", .data = "x" });
+
+    var tree = try scratch.node("tree/");
+    defer tree.deinit();
+    var inside = try scratch.node("tree/sub/");
+    defer inside.deinit();
+    try std.testing.expectError(mod.StorageError.InvalidUrl, tree.moveTo(&inside));
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try scratch.tmp.dir.statFile(io, "tree/leaf.txt", .{})).kind);
+}
+
+test "a session works on a long name and stays out of listings while open" {
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    // Long enough that the name plus the old temp suffix passed the 255-byte limit.
+    const long_name: [230]u8 = @splat('n');
+    var node = try scratch.node(&long_name);
+    defer node.deinit();
+    try node.open();
+    try node.append("staged");
+
+    // The session's temp file sits in the directory now; neither view shows it.
+    var directory = try scratch.node("./");
+    defer directory.deinit();
+    var children = try directory.list();
+    defer children.close();
+    try std.testing.expectEqual(@as(?[]const u8, null), try children.next());
+    var walk = try directory.enumerate();
+    defer walk.close();
+    try std.testing.expectEqual(@as(?[]const u8, null), try walk.next());
+
+    try node.save();
+    const bytes = try node.read(.all);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("staged", bytes);
+}
+
+test "an unrooted windows address becomes a drive path or a unc path" {
+    const allocator = std.testing.allocator;
+    const local = try mod.FileBackend.windowsPath(allocator, "localhost", "C:/Users/me/a.json");
+    defer allocator.free(local);
+    try std.testing.expectEqualStrings("C:/Users/me/a.json", local);
+
+    const shared = try mod.FileBackend.windowsPath(allocator, "fileserver", "share/dir/f.txt");
+    defer allocator.free(shared);
+    try std.testing.expectEqualStrings("\\\\fileserver\\share\\dir\\f.txt", shared);
 }

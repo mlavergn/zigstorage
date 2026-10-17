@@ -58,7 +58,10 @@ pub const Handler = struct {
     /// Absolute path of the one directory writes and deletes may touch.
     disk_scratch: []const u8,
     /// Whether the disk routes answer at all. Off until a caller turns them on.
-    disk_enabled: bool = false,
+    ///
+    /// Atomic because connections are served concurrently, and one may turn the
+    /// gate while another is checking it.
+    disk_enabled: std.atomic.Value(bool) = .init(false),
 
     /// Creates the API surface.
     ///
@@ -73,12 +76,15 @@ pub const Handler = struct {
         // Resolved once, at startup, so the roots are fixed for the process: one
         // that re-read the working directory per request could be moved out from
         // under its own confinement.
-        const current = try std.process.currentPathAlloc(io, allocator);
-        errdefer allocator.free(current);
-
-        const trimmed = std.mem.trimEnd(u8, current, "/\\");
-        const root = try allocator.dupe(u8, if (trimmed.len == 0) current else trimmed);
-        allocator.free(current);
+        const root = blk: {
+            const current = try std.process.currentPathAlloc(io, allocator);
+            // Freed on every path out of this block, success included — an `errdefer`
+            // beside an explicit free once released it twice when the next
+            // allocation failed.
+            defer allocator.free(current);
+            const trimmed = std.mem.trimEnd(u8, current, "/\\");
+            break :blk try allocator.dupe(u8, if (trimmed.len == 0) current else trimmed);
+        };
         errdefer allocator.free(root);
 
         const scratch = try allocator.print("{s}/{s}", .{ root, Self.scratch_name });
@@ -162,13 +168,11 @@ pub const Handler = struct {
             });
         };
 
-        // Copied because the node owns the attribute string and is about to go.
-        const kind = self.allocator.dupe(u8, asset.effectiveContentType()) catch {
-            return mod.zigstorage.StorageError.OutOfMemory;
-        };
-        defer self.allocator.free(kind);
+        // Mapped onto a static string, which is what lets the reply outlive the
+        // node whose attribute it was read from.
+        const kind = Self.remember(asset.effectiveContentType());
 
-        return .{ .body = bytes, .content_type = Self.remember(kind) };
+        return .{ .body = bytes, .content_type = kind };
     }
 
     /// Replaces one asset's whole body, creating it when it is not there.
@@ -269,6 +273,14 @@ pub const Handler = struct {
     /// - `json`: The key's new value, as JSON text.
     /// - Returns: The whole document as it now stands, owned by the caller.
     pub fn storeSet(self: *const Self, key: []const u8, json: []const u8) mod.zigstorage.StorageError!Reply {
+        // The client's mistake, not the store's, so it is `400` rather than the `500`
+        // a refused write maps to.
+        const valid = std.json.validate(self.allocator, json) catch return mod.zigstorage.StorageError.OutOfMemory;
+        if (!valid) {
+            const body = self.allocator.dupe(u8, "{\"error\":\"the value is not JSON\"}") catch return mod.zigstorage.StorageError.OutOfMemory;
+            return .{ .status = .bad_request, .body = body };
+        }
+
         var document = try self.storeNode();
         defer document.deinit();
 
@@ -375,11 +387,9 @@ pub const Handler = struct {
             });
         };
 
-        const kind = self.allocator.dupe(u8, asset.effectiveContentType()) catch {
-            return mod.zigstorage.StorageError.OutOfMemory;
-        };
-        defer self.allocator.free(kind);
-        return .{ .body = bytes, .content_type = Self.remember(kind) };
+        // Static, so the reply outlives the node the attribute was read from.
+        const kind = Self.remember(asset.effectiveContentType());
+        return .{ .body = bytes, .content_type = kind };
     }
 
     /// Replaces one file beneath the scratch directory.
@@ -468,12 +478,11 @@ pub const Handler = struct {
     ///
     /// - `on`: Whether the disk routes should answer.
     pub fn setDiskEnabled(self: *Self, on: bool) void {
-        if (on != self.disk_enabled) {
+        if (self.disk_enabled.swap(on, .acq_rel) != on) {
             log.warn("{s}:{d} :: disk access {s} for [{s}]", .{
                 @src().file, @src().line, if (on) "enabled" else "disabled", self.disk_root,
             });
         }
-        self.disk_enabled = on;
     }
 
     /// Maps a storage error onto the status a client sees.
@@ -569,20 +578,24 @@ pub const Handler = struct {
     /// - `key`: The path beneath it, or empty to address the root itself.
     /// - Returns: The confined node; the caller must deinit it.
     fn confined(self: *const Self, root: []const u8, key: []const u8) mod.zigstorage.StorageError!mod.zigstorage.Node {
-        if (!self.disk_enabled) return mod.zigstorage.StorageError.Permission;
+        if (!self.disk_enabled.load(.acquire)) return mod.zigstorage.StorageError.Permission;
 
-        const url = self.allocator.print("file:///{s}", .{key}) catch {
+        // The key arrives decoded, so each segment is escaped again rather than
+        // formatted in: formatted, `a%20b.txt` decoded twice into `a b.txt`, `100%.txt`
+        // was a malformed escape, and a `?` or `#` was read as a delimiter.
+        var url: std.Io.Writer.Allocating = .init(self.allocator);
+        defer url.deinit();
+        mod.zigstorage.NodeUrl.writePathUrl(&url.writer, "file", key, std.mem.endsWith(u8, key, "/")) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         };
-        defer self.allocator.free(url);
 
         // Named `placed` rather than `node`: Zig forbids shadowing a container-level
         // declaration, and this type has a `node` helper.
-        var placed = try mod.zigstorage.Node.init(self.allocator, self.io, self.environ, url);
+        var placed = try mod.zigstorage.Node.init(self.allocator, self.io, self.environ, url.written());
         errdefer placed.deinit();
 
         switch (placed.backend) {
-            .file => |*file| try file.setRoot(root),
+            .file => |*file| try file.setRoot(self.io, root),
             // Only `file://` addresses reach here; anything else is a routing bug.
             else => return mod.zigstorage.StorageError.InvalidUrl,
         }
@@ -661,7 +674,7 @@ pub const Handler = struct {
     fn writeStatus(self: *const Self, writer: *std.json.Stringify) !void {
         try writer.beginObject();
         try writer.objectField("enabled");
-        try writer.write(self.disk_enabled);
+        try writer.write(self.disk_enabled.load(.acquire));
         try writer.objectField("root");
         try writer.write(self.disk_root);
         try writer.objectField("writableRoot");
@@ -735,8 +748,11 @@ pub const Handler = struct {
             "image/jpeg",
             "application/pdf",
         };
+        // Matched on the media type alone: `text/plain; charset=utf-8` is still text,
+        // and serving it as bytes made a browser download it.
+        const media = std.mem.trim(u8, kind[0 .. std.mem.findScalar(u8, kind, ';') orelse kind.len], " \t");
         for (known) |candidate| {
-            if (std.mem.eql(u8, candidate, kind)) return candidate;
+            if (std.ascii.eqlIgnoreCase(candidate, media)) return candidate;
         }
         return "application/octet-stream";
     }
@@ -851,7 +867,7 @@ test "disk routes refuse everything while the gate is shut" {
 
     // Shut by default: a demo that reached the filesystem before being asked would
     // be a surprise, not a demo.
-    try std.testing.expect(!api.disk_enabled);
+    try std.testing.expect(!api.disk_enabled.load(.acquire));
     try std.testing.expectError(mod.zigstorage.StorageError.Permission, api.diskList());
     try std.testing.expectError(mod.zigstorage.StorageError.Permission, api.diskRead("a.txt"));
     try std.testing.expectError(mod.zigstorage.StorageError.Permission, api.diskReplace("a.txt", "x", null));
@@ -867,7 +883,7 @@ test "the gate reports its state without opening it" {
     defer shut.deinit(allocator);
     try std.testing.expect(std.mem.find(u8, shut.body, "\"enabled\": false") != null);
     // Reporting the state must not change it.
-    try std.testing.expect(!api.disk_enabled);
+    try std.testing.expect(!api.disk_enabled.load(.acquire));
 }
 
 test "an opened gate refuses a key that leaves the root" {
@@ -884,13 +900,13 @@ test "an opened gate refuses a key that leaves the root" {
     var opened = try api.diskEnable(true);
     opened.deinit(allocator);
 
-    // Every spelling of a traversal, including the one the URL layer decodes into
-    // a `..` that no check on the caller's text would have seen.
+    // Every spelling of a traversal. The server decodes a request path once, so
+    // `%2e%2e` arrives here as `..`; a key still spelled with escapes at this point
+    // is a file literally named so, and is stored as one.
     for ([_][]const u8{
         "../outside.txt",
         "../../etc/passwd",
         "a/../../outside.txt",
-        "%2e%2e/outside.txt",
     }) |key| {
         try std.testing.expectError(mod.zigstorage.StorageError.InvalidUrl, api.diskRead(key));
         try std.testing.expectError(mod.zigstorage.StorageError.InvalidUrl, api.diskReplace(key, "x", null));
@@ -903,4 +919,47 @@ test "every storage error maps onto a client status" {
     try std.testing.expectEqual(std.http.Status.forbidden, Handler.statusFor(mod.zigstorage.StorageError.Permission));
     try std.testing.expectEqual(std.http.Status.not_implemented, Handler.statusFor(mod.zigstorage.StorageError.Unsupported));
     try std.testing.expectEqual(std.http.Status.service_unavailable, Handler.statusFor(mod.zigstorage.StorageError.Transient));
+}
+
+test "a disk key is stored under exactly the name it arrived with" {
+    const allocator = std.testing.allocator;
+    var api = try Handler.init(allocator, std.testing.io, .{ .block = .empty });
+    defer api.deinit();
+    var scratch = try mod.zigstorage.Scratch.init();
+    defer scratch.deinit();
+    allocator.free(api.disk_scratch);
+    api.disk_scratch = try allocator.dupe(u8, scratch.base);
+
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    var opened = try api.diskEnable(true);
+    opened.deinit(allocator);
+
+    // Keys arrive decoded. Formatted into a URL they were decoded a second time:
+    // the first named `a b.txt`, the second was a malformed escape, the third a
+    // query.
+    for ([_][]const u8{ "a%20b.txt", "100% real.txt", "what?.txt" }) |key| {
+        var stored = try api.diskReplace(key, key, null);
+        stored.deinit(allocator);
+        const bytes = try scratch.tmp.dir.readFileAlloc(std.testing.io, key, allocator, .limited(64));
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings(key, bytes);
+    }
+}
+
+test "a store value that is not JSON is the client's error" {
+    const allocator = std.testing.allocator;
+    var api = try Handler.init(allocator, std.testing.io, .{ .block = .empty });
+    defer api.deinit();
+
+    var refused = try api.storeSet("handler-test-not-json", "{ not json");
+    defer refused.deinit(allocator);
+    try std.testing.expectEqual(std.http.Status.bad_request, refused.status);
+}
+
+test "a content type with parameters is served as its media type" {
+    try std.testing.expectEqualStrings("text/plain", Handler.remember("text/plain; charset=utf-8"));
+    try std.testing.expectEqualStrings("application/json", Handler.remember("Application/JSON"));
+    try std.testing.expectEqualStrings("application/octet-stream", Handler.remember("application/x-unknown"));
 }

@@ -211,6 +211,15 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_web_tests.step);
     test_step.dependOn(&run_header_tests.step);
 
+    // `test-exe` compiles every test binary without running one, so a cross target
+    // type-checks the test-only code too — the `is_windows` skips, the header test's
+    // translated C — which `cli-exe` and `web-exe` never reach.
+    const test_exe_step = b.step("test-exe", "Compile every unit test without running it");
+    test_exe_step.dependOn(&lib_tests.step);
+    test_exe_step.dependOn(&cli_tests.step);
+    test_exe_step.dependOn(&web_tests.step);
+    test_exe_step.dependOn(&header_tests.step);
+
     // -------------------------------------------------------------------------
     // Docs
 

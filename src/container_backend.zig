@@ -104,6 +104,14 @@ pub const ContainerBackend = struct {
     /// is resolved once and kept. Stays null when `root` overrides the directory,
     /// since nothing then depends on it.
     identifier: ?[]const u8 = null,
+    /// Guards `root`, `owns_root` and `identifier`, and nothing else.
+    ///
+    /// A per-call override is written onto this backend while an earlier call on
+    /// the same node may still be resolving through it, so a reader takes its own
+    /// copy under this lock rather than borrowing — a replaced root is then free to
+    /// go the moment it is replaced. Held for a copy and never across an `Io`
+    /// operation.
+    root_lock: std.Io.Mutex = .init,
 
     /// Creates a backend that resolves its base directory from `environ`.
     ///
@@ -138,20 +146,54 @@ pub const ContainerBackend = struct {
         };
     }
 
-    /// Replaces the container directory this backend resolves against.
+    /// Replaces the container directory this backend resolves against, or returns
+    /// to deriving it.
     ///
     /// `path` becomes the container outright, so no identifier is appended beneath
-    /// it. The override lasts until it is replaced again, so it holds across a
-    /// session's `open`, appends, and `save`. `path` need not outlive the call.
+    /// it; null drops the override, so the directory is derived from the platform and
+    /// the application again. The override lasts until it is replaced, so it holds
+    /// across a session's `open`, appends, and `save`. `path` need not outlive the
+    /// call, and an operation already resolving through the previous root is
+    /// unaffected.
     ///
-    /// - `path`: The container directory to resolve against.
-    pub fn setRoot(self: *Self, path: []const u8) mod.StorageError!void {
+    /// - `io`: I/O implementation the lock waits through.
+    /// - `path`: The container directory to resolve against, or null to derive it.
+    pub fn setRoot(self: *Self, io: std.Io, path: ?[]const u8) mod.StorageError!void {
         // Copied so the value outlives the caller's buffer, which for the FFI is a
         // C string that may be freed the moment the submitting call returns.
-        const copy = try self.allocator.dupe(u8, path);
-        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        const copy = if (path) |text| try self.allocator.dupe(u8, text) else null;
+        self.root_lock.lockUncancelable(io);
+        // The FFI states the override on every call, so an unchanged one is the
+        // common case and costs no swap.
+        const unchanged = if (self.root) |current|
+            (if (copy) |next| std.mem.eql(u8, current, next) else false)
+        else
+            copy == null;
+        if (unchanged) {
+            self.root_lock.unlock(io);
+            if (copy) |text| self.allocator.free(text);
+            return;
+        }
+        const previous = if (self.owns_root) self.root else null;
         self.root = copy;
-        self.owns_root = true;
+        self.owns_root = copy != null;
+        self.root_lock.unlock(io);
+        // No reader borrows `root`, so the old one can go as soon as it is unseen.
+        if (previous) |old| self.allocator.free(old);
+    }
+
+    /// Copies the container-directory override, or reports there is none.
+    ///
+    /// How another node inherits this one's container without reading a field an
+    /// override may be replacing.
+    ///
+    /// - `io`: I/O implementation the lock waits through.
+    /// - Returns: The override, owned by the caller, or null when the directory is derived.
+    pub fn rootOverride(self: *Self, io: std.Io) mod.StorageError!?[]const u8 {
+        self.root_lock.lockUncancelable(io);
+        defer self.root_lock.unlock(io);
+        const root = self.root orelse return null;
+        return try self.allocator.dupe(u8, root);
     }
 
     /// Releases the backend, the file backend it forwards through, the resolved
@@ -353,7 +395,9 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        var resolved = try self.fileNode(io, node);
+        // A link is unlinked rather than followed, so only its parents are held to
+        // the container — which lets a link leading out still be removed.
+        var resolved = try self.fileLinkNode(io, node);
         defer resolved.deinit();
         return self.file.remove(io, &resolved);
     }
@@ -375,7 +419,25 @@ pub const ContainerBackend = struct {
     /// - `dest`: Where to move it; a directory address takes it inside.
     /// - Returns: The canonical address the asset landed at, owned by the caller.
     pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
-        if (dest.scheme() != .container) return mod.StorageError.InvalidUrl;
+        const target_backend = switch (dest.backend) {
+            .container => |*backend| backend,
+            else => return mod.StorageError.InvalidUrl,
+        };
+        // Both addresses are resolved through *this* container, which is only
+        // correct when the destination names the same one: a destination node with
+        // a root of its own would otherwise be moved into this container while the
+        // address handed back named the other. One with no override has nothing to
+        // disagree with — it resolves here, and `Node.moveTo` hands the landed node
+        // this container's root.
+        if (try target_backend.rootOverride(io)) |there| {
+            defer target_backend.allocator.free(there);
+            const here = try self.containerDirectory(io);
+            defer self.allocator.free(here);
+            if (!std.mem.eql(u8, here, there)) {
+                log.debug("{s}:{d} :: move between different containers [{s}] [{s}]", .{ @src().file, @src().line, here, there });
+                return mod.StorageError.InvalidUrl;
+            }
+        }
 
         var source = try self.fileNode(io, node);
         defer source.deinit();
@@ -409,6 +471,20 @@ pub const ContainerBackend = struct {
         var resolved = try self.fileNode(io, node);
         defer resolved.deinit();
         return self.file.exists(io, &resolved);
+    }
+
+    /// Reports the bytes free to this user on the volume holding the container.
+    ///
+    /// Resolves the address and hands the work to the file backend, so a container
+    /// not yet created measures the volume its nearest existing ancestor sits on.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address whose volume to measure.
+    /// - Returns: The available bytes, or null when the platform does not say.
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.availableSpace(io, &resolved);
     }
 
     /// Creates the resolved directory and every missing parent beneath the container.
@@ -455,7 +531,9 @@ pub const ContainerBackend = struct {
             log.debug("{s}:{d} :: refusing to remove the container [{s}]", .{ @src().file, @src().line, node.urlString() });
             return mod.StorageError.InvalidUrl;
         }
-        var resolved = try self.fileNode(io, node);
+        // The leaf is examined without following links, so only its parents are
+        // held to the container.
+        var resolved = try self.fileLinkNode(io, node);
         defer resolved.deinit();
         return self.file.removeTree(io, &resolved);
     }
@@ -508,7 +586,7 @@ pub const ContainerBackend = struct {
         defer self.allocator.free(real);
 
         const base = try self.containerDirectory(io);
-        defer if (self.root == null) self.allocator.free(base);
+        defer self.allocator.free(base);
         const inside = try self.file.beneath(io, base, real);
 
         var text: std.Io.Writer.Allocating = .init(self.allocator);
@@ -523,10 +601,30 @@ pub const ContainerBackend = struct {
     /// the work, so the backend the carrier builds for itself is never used.
     ///
     /// - `io`: I/O implementation the resolved node carries.
-    /// - `node`: The `container://` or `bundle://` address to resolve.
+    /// - `node`: The `container://` address to resolve.
     /// - Returns: The resolved `file://` node; the caller must deinit it.
     fn fileNode(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.Node {
-        const resolved = try self.resolve(io, node);
+        return self.carrierNode(io, node, true);
+    }
+
+    /// Resolves a container address for an operation acting on a link rather than
+    /// through it, so only the link's parents are held to the container.
+    ///
+    /// - `io`: I/O implementation the resolved node carries.
+    /// - `node`: The `container://` address to resolve.
+    /// - Returns: The resolved `file://` node; the caller must deinit it.
+    fn fileLinkNode(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.Node {
+        return self.carrierNode(io, node, false);
+    }
+
+    /// Builds the `file://` carrier for a resolved container address.
+    ///
+    /// - `io`: I/O implementation the resolved node carries.
+    /// - `node`: The `container://` address to resolve.
+    /// - `follows_leaf`: Whether the operation follows a link at the address itself.
+    /// - Returns: The resolved `file://` node; the caller must deinit it.
+    fn carrierNode(self: *Self, io: std.Io, node: *mod.Node, follows_leaf: bool) mod.StorageError!mod.Node {
+        const resolved = try self.resolve(io, node, follows_leaf);
         defer self.allocator.free(resolved);
 
         // Escaped as `initPath` escapes a path: the resolved path is a real
@@ -546,8 +644,9 @@ pub const ContainerBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The address to resolve.
+    /// - `follows_leaf`: Whether the operation follows a link at the address itself.
     /// - Returns: The resolved path, owned by the caller.
-    fn resolve(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError![]const u8 {
+    fn resolve(self: *Self, io: std.Io, node: *mod.Node, follows_leaf: bool) mod.StorageError![]const u8 {
         const host = node.host();
         if (!std.ascii.eqlIgnoreCase(host, "localhost")) {
             log.debug("{s}:{d} :: container host must be empty or localhost [{s}]", .{
@@ -568,12 +667,19 @@ pub const ContainerBackend = struct {
         }
 
         const base = try self.containerDirectory(io);
-        defer if (self.root == null) self.allocator.free(base);
+        defer self.allocator.free(base);
 
         // The whole path is relative to the container, which names no directory of
         // its own, so an empty path addresses the container itself.
-        if (path.len == 0) return self.allocator.dupe(u8, base);
-        return self.allocator.print("{s}/{s}", .{ base, path });
+        const joined = if (path.len == 0)
+            try self.allocator.dupe(u8, base)
+        else
+            try self.allocator.print("{s}/{s}", .{ base, path });
+        errdefer self.allocator.free(joined);
+        // The spelling is inside the container; a link inside it can still lead out,
+        // and every operation the file backend runs would follow it.
+        try self.file.requireBeneath(io, base, joined, follows_leaf);
+        return joined;
     }
 
     /// Resolves the directory this application's container addresses sit beneath.
@@ -582,9 +688,11 @@ pub const ContainerBackend = struct {
     /// platform and two applications can never write the same path.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - Returns: The container directory, owned by the caller unless it is the borrowed override.
+    /// - Returns: The container directory, owned by the caller.
     fn containerDirectory(self: *Self, io: std.Io) mod.StorageError![]const u8 {
-        if (self.root) |root| return root;
+        // Copied rather than borrowed, override included: the caller holds it across
+        // I/O, and a per-call override may replace it on another thread meanwhile.
+        if (try self.rootOverride(io)) |root| return root;
 
         const name = try self.applicationIdentifier(io);
 
@@ -629,15 +737,28 @@ pub const ContainerBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - Returns: The identifier, borrowed for as long as this backend lives.
     fn applicationIdentifier(self: *Self, io: std.Io) mod.StorageError![]const u8 {
-        if (self.identifier) |cached| return cached;
+        {
+            self.root_lock.lockUncancelable(io);
+            defer self.root_lock.unlock(io);
+            if (self.identifier) |cached| return cached;
+        }
 
         // Resolved once and kept: it cannot change while the process runs, and both
-        // sources cost more than the string does.
+        // sources cost more than the string does. Resolved outside the lock, which
+        // is never held across `Io`, so two first calls may both resolve it.
         var buffer: [Self.path_max]u8 = undefined;
         const resolved = Self.mainBundleIdentifier(&buffer) orelse try Self.executableName(io, &buffer);
         if (resolved.len == 0) return Self.missingIdentifier();
 
         const owned = try self.allocator.dupe(u8, resolved);
+        self.root_lock.lockUncancelable(io);
+        defer self.root_lock.unlock(io);
+        // The first to publish wins; once published it never changes, so a borrow
+        // of it is good for the backend's life.
+        if (self.identifier) |cached| {
+            self.allocator.free(owned);
+            return cached;
+        }
         self.identifier = owned;
         return owned;
     }
@@ -730,50 +851,6 @@ pub const ContainerBackend = struct {
 // -----------------------------------------------------------------------------
 // Unit Tests
 
-/// A throwaway directory, removed on `deinit`.
-const TempDirectory = struct {
-    const Self = @This();
-
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-
-    /// Creates a uniquely named throwaway directory.
-    ///
-    /// Randomly named rather than derived from the label alone, because the suite
-    /// runs in parallel: two cases sharing a directory would delete each other's
-    /// assets, and that failure reads as a bug in the backend rather than in the
-    /// fixture.
-    ///
-    /// - `allocator`: Allocator to draw from.
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `label`: Name fragment, so parallel tests do not collide.
-    /// - Returns: The initialised value.
-    fn init(allocator: std.mem.Allocator, io: std.Io, label: []const u8) !Self {
-        var seed: [8]u8 = undefined;
-        io.random(&seed);
-        const path = try allocator.print("/tmp/zigstorage-{s}-{x}", .{
-            label,
-            std.mem.readInt(u64, &seed, .little),
-        });
-        errdefer allocator.free(path);
-        try std.Io.Dir.cwd().createDirPath(io, path);
-        return .{ .allocator = allocator, .io = io, .path = path };
-    }
-
-    /// Removes the directory and everything under it.
-    ///
-    /// A failure here is logged rather than raised: the directory is under the
-    /// system temp root, so a leaked one is untidy rather than harmful, and
-    /// failing the teardown would mask whatever the test was actually asserting.
-    fn deinit(self: *Self) void {
-        std.Io.Dir.cwd().deleteTree(self.io, self.path) catch |err| {
-            log.warn("{s}:{d} :: leaked temp dir [{t}]", .{ @src().file, @src().line, err });
-        };
-        self.allocator.free(self.path);
-    }
-};
-
 /// Builds a stand-in environment for the resolution tests.
 ///
 /// Lets container resolution be tested without reading the real environment or
@@ -781,10 +858,13 @@ const TempDirectory = struct {
 /// The entries are comptime-known, so the environment borrows them rather than
 /// owning anything.
 ///
+/// Windows has no environment block to stand in for — `std.process.Environ` there
+/// can only name the real one — so a test built on this is skipped there.
+///
 /// - `entries`: Environment entries, NUL-terminated.
-/// - Returns: A stand-in environment.
-fn fakeEnviron(comptime entries: [:null]const ?[*:0]const u8) std.process.Environ {
-    return .{ .block = .{ .slice = entries } };
+/// - Returns: A stand-in environment; `SkipZigTest` on Windows.
+fn fakeEnviron(comptime entries: [:null]const ?[*:0]const u8) !std.process.Environ {
+    return if (comptime mod.is_windows) error.SkipZigTest else .{ .block = .{ .slice = entries } };
 }
 
 test "a container refuses an address that climbs out of it" {
@@ -813,10 +893,10 @@ test "container backend passes the conformance suite" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     try mod.Conformance.runAll(
@@ -832,10 +912,10 @@ test "container backend accepts an empty host and localhost" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-host");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     var empty_host = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///a.json");
@@ -870,10 +950,10 @@ test "container backend treats every path component as a real directory" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-nested");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     // No leading component is reserved: the whole path hangs off the container,
@@ -884,7 +964,7 @@ test "container backend treats every path component as a real directory" {
     try backend.append(io, &node, "{}");
     try backend.save(io, &node);
 
-    const resolved = try allocator.print("{s}/Application Support/Caches/a.json", .{temp.path});
+    const resolved = try allocator.print("{s}/Application Support/Caches/a.json", .{temp.base});
     defer allocator.free(resolved);
     try std.Io.Dir.accessAbsolute(io, resolved, .{});
 }
@@ -893,10 +973,10 @@ test "container backend resolves the percent-encoded spelling identically" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-encoded");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     var encoded = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///app%20data/enc.json");
@@ -915,10 +995,10 @@ test "container backend stores a name holding a percent sign or a space as writt
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-literal");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     // `%25` decodes to a literal `%`, which the resolved `file://` node must
@@ -930,7 +1010,7 @@ test "container backend stores a name holding a percent sign or a space as writt
     try backend.save(io, &node);
     try std.testing.expect(try backend.exists(io, &node));
 
-    const path = try std.Io.Dir.path.join(allocator, &.{ temp.path, "100% done", "state.json" });
+    const path = try std.Io.Dir.path.join(allocator, &.{ temp.base, "100% done", "state.json" });
     defer allocator.free(path);
     try std.Io.Dir.cwd().access(io, path, .{});
 }
@@ -939,10 +1019,10 @@ test "container backend copies attributes back onto the container node" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-attrs");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///attrs.json");
@@ -961,10 +1041,10 @@ test "container backend enumerate yields file urls" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-walk");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     var asset = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "container:///walk/one.json");
@@ -988,10 +1068,10 @@ test "container backend lists children as container addresses" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var temp = try TempDirectory.init(allocator, io, "container-list");
+    var temp = try mod.Scratch.init();
     defer temp.deinit();
 
-    var backend = mod.ContainerBackend.initRooted(allocator, temp.path);
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
     var nested = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///tree/branch/");
@@ -1047,7 +1127,7 @@ test "container backend derives the container directory from the environment" {
 
     var backend = mod.ContainerBackend.init(
         allocator,
-        fakeEnviron(&.{ "HOME=/home/tester", "XDG_DATA_HOME=/home/tester/.local/share" }),
+        try fakeEnviron(&.{ "HOME=/home/tester", "XDG_DATA_HOME=/home/tester/.local/share" }),
     );
     defer backend.deinit();
 
@@ -1074,7 +1154,7 @@ test "container backend resolves a sandboxed home without a separate branch" {
     // sandbox container. The long form falls out of the one expression.
     var backend = mod.ContainerBackend.init(
         allocator,
-        fakeEnviron(&.{"HOME=/home/tester/Library/Containers/com.example.App/Data"}),
+        try fakeEnviron(&.{"HOME=/home/tester/Library/Containers/com.example.App/Data"}),
     );
     defer backend.deinit();
 
@@ -1092,7 +1172,7 @@ test "container backend names the container after the running executable" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var backend = mod.ContainerBackend.init(allocator, fakeEnviron(&.{"HOME=/home/tester"}));
+    var backend = mod.ContainerBackend.init(allocator, try fakeEnviron(&.{"HOME=/home/tester"}));
     defer backend.deinit();
 
     // A test runner is not a bundled application, so the executable name is what
@@ -1107,7 +1187,7 @@ test "container backend fails cleanly with no home in the environment" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var backend = mod.ContainerBackend.init(allocator, fakeEnviron(&.{}));
+    var backend = mod.ContainerBackend.init(allocator, try fakeEnviron(&.{}));
     defer backend.deinit();
 
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.containerDirectory(io));
@@ -1131,7 +1211,7 @@ test "container backend opens files and resolves links inside the container, and
     var alias = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///alias");
     defer alias.deinit();
     switch (alias.backend) {
-        .container => |*container| try container.setRoot(box),
+        .container => |*container| try container.setRoot(io, box),
         else => unreachable,
     }
     var resolved = try alias.resolve();
@@ -1142,7 +1222,7 @@ test "container backend opens files and resolves links inside the container, and
     var escape = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///escape");
     defer escape.deinit();
     switch (escape.backend) {
-        .container => |*container| try container.setRoot(box),
+        .container => |*container| try container.setRoot(io, box),
         else => unreachable,
     }
     try std.testing.expectError(mod.StorageError.InvalidUrl, escape.resolve());
@@ -1150,7 +1230,7 @@ test "container backend opens files and resolves links inside the container, and
     var made = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///logs/new.log");
     defer made.deinit();
     switch (made.backend) {
-        .container => |*container| try container.setRoot(box),
+        .container => |*container| try container.setRoot(io, box),
         else => unreachable,
     }
     const file = try made.openFile(.{ .mode = .append, .create = true });
@@ -1160,8 +1240,109 @@ test "container backend opens files and resolves links inside the container, and
     var climb = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///../outside.txt");
     defer climb.deinit();
     switch (climb.backend) {
-        .container => |*container| try container.setRoot(box),
+        .container => |*container| try container.setRoot(io, box),
         else => unreachable,
     }
     try std.testing.expectError(mod.StorageError.InvalidUrl, climb.openFile(.{}));
+}
+
+test "container backend resolves safely while its root is being replaced" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "a");
+    try scratch.tmp.dir.createDirPath(io, "b");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "a/kept.txt", .data = "a" });
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "b/kept.txt", .data = "b" });
+    const first = try scratch.path("a");
+    defer allocator.free(first);
+    const second = try scratch.path("b");
+    defer allocator.free(second);
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///kept.txt");
+    defer node.deinit();
+    try node.backend.container.setRoot(io, first);
+
+    // The shape of two FFI calls on one node, one carrying an override: the other
+    // was resolving through the root this one replaces.
+    const Worker = struct {
+        /// Asks repeatedly, counting any answer other than "there".
+        ///
+        /// - `target`: The node every task resolves through.
+        /// - `misses`: Incremented for every wrong or failed answer.
+        fn run(target: *mod.Node, misses: *std.atomic.Value(usize)) void {
+            var index: usize = 0;
+            while (index < 200) : (index += 1) {
+                const present = target.exists() catch false;
+                if (!present) _ = misses.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var misses: std.atomic.Value(usize) = .init(0);
+    var group: std.Io.Group = .init;
+    var workers: usize = 0;
+    while (workers < 4) : (workers += 1) {
+        group.concurrent(io, Worker.run, .{ &node, &misses }) catch Worker.run(&node, &misses);
+    }
+    var swaps: usize = 0;
+    while (swaps < 400) : (swaps += 1) {
+        try node.backend.container.setRoot(io, if (swaps % 2 == 0) second else first);
+    }
+    group.await(io) catch group.cancel(io);
+
+    try std.testing.expectEqual(@as(usize, 0), misses.load(.monotonic));
+}
+
+test "container backend keeps an unchanged root rather than replacing it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.ContainerBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+    try backend.setRoot(io, "/tmp/zigstorage-same");
+    const before = backend.root.?.ptr;
+    try backend.setRoot(io, "/tmp/zigstorage-same");
+    try std.testing.expectEqual(before, backend.root.?.ptr);
+}
+
+test "container backend refuses a link out of the container and a move into another" {
+    if (mod.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.createDirPath(io, "one");
+    try scratch.tmp.dir.createDirPath(io, "two");
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "out" });
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "one/asset.txt", .data = "in" });
+    try scratch.tmp.dir.symLink(io, "../outside.txt", "one/escape", .{});
+    const one = try scratch.path("one");
+    defer allocator.free(one);
+    const two = try scratch.path("two");
+    defer allocator.free(two);
+
+    // Reading through a link that leads out was the hole: refused now, as
+    // `resolveLinks` already refused naming it.
+    var escape = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///escape");
+    defer escape.deinit();
+    try escape.backend.container.setRoot(io, one);
+    try std.testing.expectError(mod.StorageError.InvalidUrl, escape.read(.all));
+
+    // A destination configured with a different container is refused rather than
+    // landing in the source's while its address names the other.
+    var source = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///asset.txt");
+    defer source.deinit();
+    try source.backend.container.setRoot(io, one);
+    var dest = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///moved.txt");
+    defer dest.deinit();
+    try dest.backend.container.setRoot(io, two);
+    try std.testing.expectError(mod.StorageError.InvalidUrl, source.moveTo(&dest));
+    const still = try scratch.tmp.dir.readFileAlloc(io, "one/asset.txt", allocator, .limited(64));
+    defer allocator.free(still);
+    try std.testing.expectEqualStrings("in", still);
 }

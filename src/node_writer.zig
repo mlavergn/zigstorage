@@ -58,11 +58,15 @@ pub const NodeWriter = struct {
     /// Writes out what is buffered and commits the session.
     ///
     /// On failure the session is discarded and the asset keeps its previous
-    /// contents, so there is nothing to retry against: a caller starts again.
+    /// contents, so there is nothing to retry against: a caller starts again. A
+    /// write that failed earlier fails this too, even if the caller carried on past
+    /// its `WriteFailed`: what was staged has a hole in it, and committing it would
+    /// publish a truncated body.
     ///
     /// - Returns: Nothing; the storage error behind a failed write or save.
     pub fn finish(self: *Self) mod.StorageError!void {
         errdefer self.deinit();
+        if (self.err) |failure| return failure;
         self.interface.flush() catch return self.err orelse mod.StorageError.Permanent;
         try self.node.save();
         self.open = false;
@@ -120,6 +124,9 @@ pub const NodeWriter = struct {
     /// - `bytes`: The slice; an empty one is skipped.
     /// - Returns: Nothing; `WriteFailed` with `err` set when the append fails.
     fn put(self: *Self, bytes: []const u8) std.Io.Writer.Error!void {
+        // Once one append has failed the staged body is short, so nothing after it
+        // may land: the writer stays failed until `finish` or `deinit` ends it.
+        if (self.err != null) return error.WriteFailed;
         if (bytes.len == 0) return;
         self.node.append(bytes) catch |err| {
             log.debug("{s}:{d} :: append failed [{s}] [{t}]", .{ @src().file, @src().line, self.node.urlString(), err });
@@ -208,4 +215,26 @@ test "node writer refuses a scheme that cannot be written" {
     // SAFETY: never written; `init` fails first.
     var buffer: [4]u8 = undefined;
     try std.testing.expectError(mod.StorageError.Unsupported, node.writer(&buffer));
+}
+
+test "node writer never commits after a write has failed" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node-writer/failed.bin");
+    defer node.deinit();
+
+    // SAFETY: the writer fills the prefix it reports; nothing else is read.
+    var buffer: [8]u8 = undefined;
+    var into = try node.writer(&buffer);
+    defer into.deinit();
+    try into.interface.writeAll("head");
+
+    // The session goes away underneath, so the next drain's append fails.
+    node.close();
+    try std.testing.expectError(error.WriteFailed, into.interface.writeAll("a body longer than the buffer"));
+
+    // A caller carrying on regardless gets the failure back rather than a commit —
+    // even with a fresh session for the leftovers to land in.
+    try node.open();
+    try std.testing.expectError(mod.StorageError.NotFound, into.finish());
+    try std.testing.expectError(mod.StorageError.NotFound, node.read(.all));
 }

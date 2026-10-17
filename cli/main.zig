@@ -26,6 +26,29 @@ fn temporaryDirectory(allocator: std.mem.Allocator, environ: std.process.Environ
     return allocator.dupe(u8, ".");
 }
 
+/// Addresses `name` inside the demo directory by its filesystem path.
+///
+/// Through `Node.initPath` rather than a formatted `file://` URL: a temp directory
+/// can hold a space or a `%`, a Windows one a drive letter and backslashes, and the
+/// working-directory fallback is relative — every one of which a formatted URL
+/// misreads, the last as a host.
+///
+/// - `allocator`: Allocator to draw from.
+/// - `io`: I/O implementation the node runs under.
+/// - `environ`: Process environment the node is built with.
+/// - `directory`: The demo directory's path.
+/// - `name`: The path beneath it, or empty for the directory itself.
+/// - `is_directory`: Whether to address a directory, with a trailing separator.
+/// - Returns: The node; the caller must deinit it.
+fn demoNode(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, directory: []const u8, name: []const u8, is_directory: bool) !mod.Node {
+    const joined = try std.Io.Dir.path.join(allocator, &.{ directory, name });
+    defer allocator.free(joined);
+    if (!is_directory) return mod.Node.initPath(allocator, io, environ, joined);
+    const marked = try allocator.print("{s}{c}", .{ joined, std.Io.Dir.path.sep });
+    defer allocator.free(marked);
+    return mod.Node.initPath(allocator, io, environ, marked);
+}
+
 /// Sample document for the format-layer walkthrough.
 const Palette = struct {
     theme: []const u8,
@@ -53,30 +76,26 @@ pub fn main(init: std.process.Init) !void {
 
     try out.print("Zig Storage {s}\n\n", .{mod.Version.string});
 
-    // A node owns the backend its scheme names, so the walkthrough runs over
-    // `file://`, whose state is the filesystem and therefore shared between the
-    // several nodes below. Under `memory://` each node would be its own store and
-    // the enumeration would find nothing.
+    // The walkthrough runs over `file://`, so what it leaves behind can be looked at
+    // on disk; every call below would read the same over `memory://`, whose store is
+    // shared process-wide just as the filesystem is.
     var seed: [8]u8 = undefined;
     io.random(&seed);
     // Read from the environment rather than hardcoded: a scratch directory is a
     // per-platform, per-user value, and `/tmp` does not exist on Windows.
     const scratch = try temporaryDirectory(alloc, init.minimal.environ);
     defer alloc.free(scratch);
-    const directory_path = try alloc.print("{s}/zigstorage-demo-{x}", .{
-        scratch, std.mem.readInt(u64, &seed, .little),
-    });
+    const directory_name = try alloc.print("zigstorage-demo-{x}", .{std.mem.readInt(u64, &seed, .little)});
+    defer alloc.free(directory_name);
+    const directory_path = try std.Io.Dir.path.join(alloc, &.{ scratch, directory_name });
     defer alloc.free(directory_path);
     defer std.Io.Dir.cwd().deleteTree(io, directory_path) catch |err| {
         std.log.warn("{s}:{d} :: leaked demo dir [{t}]", .{ @src().file, @src().line, err });
     };
 
-    const greeting_url = try alloc.print("file://{s}/greeting.txt", .{directory_path});
-    defer alloc.free(greeting_url);
-
     // Every operation goes through the same API regardless of backend; only the
     // scheme differs.
-    var node = try mod.Node.init(alloc, io, init.minimal.environ, greeting_url);
+    var node = try demoNode(alloc, io, init.minimal.environ, directory_path, "greeting.txt", false);
     defer node.deinit();
 
     try node.open();
@@ -101,26 +120,20 @@ pub fn main(init: std.process.Init) !void {
     // destination here is a directory, so `mv`'s rule takes the asset inside it
     // under its own name — and the directory has to exist first, because a move
     // will not build one where a session would.
-    const index_url = try alloc.print("file://{s}/archive/index.txt", .{directory_path});
-    defer alloc.free(index_url);
-    var index_note = try mod.Node.init(alloc, io, init.minimal.environ, index_url);
+    var index_note = try demoNode(alloc, io, init.minimal.environ, directory_path, "archive/index.txt", false);
     defer index_note.deinit();
     try index_note.open();
     try index_note.append("archived assets\n");
     try index_note.save();
 
-    const archive_url = try alloc.print("file://{s}/archive/", .{directory_path});
-    defer alloc.free(archive_url);
-    var archive = try mod.Node.init(alloc, io, init.minimal.environ, archive_url);
+    var archive = try demoNode(alloc, io, init.minimal.environ, directory_path, "archive", true);
     defer archive.deinit();
 
     var moved = try node.moveTo(&archive);
     defer moved.deinit();
     try out.print("moved   {s}\n     -> {s}\n\n", .{ node.urlString(), moved.urlString() });
 
-    const directory_url = try alloc.print("file://{s}/", .{directory_path});
-    defer alloc.free(directory_url);
-    var directory = try mod.Node.init(alloc, io, init.minimal.environ, directory_url);
+    var directory = try demoNode(alloc, io, init.minimal.environ, directory_path, "", true);
     defer directory.deinit();
     var walk = try directory.enumerate();
     defer walk.close();
@@ -128,9 +141,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The format layer sits on top of the byte layer, so it works over any
     // backend — the calls would be identical for container:// or memory://.
-    const settings_url = try alloc.print("file://{s}/settings.json", .{directory_path});
-    defer alloc.free(settings_url);
-    var settings = try mod.Node.init(alloc, io, init.minimal.environ, settings_url);
+    var settings = try demoNode(alloc, io, init.minimal.environ, directory_path, "settings.json", false);
     defer settings.deinit();
     _ = mod.JsonFormat.setKey(&settings, "editor", Palette{ .theme = "dark", .scale = 2 });
     _ = mod.JsonFormat.setKey(&settings, "viewer", Palette{ .theme = "light", .scale = 1 });

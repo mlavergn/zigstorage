@@ -66,6 +66,14 @@ const AddressParts = struct {
     query_text: ?[]const u8,
 };
 
+/// A Windows UNC path split into the server that names it and the rest.
+const UncPath = struct {
+    /// The server, which becomes the address's authority.
+    server: []const u8,
+    /// The share and everything beneath it, without the server.
+    rest: []const u8,
+};
+
 /// An address, canonicalised: the whole of what a `Node` knows about where it
 /// points, and nothing about what lives there.
 ///
@@ -149,6 +157,29 @@ pub const NodeUrl = struct {
     /// - `url_text`: The URL to address.
     /// - Returns: The canonical address, owning its own copies.
     pub fn init(allocator: std.mem.Allocator, url_text: []const u8) mod.StorageError!Self {
+        return Self.initOn(allocator, url_text, mod.is_windows);
+    }
+
+    /// `init` for a chosen platform, so the Windows rules are testable on any.
+    ///
+    /// - `allocator`: Allocator to draw from.
+    /// - `url_text`: The URL to address.
+    /// - `windows`: Whether a drive-letter path is read as a path.
+    /// - Returns: The canonical address, owning its own copies.
+    fn initOn(allocator: std.mem.Allocator, url_text: []const u8, windows: bool) mod.StorageError!Self {
+        // A Windows drive path parses as a URL whose scheme is the drive letter —
+        // `C:/Users/me` as scheme `C` and path `/Users/me` — and so lost its drive and
+        // resolved against the working directory's. It is a path, so it is spelled
+        // as `initPath` spells one: both separators split it, and a `%` in a name is
+        // a character rather than an escape.
+        if (windows and Self.isDrivePath(url_text)) {
+            var spelled: std.Io.Writer.Allocating = .init(allocator);
+            defer spelled.deinit();
+            const is_directory = Self.isSeparator(url_text[url_text.len - 1], true);
+            Self.writePathUrlOn(&spelled.writer, "file", url_text, is_directory, true) catch return mod.StorageError.OutOfMemory;
+            return Self.initOn(allocator, spelled.written(), windows);
+        }
+
         // Checked before anything decodes, because decoding passes a bad escape
         // through untouched — it would otherwise survive into the canonical form.
         if (!Self.escapesAreValid(url_text)) {
@@ -157,8 +188,16 @@ pub const NodeUrl = struct {
         }
 
         // A text no parser accepts still addresses something: a local file, which
-        // is what the default scheme is for.
-        const parsed: ?std.Uri = std.Uri.parse(url_text) catch null;
+        // is what the default scheme is for — but only a text that never claimed to
+        // be a URL. `https://host:99999/upload` failing on its port is a mistake, and
+        // reading it as a path wrote the upload to disk.
+        const parsed: ?std.Uri = std.Uri.parse(url_text) catch |err| blk: {
+            if (Self.claimsScheme(url_text)) {
+                log.debug("{s}:{d} :: malformed address [{s}] [{t}]", .{ @src().file, @src().line, url_text, err });
+                return mod.StorageError.InvalidUrl;
+            }
+            break :blk null;
+        };
         const routed: mod.Scheme = if (parsed) |found|
             mod.Scheme.parse(found.scheme) orelse Self.default_scheme
         else
@@ -180,6 +219,7 @@ pub const NodeUrl = struct {
         else
             try Self.decodeHost(allocator, parsed);
         errdefer host_component.deinit(allocator);
+        try Self.requireRepresentableHost(host_component.text, url_text);
 
         var path_component = if (marked)
             try DecodedComponent.init(allocator, .{ .percent_encoded = Self.beneathHome(url_text) })
@@ -331,26 +371,29 @@ pub const NodeUrl = struct {
 
     /// Reports whether two addresses name the same asset.
     ///
-    /// The decoded spelling is the whole identity, so two spellings of one address —
-    /// `a b.json` and `a%20b.json` — compare equal, and nothing else about the value
-    /// is consulted. Agrees with `hash` by construction, since both read the same
-    /// field.
+    /// The canonical spelling is the whole identity, so two spellings of one address
+    /// — `a b.json` and `a%20b.json` — compare equal, and nothing else about the value
+    /// is consulted. Canonical rather than decoded: decoding is lossy for the
+    /// delimiters, so `a%3Fb` (a path containing `?`) and `a?b` (a path and a query)
+    /// decoded alike, and a move between them did nothing and reported success. The
+    /// canonical text is what every backend keys on. Agrees with `hash` by
+    /// construction, since both read the same field.
     ///
     /// - `other`: The address to compare against.
     /// - Returns: Whether both name the same asset.
     pub fn eql(self: *const Self, other: *const Self) bool {
-        return std.mem.eql(u8, self.absolute, other.absolute);
+        return std.mem.eql(u8, self.text, other.text);
     }
 
     /// Hashes the identity, for keying by address.
     ///
-    /// Hashed on the decoded spelling so two spellings of one address land in the
+    /// Hashed on the canonical spelling so two spellings of one address land in the
     /// same bucket, which is what makes them one key rather than two. Agrees with
     /// `eql`, so a map keyed on this never sees one asset as two entries.
     ///
-    /// - Returns: A hash of the decoded address.
+    /// - Returns: A hash of the canonical address.
     pub fn hash(self: *const Self) u64 {
-        return std.hash.Wyhash.hash(0, self.absolute);
+        return std.hash.Wyhash.hash(0, self.text);
     }
 
     /// Spells an absolute filesystem path as a `file://` URL.
@@ -377,16 +420,83 @@ pub const NodeUrl = struct {
     /// - `fs_path`: The path, absolute or relative to the scheme's root.
     /// - `is_directory`: Whether to end with the slash that marks a directory.
     pub fn writePathUrl(writer: *std.Io.Writer, scheme_name: []const u8, fs_path: []const u8, is_directory: bool) std.Io.Writer.Error!void {
+        return Self.writePathUrlOn(writer, scheme_name, fs_path, is_directory, mod.is_windows);
+    }
+
+    /// `writePathUrl` for a chosen platform, so the Windows rules are testable on any.
+    ///
+    /// On Windows a UNC path (`\\server\share\f`) names its server in the
+    /// authority — `file://server/share/f` — rather than as a first segment, which
+    /// read back as a path on the current drive.
+    ///
+    /// - `writer`: Where the URL is written.
+    /// - `scheme_name`: The scheme's name, without `://`.
+    /// - `fs_path`: The path, absolute or relative to the scheme's root.
+    /// - `is_directory`: Whether to end with the slash that marks a directory.
+    /// - `windows`: Whether `\\` separates and a UNC prefix names a server.
+    pub fn writePathUrlOn(writer: *std.Io.Writer, scheme_name: []const u8, fs_path: []const u8, is_directory: bool, windows: bool) std.Io.Writer.Error!void {
         try writer.print("{s}://", .{scheme_name});
-        var segments = std.mem.tokenizeAny(u8, fs_path, if (mod.is_windows) "/\\" else "/");
+        var rest = fs_path;
+        if (windows) if (Self.uncPath(fs_path)) |unc| {
+            try Self.encodePath(writer, unc.server);
+            rest = unc.rest;
+        };
+        const wrote = try Self.writeSegments(writer, rest, windows);
+        // A path with no segments is the root itself, which is a directory.
+        if (is_directory or !wrote) try writer.writeByte('/');
+    }
+
+    /// Writes each segment of a filesystem path as `/segment`, escaped.
+    ///
+    /// The one place a path's separators become a URL's, so `initPath`, a resolved
+    /// link and a disk walk cannot disagree about where a segment ends.
+    ///
+    /// - `writer`: Where the segments are written.
+    /// - `fs_path`: The path to split.
+    /// - `windows`: Whether `\\` separates as well as `/`.
+    /// - Returns: Whether any segment was written.
+    pub fn writeSegments(writer: *std.Io.Writer, fs_path: []const u8, windows: bool) std.Io.Writer.Error!bool {
+        var segments = std.mem.tokenizeAny(u8, fs_path, if (windows) "/\\" else "/");
         var wrote = false;
         while (segments.next()) |segment| {
             try writer.writeByte('/');
             try Self.encodePath(writer, segment);
             wrote = true;
         }
-        // A path with no segments is the root itself, which is a directory.
-        if (is_directory or !wrote) try writer.writeByte('/');
+        return wrote;
+    }
+
+    /// Splits a Windows UNC path into its server and the rest, or reports it is not one.
+    ///
+    /// Two leading separators and a server name. The `\\?\` and `\\.\` device
+    /// prefixes are not servers, and are left to read as ordinary paths.
+    ///
+    /// - `fs_path`: The path to inspect.
+    /// - Returns: The server and the rest, or null when the path is not UNC.
+    pub fn uncPath(fs_path: []const u8) ?UncPath {
+        if (fs_path.len < 3 or !Self.isSeparator(fs_path[0], true) or !Self.isSeparator(fs_path[1], true)) return null;
+        const tail = fs_path[2..];
+        const cut = std.mem.findAny(u8, tail, "/\\") orelse tail.len;
+        const server = tail[0..cut];
+        if (server.len == 0 or std.mem.eql(u8, server, "?") or std.mem.eql(u8, server, ".")) return null;
+        return .{ .server = server, .rest = tail[cut..] };
+    }
+
+    /// Reports whether a text is a Windows drive path: a letter, a colon, a separator.
+    ///
+    /// - `text`: The text to inspect.
+    /// - Returns: Whether it begins with a drive.
+    fn isDrivePath(text: []const u8) bool {
+        return text.len >= 3 and std.ascii.isAlphabetic(text[0]) and text[1] == ':' and Self.isSeparator(text[2], true);
+    }
+
+    /// Reports whether a byte separates path segments.
+    ///
+    /// - `byte`: The byte to test.
+    /// - `windows`: Whether `\\` separates as well as `/`.
+    /// - Returns: Whether it is a separator.
+    fn isSeparator(byte: u8, windows: bool) bool {
+        return byte == '/' or (windows and byte == '\\');
     }
 
     /// Percent-encodes `text` into `writer`, leaving only the characters a path may
@@ -450,6 +560,20 @@ pub const NodeUrl = struct {
         return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 
+    /// Reports whether a text presents itself as a URL rather than a path.
+    ///
+    /// An authority marker anywhere, or a leading name this library routes followed
+    /// by a colon. A Windows drive path (`C:\x`) is neither, since no scheme is
+    /// called `C`.
+    ///
+    /// - `text`: The address as the caller wrote it.
+    /// - Returns: Whether a parse failure is a malformed URL rather than a path.
+    fn claimsScheme(text: []const u8) bool {
+        if (std.mem.find(u8, text, "://") != null) return true;
+        const colon = std.mem.findScalar(u8, text, ':') orelse return false;
+        return mod.Scheme.parse(text[0..colon]) != null;
+    }
+
     /// Reports whether a schemeless text names the home directory.
     ///
     /// A leading `~`, alone or before a separator — the rule a shell applies to a
@@ -489,6 +613,60 @@ pub const NodeUrl = struct {
             ':', '@', '/' => true,
             else => false,
         };
+    }
+
+    /// Refuses a decoded host that would re-encode as different syntax.
+    ///
+    /// The canonical spelling writes the host back with the path's escaping, which
+    /// leaves `@`, `:` and `/` bare — so a host escaping one of them came back as
+    /// live syntax: `tok%3Asecret%40api.example.com` as a credential the userinfo
+    /// rule exists to refuse, and `evil.com%2F.good.com` as a host reporting a
+    /// suffix it would never be sent to. Only a bracketed IPv6 literal may hold a
+    /// `:`, and it must hold nothing but an address.
+    ///
+    /// - `authority`: The decoded host.
+    /// - `url_text`: The original text, for the diagnostic.
+    fn requireRepresentableHost(authority: []const u8, url_text: []const u8) mod.StorageError!void {
+        if (Self.isAddressLiteral(authority)) return;
+        for (authority) |byte| {
+            const delimits = switch (byte) {
+                '/', '?', '#', '@', ':', '[', ']', '\\', '%' => true,
+                else => byte <= ' ' or byte == 0x7f,
+            };
+            if (delimits) {
+                log.debug("{s}:{d} :: host decodes to url syntax [{s}]", .{ @src().file, @src().line, url_text });
+                return mod.StorageError.InvalidUrl;
+            }
+        }
+    }
+
+    /// Reports whether a host is a bracketed IPv6 literal, such as `[::1]`.
+    ///
+    /// Hex digits, colons and the dots of an embedded IPv4 tail, and nothing else;
+    /// a zone identifier is not accepted.
+    ///
+    /// - `authority`: The decoded host.
+    /// - Returns: Whether it is a literal, to be written back verbatim.
+    fn isAddressLiteral(authority: []const u8) bool {
+        if (authority.len < 3 or authority[0] != '[' or authority[authority.len - 1] != ']') return false;
+        for (authority[1 .. authority.len - 1]) |byte| {
+            if (!std.ascii.isHex(byte) and byte != ':' and byte != '.') return false;
+        }
+        return true;
+    }
+
+    /// Writes a host into a canonical address.
+    ///
+    /// The path's escaping, except for a bracketed IPv6 literal, whose brackets and
+    /// colons are the syntax that makes it one and so are written as they stand.
+    /// `requireRepresentableHost` has already refused everything else that could
+    /// read back as a delimiter.
+    ///
+    /// - `writer`: Where the host is written.
+    /// - `authority`: The decoded host.
+    fn encodeHost(writer: *std.Io.Writer, authority: []const u8) std.Io.Writer.Error!void {
+        if (Self.isAddressLiteral(authority)) return writer.writeAll(authority);
+        return Self.encodePath(writer, authority);
     }
 
     /// Reports whether every `%` in `text` introduces a two-digit hex escape.
@@ -593,6 +771,13 @@ pub const NodeUrl = struct {
             log.debug("{s}:{d} :: address carries a fragment [{s}]", .{ @src().file, @src().line, url_text });
             return mod.StorageError.InvalidUrl;
         }
+        // The query is carried verbatim, so it reaches the request line exactly as
+        // written: a space would end the target there, and a CR or LF would end the
+        // line and begin a header — or a second request — of the caller's choosing.
+        if (Self.queryOf(parsed)) |verbatim| for (verbatim) |byte| if (byte <= ' ' or byte == 0x7f) {
+            log.debug("{s}:{d} :: query carries a space or control byte", .{ @src().file, @src().line });
+            return mod.StorageError.InvalidUrl;
+        };
         if (Self.isRemote(owner)) return;
 
         if (found.port != null) {
@@ -636,7 +821,7 @@ pub const NodeUrl = struct {
         const writer = &buffer.writer;
         try writer.writeAll(parts.owner.toString());
         try writer.writeAll("://");
-        try Self.encodePath(writer, parts.host_text);
+        try Self.encodeHost(writer, parts.host_text);
         if (parts.port_value) |value| try writer.print(":{d}", .{value});
         try writer.writeByte('/');
         try Self.encodePath(writer, parts.path_text);
@@ -933,4 +1118,134 @@ test "node url characterisation: encoded and raw spellings are one identity" {
     try std.testing.expectEqualStrings(encoded.path(), raw.path());
     try std.testing.expectEqualStrings(encoded.text, raw.text);
     try std.testing.expect(encoded.eql(&raw));
+}
+
+test "a host escaping url syntax is refused rather than re-spelled as it" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "https://tok%3Asecret%40api.example.com/x",
+        "http://evil.com%2F.good.com/x",
+        "http://h%3A8080/x",
+        "memory://a%40b/x",
+        "http://a%20b/x",
+    }) |text| {
+        try std.testing.expectError(mod.StorageError.InvalidUrl, mod.NodeUrl.init(allocator, text));
+    }
+}
+
+test "an ipv6 literal keeps its brackets and survives a round trip" {
+    const allocator = std.testing.allocator;
+    var url = try mod.NodeUrl.init(allocator, "http://[::1]:8080/a b");
+    defer url.deinit();
+    try std.testing.expectEqualStrings("http://[::1]:8080/a%20b", url.text);
+    try std.testing.expectEqualStrings("[::1]", url.host());
+
+    var again = try mod.NodeUrl.init(allocator, url.text);
+    defer again.deinit();
+    try std.testing.expectEqualStrings(url.text, again.text);
+    try std.testing.expectEqual(url.port(), again.port());
+}
+
+test "a query carrying a space or a control byte is refused" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "http://h/p?a=1 HTTP/1.1\r\nX-Injected: yes\r\n\r\nGET /second",
+        "http://h/p?a=b c",
+        "http://h/p?a=\x7f",
+    }) |text| {
+        try std.testing.expectError(mod.StorageError.InvalidUrl, mod.NodeUrl.init(allocator, text));
+    }
+    var kept = try mod.NodeUrl.init(allocator, "http://h/p?a=x%26y&b=%20");
+    defer kept.deinit();
+    try std.testing.expectEqualStrings("a=x%26y&b=%20", kept.query().?);
+}
+
+test "a canonical address parses back to the same components" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "https://api.example.com:8443/a%20b/c?x=1",
+        "memory://tenant/dir/file.json",
+        "file:///tmp/100%25 real.txt",
+        "container:///settings.json",
+        "http://[2001:db8::1]/x",
+    }) |text| {
+        var first = try mod.NodeUrl.init(allocator, text);
+        defer first.deinit();
+        var second = try mod.NodeUrl.init(allocator, first.text);
+        defer second.deinit();
+        try std.testing.expectEqualStrings(first.text, second.text);
+        try std.testing.expectEqualStrings(first.host(), second.host());
+        try std.testing.expectEqualStrings(first.path(), second.path());
+        try std.testing.expectEqual(first.port(), second.port());
+    }
+}
+
+test "a text claiming a scheme is refused when it does not parse" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "https://host:99999/upload", "http://:80/x", "memory://k:abc/x" }) |text| {
+        try std.testing.expectError(mod.StorageError.InvalidUrl, mod.NodeUrl.init(allocator, text));
+    }
+    // A path that never claimed to be a URL still addresses a file.
+    var bare = try mod.NodeUrl.init(allocator, "notes/100%25 done.txt");
+    defer bare.deinit();
+    try std.testing.expectEqual(mod.Scheme.file, bare.scheme());
+}
+
+test "an escaped delimiter and the delimiter itself are two identities" {
+    const allocator = std.testing.allocator;
+    var escaped = try mod.NodeUrl.init(allocator, "http://h/a%3Fb");
+    defer escaped.deinit();
+    var query = try mod.NodeUrl.init(allocator, "http://h/a?b");
+    defer query.deinit();
+    try std.testing.expect(!escaped.eql(&query));
+    try std.testing.expect(escaped.hash() != query.hash());
+
+    var spaced = try mod.NodeUrl.init(allocator, "http://h/a b");
+    defer spaced.deinit();
+    var encoded = try mod.NodeUrl.init(allocator, "http://h/a%20b");
+    defer encoded.deinit();
+    try std.testing.expect(spaced.eql(&encoded));
+    try std.testing.expectEqual(spaced.hash(), encoded.hash());
+}
+
+test "a windows drive path is read as a path, not as a scheme" {
+    const allocator = std.testing.allocator;
+
+    // Once `C` was the scheme and `/Users/me/a b.json` the path, so the drive was
+    // lost and the address resolved on the working directory's.
+    var backslashed = try mod.NodeUrl.initOn(allocator, "C:\\Users\\me\\a b.json", true);
+    defer backslashed.deinit();
+    try std.testing.expectEqual(mod.Scheme.file, backslashed.scheme());
+    try std.testing.expectEqualStrings("C:/Users/me/a b.json", backslashed.path());
+    try std.testing.expectEqualStrings("file://localhost/C:/Users/me/a%20b.json", backslashed.text);
+
+    // A `%` in a name is a character, as it is for `initPath`.
+    var literal = try mod.NodeUrl.initOn(allocator, "C:/data/100%.txt", true);
+    defer literal.deinit();
+    try std.testing.expectEqualStrings("C:/data/100%.txt", literal.path());
+
+    var directory = try mod.NodeUrl.initOn(allocator, "D:\\cache\\", true);
+    defer directory.deinit();
+    try std.testing.expect(directory.isDirectory());
+}
+
+test "a windows unc path names its server in the authority" {
+    const allocator = std.testing.allocator;
+    var spelled: std.Io.Writer.Allocating = .init(allocator);
+    defer spelled.deinit();
+    try mod.NodeUrl.writePathUrlOn(&spelled.writer, "file", "\\\\fileserver\\share\\100% real.txt", false, true);
+    try std.testing.expectEqualStrings("file://fileserver/share/100%25%20real.txt", spelled.written());
+
+    var parsed = try mod.NodeUrl.init(allocator, spelled.written());
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("fileserver", parsed.host());
+    try std.testing.expectEqualStrings("share/100% real.txt", parsed.path());
+
+    // The device prefixes name no server.
+    try std.testing.expectEqual(@as(?UncPath, null), mod.NodeUrl.uncPath("\\\\?\\C:\\x"));
+    try std.testing.expectEqual(@as(?UncPath, null), mod.NodeUrl.uncPath("\\\\.\\pipe\\x"));
+    // And off Windows a leading pair of slashes is just a path.
+    spelled.clearRetainingCapacity();
+    try mod.NodeUrl.writePathUrlOn(&spelled.writer, "file", "//not/a/server", false, false);
+    try std.testing.expectEqualStrings("file:///not/a/server", spelled.written());
 }

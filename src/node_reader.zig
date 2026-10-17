@@ -56,12 +56,21 @@ pub const NodeReader = struct {
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *Self = @alignCast(@fieldParentPtr("interface", r));
         const dest = limit.slice(try w.writableSliceGreedy(1));
+        // Nothing asked for is nothing delivered — not the end of the stream, which
+        // an empty read would otherwise be taken for mid-asset.
+        if (dest.len == 0) return 0;
         const bytes = self.node.read(.{ .offset = self.offset, .length = dest.len }) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };
         defer self.node.allocator.free(bytes);
         if (bytes.len == 0) return error.EndOfStream;
+        // Every backend honours the length asked for; one that did not would
+        // otherwise write past the caller's buffer, so it is a failure instead.
+        if (bytes.len > dest.len) {
+            self.err = mod.StorageError.Permanent;
+            return error.ReadFailed;
+        }
         @memcpy(dest[0..bytes.len], bytes);
         w.advance(bytes.len);
         self.offset += bytes.len;

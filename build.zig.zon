@@ -3,7 +3,7 @@
     // The single source of truth for the package version. `make tag` parses this
     // field, and `build.zig` hands it to the library as a build option so the Zig
     // API, the C-FFI, and the Swift wrapper can never report different versions.
-    .version = "1.9.1",
+    .version = "2.0.0",
     .fingerprint = 0xe1192730c9f61a37, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

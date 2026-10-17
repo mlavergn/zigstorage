@@ -21,18 +21,18 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     public let url: URL
 
     /// Size in bytes, once known.
-    public var size: Int64?
+    @StorageGuardedModel public var size: Int64?
     /// MIME content type — set by the caller, or inferred from the path extension.
-    public var contentType: String?
+    @StorageGuardedModel public var contentType: String?
     /// Opaque entity tag for change detection.
-    public var etag: String?
+    @StorageGuardedModel public var etag: String?
     /// Creation timestamp. Always nil for `file://`: the platform stat the core
     /// uses carries no creation time, a documented divergence.
-    public var created: Date?
+    @StorageGuardedModel public var created: Date?
     /// Last-modified timestamp.
-    public var modified: Date?
+    @StorageGuardedModel public var modified: Date?
     /// Owning account or username, where the backend records one.
-    public var owner: String?
+    @StorageGuardedModel public var owner: String?
 
     /// The Zig-side address this node wraps.
     let handle: OpaquePointer
@@ -40,18 +40,31 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// Backend-routing scheme string — e.g. `file`, `memory`. Never empty: an
     /// address naming no routable scheme is a `file` address.
     public var scheme: String {
-        Self.text(inferise_storage_node_scheme, self.handle)
+        StorageTextService.text(inferise_storage_node_scheme, self.handle)
     }
 
     /// Container within the scheme. Never empty: an address carrying no authority
     /// takes the default.
     public var host: String {
-        Self.text(inferise_storage_node_host, self.handle)
+        StorageTextService.text(inferise_storage_node_host, self.handle)
+    }
+
+    /// The port the address named, never a scheme default; nil when it named none.
+    public var port: Int? {
+        var value: UInt16 = 0
+        return inferise_storage_node_port(self.handle, &value) ? Int(value) : nil
+    }
+
+    /// The query exactly as written, without its leading `?`; nil when there is none.
+    public var query: String? {
+        var length: Int = 0
+        guard let bytes = inferise_storage_node_query(self.handle, &length) else { return nil }
+        return StorageTextService.copy(bytes, length: length)
     }
 
     /// Key within the container, decoded and without a leading slash.
     public var path: String {
-        Self.text(inferise_storage_node_path, self.handle)
+        StorageTextService.text(inferise_storage_node_path, self.handle)
     }
 
     /// Whether this address denotes a directory rather than an asset.
@@ -61,7 +74,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Content type derived from the path extension.
     public var inferredContentType: String {
-        Self.text(inferise_storage_node_inferred_content_type, self.handle)
+        StorageTextService.text(inferise_storage_node_inferred_content_type, self.handle)
     }
 
     /// The address with every escape decoded, for display.
@@ -70,7 +83,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// that delimit a URL, so a decoded address can name a different asset when
     /// re-parsed. Use `url` for anything but display.
     public var absoluteString: String {
-        Self.text(inferise_storage_node_absolute_string, self.handle)
+        StorageTextService.text(inferise_storage_node_absolute_string, self.handle)
     }
 
     /// The address in string form, decoded.
@@ -85,41 +98,38 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// pass back. Identity comes from the core rather than from Foundation, so two
     /// spellings of one address are one node. Throws `.invalidURL` when the URL cannot
     /// be represented: a malformed percent escape, userinfo, a fragment, or a port or
-    /// query on a local scheme.
+    /// query on a local scheme; `.invalidState` when the core could not start.
     ///
     /// - Parameter url: The URL to address.
-    public init(_ url: URL) throws(StorageError) {
-        StorageRuntimeService.activate()
-        guard let handle = inferise_storage_node_create(url.absoluteString) else {
-            throw StorageError.invalidURL
-        }
-        self.handle = handle
-        // Read back rather than kept: the core canonicalised it, and a Swift copy
-        // of the caller's spelling would disagree with everything below.
-        guard let canonical = URL(string: Self.text(inferise_storage_node_url, handle)) else {
-            inferise_storage_node_free(handle)
-            throw StorageError.invalidURL
-        }
-        self.url = canonical
+    public convenience init(_ url: URL) throws(StorageError) {
+        try self.init { inferise_storage_node_create(url.absoluteString) }
     }
 
     /// Addresses a filesystem path, activating the core if it is not already running.
     ///
     /// Unlike `init(_:)`, a `%` is part of a name and a relative path starts at the
     /// current directory; a trailing separator addresses a directory. Throws
-    /// `.invalidURL` for an empty path.
+    /// `.invalidURL` for an empty path, `.invalidState` when the core could not start.
     ///
     /// - Parameter path: The filesystem path, absolute or relative.
-    public init(path: String) throws(StorageError) {
-        StorageRuntimeService.activate()
-        guard let handle = inferise_storage_node_create_path(path) else {
-            throw StorageError.invalidURL
-        }
-        self.handle = handle
-        guard let canonical = URL(string: Self.text(inferise_storage_node_url, handle)) else {
+    public convenience init(path: String) throws(StorageError) {
+        try self.init { inferise_storage_node_create_path(path) }
+    }
+
+    /// Starts the core, makes a handle, and reads its address back.
+    ///
+    /// Started first because an idle core makes no node at all, which would otherwise
+    /// read as an address it could not represent. Read back rather than kept: the core
+    /// canonicalised it, and a Swift copy of the caller's spelling would disagree.
+    /// - Parameter create: Makes the handle, or answers nil when the address is refused.
+    private init(_ create: () -> OpaquePointer?) throws(StorageError) {
+        guard StorageRuntimeService.activate() else { throw StorageError.invalidState }
+        guard let handle = create() else { throw StorageError.invalidURL }
+        guard let canonical = URL(string: StorageTextService.text(inferise_storage_node_url, handle)) else {
             inferise_storage_node_free(handle)
             throw StorageError.invalidURL
         }
+        self.handle = handle
         self.url = canonical
     }
 
@@ -346,9 +356,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// - Parameter other: Where to move the asset; a directory address takes it inside.
     /// - Returns: A node at the address the asset landed at.
     public func move(to other: StorageNode) async throws(StorageError) -> StorageNode {
-        let landed = try await StorageOperationService.move(self, destination: other, options: .none)
-        guard let address = URL(string: landed) else { throw StorageError.invalidURL }
-        return try StorageNode(address)
+        try await StorageOperationService.move(self, destination: other, options: .none)
     }
 
     /// Commits a staged replacement, or makes this asset durable when none is staged.
@@ -370,6 +378,18 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// - Returns: Whether anything exists at the address.
     public func exists() async throws(StorageError) -> Bool {
         try await StorageOperationService.exists(self, options: .none)
+    }
+
+    /// Reports the bytes free to this user on the volume holding this address.
+    ///
+    /// `file://` and `container://` measure the filesystem, using the nearest
+    /// existing ancestor when the address does not exist yet, so a caller can ask
+    /// before creating a directory; a path that exists but cannot be reached throws
+    /// `.permission`. `memory://`, `bundle://` and `http://` answer nil, as does
+    /// every platform but macOS: none has a volume to measure.
+    /// - Returns: The available bytes, or nil when unknown.
+    public func availableSpace() async throws(StorageError) -> UInt64? {
+        try await StorageOperationService.availableSpace(self, options: .none)
     }
 
     /// Reports whether the asset is present but holds no bytes.
@@ -422,10 +442,11 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
 
     /// Opens the file behind this address as a `FileHandle`, closed when it is released.
     ///
-    /// `create` makes a missing file and its parents; without it a missing file throws
-    /// `.notFound`. Writes go in place, outside sessions, so `.write` and `.append`
-    /// throw `.busy` while a session is open. Only `file://` and `container://` open
-    /// a file; the other schemes throw `.unsupported`.
+    /// Synchronous — one open, and a create when asked — so call it off the main actor
+    /// for a slow volume. `create` makes a missing file and its parents; without it a
+    /// missing file throws `.notFound`. Writes go in place, outside sessions, so
+    /// `.write` and `.append` throw `.busy` while a session is open. Only `file://` and
+    /// `container://` open a file; the other schemes throw `.unsupported`.
     /// - Parameters:
     ///   - mode: What the handle is for.
     ///   - create: Make the file when it is missing.
@@ -442,40 +463,20 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// links `.unsupported`.
     /// - Returns: A node at the resolved address.
     public func resolved() async throws(StorageError) -> StorageNode {
-        let landed = try await StorageOperationService.resolve(self, options: .none)
-        guard let address = URL(string: landed) else { throw StorageError.invalidURL }
-        return try StorageNode(address)
+        try await StorageOperationService.resolve(self, options: .none)
     }
 
     /// Lists the immediate children of the directory this address names.
     ///
-    /// One level, unlike `enumerate()`, and directories are included: a child
-    /// directory's node answers `isDirectory` true, so a caller can descend by
-    /// listing it in turn. Each child stays in this node's scheme. Returned whole
-    /// and in no guaranteed order. Throws `.notFound` when the directory does not
-    /// exist, `.notADirectory` when an asset occupies the address, and
-    /// `.unsupported` on `bundle://` and `http://`.
+    /// One level, unlike `enumerate()`, and directories are included: a child directory's
+    /// node answers `isDirectory` true, so a caller can descend by listing it in turn.
+    /// Each child stays in this node's scheme. Read on the core's pool, and returned
+    /// whole and in no guaranteed order. Throws `.notFound` when the directory does not
+    /// exist, `.notADirectory` when an asset occupies it, `.unsupported` on `bundle://`
+    /// and `http://`.
     /// - Returns: A node for each immediate child.
     public func list() async throws(StorageError) -> [StorageNode] {
-        try StorageEnumerationService.list(self, options: .none)
-    }
-
-    /// Copies a borrowed string out of the core.
-    ///
-    /// Every address accessor returns a pointer into the node, valid until the node is
-    /// freed; this copies at each call rather than caching, because a cache is exactly
-    /// the Swift-side state this type is meant not to hold.
-    /// - Parameters:
-    ///   - accessor: The C entry point to read from.
-    ///   - handle: The node to read.
-    /// - Returns: The text, or an empty string when the core returned nothing.
-    private static func text(
-        _ accessor: (OpaquePointer?, UnsafeMutablePointer<Int>?) -> UnsafePointer<UInt8>?,
-        _ handle: OpaquePointer
-    ) -> String {
-        var length: Int = 0
-        guard let bytes = accessor(handle, &length) else { return "" }
-        return String(bytes: UnsafeBufferPointer(start: bytes, count: length), encoding: .utf8) ?? ""
+        try await StorageEnumerationService.list(self, options: .none)
     }
 
     /// Copies the core's current attribute view onto this instance.

@@ -54,7 +54,7 @@ public enum StorageError: Error, Sendable, Equatable {
     /// Exists so the wrapper reconstructs its own typed error rather than inspecting
     /// strings: the C boundary is the one place the error set degrades to integers, and
     /// this is where it comes back. A code this wrapper does not recognise — one added
-    /// to the core but not yet mirrored here — maps to `.permanent`, so an unknown
+    /// to the core but not yet mirrored here — maps to `.invalidState`, so an unknown
     /// failure is never silently read as success.
     ///
     /// - Parameter code: The code the C boundary reported.

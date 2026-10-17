@@ -3,7 +3,10 @@ const mod = @import("module.zig");
 
 /// Severity as it crosses the C boundary, ordered least to most severe so a
 /// consumer can filter numerically.
-pub const LogLevel = enum(u8) {
+///
+/// Backed by `c_int` because the C enum is, and the callback passes one by value:
+/// a narrower Zig representation only worked while every ABI happened to widen it.
+pub const LogLevel = enum(c_int) {
     debug = 0,
     info = 1,
     warn = 2,

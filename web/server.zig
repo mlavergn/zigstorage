@@ -4,15 +4,16 @@ const mod = @import("module.zig");
 
 /// The demo's HTTP front end.
 ///
-/// Deliberately the plainest server that can exercise the library: one connection
-/// at a time, on the loopback interface, with no TLS and no authentication. It
-/// exists to show what the storage module does, and every request it serves turns
-/// into library calls the moment it has been routed.
+/// Deliberately the plainest server that can exercise the library: on the loopback
+/// interface, with no TLS and no authentication. It exists to show what the storage
+/// module does, and every request it serves turns into library calls the moment it
+/// has been routed.
 ///
-/// **Not a production server, and it is not trying to be.** Serving one connection
-/// at a time is what keeps the demo's own behaviour out of the way: two browser
-/// tabs writing at once would otherwise show the library's concurrency rather than
-/// its storage semantics, and the library already has a test suite for that.
+/// **Not a production server, and it is not trying to be.** Each connection is
+/// served in a task of its own. Serving them one at a time once let a browser's idle
+/// keep-alive socket — or a speculative preconnect that never sent a request — hold
+/// the only slot while every other request waited behind it; the library is
+/// thread-safe, so nothing about concurrent connections needs guarding here.
 pub const Server = struct {
     const Self = @This();
 
@@ -26,6 +27,9 @@ pub const Server = struct {
 
     /// Longest disk key the demo accepts, decoded.
     const key_max: usize = 1024;
+
+    /// How long to wait after a failed `accept` before trying again.
+    const accept_backoff_ms: i64 = 100;
 
     /// The IANA user port range, inclusive: below it needs privileges, and above it
     /// is the ephemeral range the OS hands out to outbound connections.
@@ -99,17 +103,35 @@ pub const Server = struct {
             self.openInBrowser(url);
         }
 
+        // Never awaited: the server runs until the process is stopped, and a task
+        // releases its own resources when it finishes.
+        var connections: std.Io.Group = .init;
         while (true) {
             const stream = listener.accept(self.io) catch |err| {
                 log.debug("{s}:{d} :: accept failed [{t}]", .{ @src().file, @src().line, err });
+                // A failure that persists — out of descriptors, say — would
+                // otherwise spin a core retrying it. Cancellation is the only
+                // failure, and it ends the server as it would anywhere else.
+                try self.io.sleep(.fromMilliseconds(Self.accept_backoff_ms), .awake);
                 continue;
             };
-            defer stream.close(self.io);
-
-            self.serve(stream) catch |err| {
-                log.debug("{s}:{d} :: connection ended [{t}]", .{ @src().file, @src().line, err });
+            connections.concurrent(self.io, Self.connection, .{ self, stream }) catch {
+                // No task to give it: served here instead, holding the loop for its
+                // duration as every connection once did.
+                Self.connection(self, stream);
             };
         }
+    }
+
+    /// Serves one connection to its end, then closes it.
+    ///
+    /// - `self`: The server.
+    /// - `stream`: The accepted connection, owned from here on.
+    fn connection(self: *Self, stream: std.Io.net.Stream) void {
+        defer stream.close(self.io);
+        self.serve(stream) catch |err| {
+            log.debug("{s}:{d} :: connection ended [{t}]", .{ @src().file, @src().line, err });
+        };
     }
 
     /// Reports the port the demo should bind.
@@ -125,7 +147,11 @@ pub const Server = struct {
     pub fn portFrom(allocator: std.mem.Allocator, environ: std.process.Environ) ?u16 {
         const text = environ.getAlloc(allocator, Self.port_variable) catch return null;
         defer allocator.free(text);
-        return std.fmt.parseInt(u16, text, 10) catch null;
+        const port = std.fmt.parseInt(u16, text, 10) catch return null;
+        // Zero would bind wherever the OS chose while the banner and the browser
+        // said `:0`, and a privileged port needs rights the demo should not ask for.
+        if (port < Self.min_port or port > Self.max_port) return null;
+        return port;
     }
 
     /// Serves every request on one connection.
@@ -190,7 +216,7 @@ pub const Server = struct {
                         null;
                     defer if (owned_kind) |kind| self.allocator.free(kind);
 
-                    const body = try self.readBody(request);
+                    const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
                     defer self.allocator.free(body);
                     return self.answer(request, self.handler.replace(owned_key, body, owned_kind));
                 },
@@ -209,7 +235,7 @@ pub const Server = struct {
             const owned_key = try self.allocator.dupe(u8, key);
             defer self.allocator.free(owned_key);
 
-            const body = try self.readBody(request);
+            const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
             defer self.allocator.free(body);
             const destination = std.mem.trim(u8, body, " \t\r\n");
             if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
@@ -221,8 +247,13 @@ pub const Server = struct {
             return self.answer(request, self.handler.storeLoad());
         }
 
-        if (Self.suffixOf(path, "/api/store/")) |key| {
-            if (key.len == 0) return Self.fail(request, .bad_request, "a store key cannot be empty");
+        if (Self.suffixOf(path, "/api/store/")) |raw| {
+            if (raw.len == 0) return Self.fail(request, .bad_request, "a store key cannot be empty");
+            // The page sends `encodeURIComponent(key)`, so `my key` arrives as
+            // `my%20key` and has to be decoded to be stored as what was typed.
+            const key = Self.decode(&decoded, raw) orelse {
+                return Self.fail(request, .bad_request, "the key is not valid percent-encoding");
+            };
             if (method != .PUT and method != .POST) {
                 return Self.fail(request, .method_not_allowed, "a store key takes PUT or POST");
             }
@@ -230,7 +261,7 @@ pub const Server = struct {
             const owned_key = try self.allocator.dupe(u8, key);
             defer self.allocator.free(owned_key);
 
-            const body = try self.readBody(request);
+            const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
             defer self.allocator.free(body);
             return self.answer(request, self.handler.storeSet(owned_key, body));
         }
@@ -239,7 +270,7 @@ pub const Server = struct {
             return switch (method) {
                 .GET => self.answer(request, self.handler.diskStatus()),
                 .PUT, .POST => {
-                    const body = try self.readBody(request);
+                    const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
                     defer self.allocator.free(body);
                     // Anything but an explicit "true" turns it off, so a malformed
                     // body can only ever close the gate.
@@ -266,7 +297,7 @@ pub const Server = struct {
             const owned_key = try self.allocator.dupe(u8, key);
             defer self.allocator.free(owned_key);
 
-            const body = try self.readBody(request);
+            const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
             defer self.allocator.free(body);
             const destination = std.mem.trim(u8, body, " \t\r\n");
             if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
@@ -289,7 +320,7 @@ pub const Server = struct {
                         null;
                     defer if (owned_kind) |kind| self.allocator.free(kind);
 
-                    const body = try self.readBody(request);
+                    const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
                     defer self.allocator.free(body);
                     return self.answer(request, self.handler.diskReplace(owned_key, body, owned_kind));
                 },
@@ -354,6 +385,23 @@ pub const Server = struct {
         var buffer: [Self.buffer_size]u8 = undefined;
         const reader = try request.readerExpectContinue(&buffer);
         return reader.allocRemaining(self.allocator, .limited(Self.body_max));
+    }
+
+    /// Answers a body that could not be read, or passes the failure on.
+    ///
+    /// A body past the limit is `413` rather than a dropped connection, which a page
+    /// can only report as a network error. The connection closes after it, since the
+    /// rest of the body is still unread on it.
+    ///
+    /// - `request`: The request whose body failed.
+    /// - `err`: Why reading it failed.
+    fn bodyFailed(request: *std.http.Server.Request, err: anyerror) !void {
+        if (err != error.StreamTooLong) return err;
+        try request.respond("{\"error\":\"the body is larger than the demo accepts\"}", .{
+            .status = .payload_too_large,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
     }
 
     /// Reports whether the demo should open a browser at startup.
@@ -526,5 +574,22 @@ test "every storage error maps onto a status" {
         const err = @field(mod.zigstorage.StorageError, name);
         const status = mod.Handler.statusFor(err);
         try std.testing.expect(@backingInt(status) >= 400);
+    }
+}
+
+test "a configured port outside the user range is ignored" {
+    // A stand-in environment is a POSIX block; Windows can only name the real one.
+    if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const Case = struct { text: [:0]const u8, port: ?u16 };
+    for ([_]Case{
+        .{ .text = "ZIGSTORAGE_WEB_PORT=8080", .port = 8080 },
+        .{ .text = "ZIGSTORAGE_WEB_PORT=0", .port = null },
+        .{ .text = "ZIGSTORAGE_WEB_PORT=80", .port = null },
+        .{ .text = "ZIGSTORAGE_WEB_PORT=60000", .port = null },
+    }) |case| {
+        var entries = [_:null]?[*:0]const u8{case.text.ptr};
+        const environ: std.process.Environ = .{ .block = .{ .slice = &entries } };
+        try std.testing.expectEqual(case.port, Server.portFrom(allocator, environ));
     }
 }

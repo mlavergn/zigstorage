@@ -1,7 +1,7 @@
 import CInferiseStorage
 import Foundation
 
-/// Carries a stream's continuation across the C boundary.
+/// Carries a stream's continuation, and the node it reads, across the C boundary.
 ///
 /// Retained for the operation's life: the chunk callback yields through it many
 /// times, and the completion finishes it and releases the box. `@unchecked
@@ -10,6 +10,13 @@ import Foundation
 final class StorageStreamBox: @unchecked Sendable {
     /// Where chunks and the terminal result go.
     let continuation: AsyncThrowingStream<Data, any Error>.Continuation
+
+    /// The node being streamed, kept alive until the transfer completes.
+    ///
+    /// The core needs the handle until its completion fires, and nothing else holds
+    /// the node once `stream()` returns: `for try await chunk in try
+    /// StorageNode(url).stream()` would otherwise free it mid-transfer.
+    let node: StorageNode
 
     /// Whether the consumer has gone away, so later chunks can be dropped without
     /// being copied.
@@ -23,9 +30,12 @@ final class StorageStreamBox: @unchecked Sendable {
     ///
     /// C carries no closures, so the continuation is boxed and passed as an opaque
     /// pointer the chunk and completion callbacks cast back.
-    /// - Parameter continuation: Where results and chunks are delivered.
-    init(continuation: AsyncThrowingStream<Data, any Error>.Continuation) {
+    /// - Parameters:
+    ///   - continuation: Where results and chunks are delivered.
+    ///   - node: The node being streamed, retained until the completion.
+    init(continuation: AsyncThrowingStream<Data, any Error>.Continuation, node: StorageNode) {
         self.continuation = continuation
+        self.node = node
     }
 }
 
@@ -91,7 +101,7 @@ enum StorageStreamService {
         StorageRuntimeService.activate()
 
         return AsyncThrowingStream { continuation in
-            let box: StorageStreamBox = StorageStreamBox(continuation: continuation)
+            let box: StorageStreamBox = StorageStreamBox(continuation: continuation, node: node)
             let pointer: UnsafeMutableRawPointer = Unmanaged.passRetained(box).toOpaque()
 
             let code: inferise_storage_error = options.withCOptions { optionsPointer in
