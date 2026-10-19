@@ -116,6 +116,11 @@ zig-out/      generated
   `list` opens with `inferise_storage_list_open` and reads back through the
   `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
   as `mode` plus `has_mode`.
+- **`Home` is the one home-directory rule** (`HOME`, else `USERPROFILE` on Windows; an
+  empty value is absent), public so the consumers resolve a home as `file://~` does:
+  `Home.alloc` from a `std.process.Environ`, `Home.fromMap` (borrowed) from a
+  `std.process.Environ.Map`. A stock Windows shell sets no `HOME`, so a consumer that
+  reads it directly finds nothing there.
 - **Paths, raw files and links go beyond the SPM too (1.8.0), for the same consumers.**
   `Node.initPath` addresses a filesystem path (no cwd read for an absolute one; each
   segment escaped by `NodeUrl.writeFileUrl`/`writePathUrl`). `Node.openFile(.{ .mode =

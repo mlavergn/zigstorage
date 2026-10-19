@@ -1498,18 +1498,12 @@ pub const FileBackend = struct {
         return self.allocator.print("{s}/{s}", .{ base, rest });
     }
 
-    /// Reads the home directory from the environment.
-    ///
-    /// `HOME` everywhere, falling back to `USERPROFILE` on Windows, which is where
-    /// that platform keeps it — `HOME` is set there only by ported toolchains, so
-    /// consulting it first costs nothing and helps the shells that do set it.
+    /// Reads the home directory from the environment, by `Home`'s rule.
     ///
     /// - Returns: The home directory, owned by the caller, or null when the
-    ///   environment names none.
+    ///   environment names none or it cannot be read.
     fn homeDirectory(self: *Self) ?[]const u8 {
-        if (Self.environmentValue(self.allocator, self.environ, "HOME")) |value| return value;
-        if (mod.is_windows) return Self.environmentValue(self.allocator, self.environ, "USERPROFILE");
-        return null;
+        return mod.Home.alloc(self.allocator, self.environ) catch null;
     }
 
     /// Reports whether two backends are confined to the same subtree.
@@ -1703,14 +1697,31 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The path that moved.
     fn touch(io: std.Io, path: []const u8) void {
-        std.Io.Dir.cwd().setTimestamps(io, path, .{
+        // Zig 0.17's `Dir.setTimestamps` panics on Windows ("TODO implement
+        // dirSetTimestamps windows"), while the handle-based call is implemented.
+        const touched = if (mod.is_windows) Self.touchThroughHandle(io, path) else std.Io.Dir.cwd().setTimestamps(io, path, .{
             .access_timestamp = .now,
             .modify_timestamp = .now,
-        }) catch |err| {
+        });
+        touched catch |err| {
             log.debug("{s}:{d} :: mtime not touched [{s}] [{t}]", .{
                 @src().file, @src().line, path, err,
             });
         };
+    }
+
+    /// Sets a file's times to now through an open handle, for Windows.
+    ///
+    /// Opened for writing because that is what grants the right to change its
+    /// attributes; opening does not truncate. A directory cannot be opened so and
+    /// keeps its time, which `touch` already tolerates.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `path`: The absolute path that moved.
+    fn touchThroughHandle(io: std.Io, path: []const u8) !void {
+        var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only });
+        defer file.close(io);
+        try file.setTimestampsNow(io);
     }
 
     /// Takes the session lock, mapping cancellation onto the storage error set.
@@ -1903,9 +1914,16 @@ pub const FileBackend = struct {
     /// - `allocator`: Allocator the path is drawn from.
     /// - `host`: The address's authority.
     /// - `path`: The address's path, without its leading slash.
-    /// - Returns: The Windows path, owned by the caller.
+    /// - Returns: The Windows path, owned by the caller; `InvalidUrl` for a local path without a drive.
     fn windowsPath(allocator: std.mem.Allocator, host: []const u8, path: []const u8) mod.StorageError![]const u8 {
         if (std.ascii.eqlIgnoreCase(host, mod.NodeUrl.default_host)) {
+            // A path without its drive (`initPath` of `\Windows`, or of a POSIX
+            // spelling) would trip the absolute-path assertion of every `*Absolute`
+            // call in std, so it is refused rather than passed on.
+            if (!std.Io.Dir.path.isAbsoluteWindows(path)) {
+                log.debug("{s}:{d} :: no drive in [{s}]", .{ @src().file, @src().line, path });
+                return mod.StorageError.InvalidUrl;
+            }
             return allocator.dupe(u8, path) catch mod.StorageError.OutOfMemory;
         }
         const spelled = allocator.print("\\\\{s}\\{s}", .{ host, path }) catch return mod.StorageError.OutOfMemory;
@@ -3137,4 +3155,6 @@ test "an unrooted windows address becomes a drive path or a unc path" {
     const shared = try mod.FileBackend.windowsPath(allocator, "fileserver", "share/dir/f.txt");
     defer allocator.free(shared);
     try std.testing.expectEqualStrings("\\\\fileserver\\share\\dir\\f.txt", shared);
+
+    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.FileBackend.windowsPath(allocator, "localhost", "Windows/system32;C/grok"));
 }
