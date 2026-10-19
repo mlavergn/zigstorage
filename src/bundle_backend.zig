@@ -2,88 +2,6 @@ const std = @import("std");
 const log = std.log.scoped(.zigstorage_bundle_backend);
 const mod = @import("module.zig");
 
-/// The slice of CoreFoundation this backend needs.
-///
-/// `std` ships no CoreFoundation bindings, so these are hand-declared. Nothing
-/// cross-checks them against the real framework headers — a wrong signature is a
-/// runtime crash, not a compile error — so the set is kept as small as possible
-/// and every `Create`/`Copy` result is released exactly once, per the Create Rule.
-///
-/// Only declared on Darwin; elsewhere the backend never reaches these.
-const CoreFoundation = struct {
-    const Self = @This();
-
-    const Ref = *anyopaque;
-
-    /// `kCFStringEncodingUTF8`.
-    const utf8: u32 = 0x0800_0100;
-
-    extern "c" fn CFRelease(cf: Ref) void;
-    extern "c" fn CFStringCreateWithBytes(alloc: ?Ref, bytes: [*]const u8, num_bytes: c_long, encoding: u32, is_external_representation: bool) ?Ref;
-    extern "c" fn CFURLCreateFromFileSystemRepresentation(alloc: ?Ref, buffer: [*]const u8, buf_len: c_long, is_directory: bool) ?Ref;
-    extern "c" fn CFURLGetFileSystemRepresentation(url: Ref, resolve_against_base: bool, buffer: [*]u8, max_buf_len: c_long) bool;
-    extern "c" fn CFBundleCreate(alloc: ?Ref, bundle_url: Ref) ?Ref;
-    extern "c" fn CFBundleGetMainBundle() ?Ref;
-    extern "c" fn CFBundleGetBundleWithIdentifier(bundle_id: Ref) ?Ref;
-    extern "c" fn CFBundleCopyResourceURL(bundle: Ref, resource_name: Ref, resource_type: ?Ref, sub_dir_name: ?Ref) ?Ref;
-};
-
-/// A bundle resource address split the way `CFBundleCopyResourceURL` wants it.
-const ResourceKey = struct {
-    const Self = @This();
-
-    /// The filename without its extension.
-    name: []const u8,
-    /// The extension, or null when the filename has none — `bundle:///incode`
-    /// must look up a bare name rather than an empty extension.
-    extension: ?[]const u8,
-    /// The leading path components, or null when the resource sits at the root.
-    subdirectory: ?[]const u8,
-
-    /// Splits a decoded path into its lookup parts.
-    ///
-    /// `CFBundleCopyResourceURL` takes a name, an extension, and a subdirectory
-    /// separately rather than a path, so an address has to be taken apart before
-    /// bundle search can be asked about it.
-    ///
-    /// - `path`: The decoded resource path.
-    /// - Returns: The parsed value, or null when the text names none.
-    fn parse(path: []const u8) mod.StorageError!Self {
-        if (path.len == 0) return mod.StorageError.InvalidUrl;
-
-        const separator = std.mem.findScalarLast(u8, path, '/');
-        const filename = if (separator) |index| path[index + 1 ..] else path;
-        if (filename.len == 0) return mod.StorageError.InvalidUrl;
-
-        const subdirectory = if (separator) |index| blk: {
-            break :blk if (index == 0) null else path[0..index];
-        } else null;
-
-        const dot = std.mem.findScalarLast(u8, filename, '.');
-        if (dot == null or dot.? == 0) {
-            return .{ .name = filename, .extension = null, .subdirectory = subdirectory };
-        }
-        return .{
-            .name = filename[0..dot.?],
-            .extension = filename[dot.? + 1 ..],
-            .subdirectory = subdirectory,
-        };
-    }
-};
-
-/// The bundle an address selected, and whether the selecting call owns it.
-///
-/// Carried together because ownership depends on which route the lookup took —
-/// `CFBundleCreate` follows the Create Rule, the two lookups the Get Rule — and the
-/// route cannot be re-derived afterwards: the override that decided it may have
-/// changed in the meantime.
-const SelectedBundle = struct {
-    /// The selected bundle.
-    bundle: *anyopaque,
-    /// Whether the caller must release `bundle`.
-    owned: bool,
-};
-
 /// The `bundle://` backend: bundled resources, resolved through `CFBundle`.
 ///
 /// Recreates `Bundle.url(forResource:withExtension:subdirectory:)`, so resolution
@@ -508,8 +426,6 @@ pub const BundleBackend = struct {
     /// - `node`: The `bundle://` address to resolve.
     /// - Returns: The resolved `file://` node; the caller must deinit it.
     fn fileNode(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!mod.Node {
-        if (!mod.is_darwin) return Self.unavailable();
-
         var buffer: [Self.path_max]u8 = undefined;
         const resolved = try self.resolve(io, node, &buffer);
 
@@ -525,109 +441,20 @@ pub const BundleBackend = struct {
 
     /// Resolves a bundle address to a filesystem path written into `buffer`.
     ///
-    /// Goes through `CFBundle` rather than scanning a directory so bundle search
-    /// is the real thing — localisation, platform variants, and the flattening
-    /// that makes a nested address findable at the resource root.
+    /// The address's host selects the bundle — `localhost` the default, anything
+    /// else a bundle identifier — and the platform does the lookup, which off
+    /// Darwin is `Unsupported`.
     ///
     /// - `io`: I/O implementation the override's lock waits through.
     /// - `node`: The address to resolve.
     /// - `buffer`: Where the resolved path is written.
     /// - Returns: The resolved path, written into `buffer`.
     fn resolve(self: *Self, io: std.Io, node: *mod.Node, buffer: []u8) mod.StorageError![]const u8 {
-        // Uniform with the other rooted schemes. CoreFoundation resolves the lookup
-        // rather than a join, so this is defence in depth rather than the only
-        // guard — but a read-only escape is still an escape.
-        if (!mod.FileBackend.isConfined(node.path())) {
-            log.debug("{s}:{d} :: address escapes the bundle [{s}]", .{
-                @src().file, @src().line, node.path(),
-            });
-            return mod.StorageError.InvalidUrl;
-        }
-
-        const key = try ResourceKey.parse(node.path());
-
-        // Released on what this call actually took, never on a second look at the
-        // override: one set meanwhile would turn a borrowed main bundle into one
-        // this call released.
-        const selected = try self.resolveBundle(io, node);
-        defer if (selected.owned) CoreFoundation.CFRelease(selected.bundle);
-        const bundle = selected.bundle;
-
-        const name = try Self.string(key.name);
-        defer CoreFoundation.CFRelease(name);
-
-        var extension: ?CoreFoundation.Ref = null;
-        defer if (extension) |value| CoreFoundation.CFRelease(value);
-        if (key.extension) |text| extension = try Self.string(text);
-
-        // The addressed subdirectory first, then a flat lookup at the resource
-        // root — bundles often flatten resources, so a nested address still finds
-        // a bare file, and only a miss on both is `NotFound`.
-        var resource: ?CoreFoundation.Ref = null;
-        if (key.subdirectory) |text| {
-            const subdirectory = try Self.string(text);
-            defer CoreFoundation.CFRelease(subdirectory);
-            resource = CoreFoundation.CFBundleCopyResourceURL(bundle, name, extension, subdirectory);
-        }
-        if (resource == null) {
-            resource = CoreFoundation.CFBundleCopyResourceURL(bundle, name, extension, null);
-        }
-        const url = resource orelse {
-            log.debug("{s}:{d} :: resource not bundled [{s}]", .{
-                @src().file, @src().line, node.path(),
-            });
-            return mod.StorageError.NotFound;
-        };
-        defer CoreFoundation.CFRelease(url);
-
-        if (!CoreFoundation.CFURLGetFileSystemRepresentation(url, true, buffer.ptr, @intCast(buffer.len))) {
-            log.debug("{s}:{d} :: resource path too long [{s}]", .{
-                @src().file, @src().line, node.path(),
-            });
-            return mod.StorageError.Permanent;
-        }
-        return std.mem.sliceTo(buffer, 0);
-    }
-
-    /// Selects the bundle an address names.
-    ///
-    /// An empty or `localhost` host selects the default bundle — the override when one
-    /// was set, otherwise the process's main bundle — and any other host is read as a
-    /// bundle identifier and looked up among the loaded bundles. An identifier no
-    /// loaded bundle carries is `InvalidUrl`, as is a default path that does not name
-    /// a bundle, since neither can be resolved against.
-    ///
-    /// - `io`: I/O implementation the override's lock waits through.
-    /// - `node`: The address whose host selects the bundle.
-    /// - Returns: The selected bundle, and whether this call must release it.
-    fn resolveBundle(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!SelectedBundle {
-        if (Self.identifierHost(node)) |identifier| {
-            const text = try Self.string(identifier);
-            defer CoreFoundation.CFRelease(text);
-            // The Get Rule: borrowed, never released.
-            const found = CoreFoundation.CFBundleGetBundleWithIdentifier(text) orelse {
-                log.debug("{s}:{d} :: no loaded bundle with identifier [{s}]", .{
-                    @src().file, @src().line, identifier,
-                });
-                return mod.StorageError.InvalidUrl;
-            };
-            return .{ .bundle = found, .owned = false };
-        }
-
-        if (try self.bundlePathCopy(io)) |path| {
-            defer self.allocator.free(path);
-            const url = CoreFoundation.CFURLCreateFromFileSystemRepresentation(null, path.ptr, @intCast(path.len), true) orelse return mod.StorageError.InvalidUrl;
-            defer CoreFoundation.CFRelease(url);
-            // The Create Rule: owned, released by the caller.
-            const created = CoreFoundation.CFBundleCreate(null, url) orelse {
-                log.debug("{s}:{d} :: not a bundle [{s}]", .{ @src().file, @src().line, path });
-                return mod.StorageError.InvalidUrl;
-            };
-            return .{ .bundle = created, .owned = true };
-        }
-
-        const main = CoreFoundation.CFBundleGetMainBundle() orelse return mod.StorageError.InvalidUrl;
-        return .{ .bundle = main, .owned = false };
+        // A copy, so a per-call override replacing it meanwhile cannot free the
+        // path out from under the lookup.
+        const bundle_path = try self.bundlePathCopy(io);
+        defer if (bundle_path) |path| self.allocator.free(path);
+        return mod.Platform.bundleResource(Self.identifierHost(node), bundle_path, node.path(), buffer);
     }
 
     /// Copies the default-bundle override, or reports there is none.
@@ -654,21 +481,6 @@ pub const BundleBackend = struct {
         return host;
     }
 
-    /// Builds a CoreFoundation string from UTF-8 bytes.
-    ///
-    /// Every CoreFoundation call here takes strings rather than slices, so the
-    /// conversion and its Create Rule obligation live in one place.
-    ///
-    /// - `text`: UTF-8 text to convert.
-    /// - Returns: A CoreFoundation string; the caller must release it.
-    fn string(text: []const u8) mod.StorageError!CoreFoundation.Ref {
-        // CoreFoundation answers null for invalid UTF-8 and for exhausted memory
-        // alike; checked first, so `bundle:///%FF.json` is the malformed address it
-        // is rather than an allocation failure.
-        if (!std.unicode.utf8ValidateSlice(text)) return mod.StorageError.InvalidUrl;
-        return CoreFoundation.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), CoreFoundation.utf8, false) orelse mod.StorageError.OutOfMemory;
-    }
-
     /// Refuses a mutation, which a bundle can never satisfy.
     ///
     /// One refusal for all five mutations, so they cannot drift into reporting
@@ -678,16 +490,6 @@ pub const BundleBackend = struct {
     /// - Returns: Always `Unsupported`.
     fn readOnly(operation: []const u8) mod.StorageError {
         log.debug("{s}:{d} :: bundle is read-only [{s}]", .{ @src().file, @src().line, operation });
-        return mod.StorageError.Unsupported;
-    }
-
-    /// Refuses an operation on a platform with no `CFBundle` to resolve against.
-    ///
-    /// Keeps the type its shape off Darwin so `Scheme.bundle` stays routable and
-    /// the dispatch union stays exhaustive, rather than failing to link.
-    /// - Returns: Always `Unsupported`.
-    fn unavailable() mod.StorageError {
-        log.debug("{s}:{d} :: bundle:// requires CoreFoundation", .{ @src().file, @src().line });
         return mod.StorageError.Unsupported;
     }
 };
@@ -878,30 +680,6 @@ test "bundle backend populates attributes from the resolved resource" {
     try backend.fetchAttributes(io, &node);
     try std.testing.expectEqual(@as(?u64, 20), node.size);
     try std.testing.expectEqualStrings("application/json", node.content_type.?);
-}
-
-test "resource key splits a bundle path" {
-    const root = try ResourceKey.parse("Reference.json");
-    try std.testing.expectEqualStrings("Reference", root.name);
-    try std.testing.expectEqualStrings("json", root.extension.?);
-    try std.testing.expectEqual(@as(?[]const u8, null), root.subdirectory);
-
-    const nested = try ResourceKey.parse("Config/defaults.json");
-    try std.testing.expectEqualStrings("defaults", nested.name);
-    try std.testing.expectEqualStrings("json", nested.extension.?);
-    try std.testing.expectEqualStrings("Config", nested.subdirectory.?);
-
-    const bare = try ResourceKey.parse("incode");
-    try std.testing.expectEqualStrings("incode", bare.name);
-    try std.testing.expectEqual(@as(?[]const u8, null), bare.extension);
-
-    const deep = try ResourceKey.parse("a/b/c.txt");
-    try std.testing.expectEqualStrings("a/b", deep.subdirectory.?);
-}
-
-test "resource key rejects an empty path" {
-    try std.testing.expectError(mod.StorageError.InvalidUrl, ResourceKey.parse(""));
-    try std.testing.expectError(mod.StorageError.InvalidUrl, ResourceKey.parse("dir/"));
 }
 
 test "bundle backend reports an address that is not utf-8 as malformed" {

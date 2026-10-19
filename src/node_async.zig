@@ -26,7 +26,7 @@ pub fn Completion(comptime T: type) type {
         /// exactly once has one enforcement point rather than one per operation.
         ///
         /// - `result`: The outcome to hand back.
-        fn invoke(self: Self, result: mod.StorageError!T) void {
+        fn invoke(self: *const Self, result: mod.StorageError!T) void {
             self.function(self.context, result);
         }
     };
@@ -306,6 +306,8 @@ pub const NodeAsync = struct {
         // wrongly, which is the one mistake this indirection prevents. A plain
         // comment, not a doc comment: Zig has no doc comments on locals.
         const Task = struct {
+            const Self = @This();
+
             /// Runs the operation and reports its outcome.
             ///
             /// The body every submitted task shares: it exists so the operation and

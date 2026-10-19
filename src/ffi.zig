@@ -68,6 +68,8 @@ pub const ErrorCode = enum(c_int) {
 /// is owned by the caller from the moment the callback fires: it must be released
 /// with `inferise_storage_free`.
 pub const Result = extern struct {
+    const Self = @This();
+
     code: ErrorCode,
     bytes: ?[*]const u8 = null,
     length: usize = 0,
@@ -95,6 +97,8 @@ pub const Completion = *const fn (context: ?*anyopaque, result: *const Result) c
 /// left null — or the whole struct — takes the process default from
 /// `inferise_storage_init`, so one call's override never leaks into the next.
 pub const Options = extern struct {
+    const Self = @This();
+
     /// Replaces the resolved container directory for `container://`, in full.
     container_root: ?[*:0]const u8 = null,
     /// Replaces the default bundle for `bundle://`.
@@ -129,6 +133,8 @@ pub const Options = extern struct {
 /// The string fields borrow from the node and stay valid until it is freed or its
 /// attributes are refetched. `has_*` flags stand in for Zig's optionals.
 pub const Attributes = extern struct {
+    const Self = @This();
+
     size: u64 = 0,
     has_size: bool = false,
     created: i64 = 0,
@@ -161,12 +167,6 @@ pub const OpenMode = enum(c_int) {
         };
     }
 };
-
-/// A raw file handle as C holds it: a descriptor on POSIX, a `HANDLE` on Windows.
-///
-/// `inferise_storage_file` in the header. Ownership passes to the caller, who
-/// closes it with the platform's own call (`close`, `CloseHandle`).
-pub const FileHandle = std.Io.File.Handle;
 
 /// Everything the library owns between `inferise_storage_init` and
 /// `inferise_storage_deinit`.
@@ -255,41 +255,6 @@ const Runtime = struct {
         // Thread-safe by construction, which the FFI's concurrency contract needs.
         return std.heap.smp_allocator;
     }
-
-    /// Hands back the process environment every node is built with.
-    ///
-    /// **Hand-declared, because 0.16 removed every other route.** `std.process.Environ`
-    /// is only produced by `std.process.Init`, which belongs to the host's `main` — and
-    /// a library linked into someone else's program never sees one. Without this the
-    /// FFI would hand every node an empty environment, so `container://` could not
-    /// resolve its directory and a `~` address could not resolve at all: both would
-    /// report `invalidUrl` from C and Swift while working from Zig.
-    ///
-    /// The declarations carry the same caveat as the CoreFoundation bindings: nothing
-    /// cross-checks them at compile time, so a wrong one is a runtime fault rather than
-    /// a build failure. Keep them minimal.
-    ///
-    /// Darwin resolves the block through `_NSGetEnviron` rather than the `environ`
-    /// symbol, because that symbol is not reliably available to code that ends up in a
-    /// shared image there. Windows needs no declaration: its block reads the process
-    /// environment through the OS directly.
-    ///
-    /// Takes no receiver for the same reason as `allocator` and `io`: it is process
-    /// state, not the runtime's, and a node outlives the runtime.
-    ///
-    /// - Returns: The process environment.
-    fn processEnviron() std.process.Environ {
-        if (mod.is_windows) return .{ .block = .global };
-        const block = if (mod.is_darwin) _NSGetEnviron().* else environ;
-        return .{ .block = .{ .slice = std.mem.span(block) } };
-    }
-
-    /// The POSIX environment block, as libc publishes it.
-    extern "c" var environ: [*:null]?[*:0]const u8;
-
-    /// Reads the environment block on Darwin, where the `environ` symbol is not
-    /// reliably linkable and libc publishes this accessor instead.
-    extern "c" fn _NSGetEnviron() *[*:null]?[*:0]const u8;
 
     /// Hands back the `Io` every node captures.
     ///
@@ -497,7 +462,7 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
     // The real process environment, read through a hand-declared libc block, so a
     // `~` address and `container://`'s derived directory resolve here exactly as
     // they do for a Zig caller. An explicit root still overrides it.
-    const node = mod.Node.init(Runtime.allocator(), Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch return null;
+    const node = mod.Node.init(Runtime.allocator(), Runtime.io(), mod.Platform.processEnviron(), std.mem.span(text)) catch return null;
     return adoptHandle(current, node);
 }
 
@@ -517,7 +482,7 @@ export fn inferise_storage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
     defer releaseRuntime();
     const text = path orelse return null;
 
-    const node = mod.Node.initPath(Runtime.allocator(), Runtime.io(), Runtime.processEnviron(), std.mem.span(text)) catch return null;
+    const node = mod.Node.initPath(Runtime.allocator(), Runtime.io(), mod.Platform.processEnviron(), std.mem.span(text)) catch return null;
     return adoptHandle(current, node);
 }
 
@@ -1375,9 +1340,9 @@ export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Option
 /// - `create`: Make the file when it is missing.
 /// - `truncate`: Empty the file first; `write` mode only.
 /// - `options`: Per-call overrides, or null for the process defaults.
-/// - `out`: Where the handle is written; untouched on failure.
+/// - `out`: Where the handle (`inferise_storage_file`) is written; untouched on failure.
 /// - Returns: `ok`, or the code for why the file could not be opened.
-export fn inferise_storage_open_file(handle: ?*mod.Node, mode: c_int, create: bool, truncate: bool, options: ?*const Options, out: ?*FileHandle) ErrorCode {
+export fn inferise_storage_open_file(handle: ?*mod.Node, mode: c_int, create: bool, truncate: bool, options: ?*const Options, out: ?*std.Io.File.Handle) ErrorCode {
     const node = handle orelse return .invalidState;
     const current = acquireRuntime() orelse return .invalidState;
     defer releaseRuntime();
@@ -1526,7 +1491,7 @@ const Call = struct {
     /// - `operation`: The library function to invoke, taking the node first.
     /// - `extra`: Arguments beyond the node.
     /// - `bridge`: Completion bridge matching this operation's result type.
-    fn submit(self: Self, comptime operation: anytype, extra: anytype, comptime bridge: anytype) void {
+    fn submit(self: *const Self, comptime operation: anytype, extra: anytype, comptime bridge: anytype) void {
         // Released only once the operation is in the group, which is the point from
         // which `node_async.deinit` can wait for it instead.
         defer releaseRuntime();
@@ -1546,7 +1511,7 @@ const Call = struct {
     ///
     /// No callback fires for an abandoned call — the entry point reports the failure
     /// through its return code instead.
-    fn abandon(self: Self) void {
+    fn abandon(self: *const Self) void {
         self.context.release();
         releaseRuntime();
     }

@@ -2,34 +2,6 @@ const std = @import("std");
 const log = std.log.scoped(.zigstorage_file_backend);
 const mod = @import("module.zig");
 
-/// Darwin's `struct statfs` in its 64-bit-inode layout — the only one on arm64,
-/// and the `$INODE64` variant on x86_64. Block counts are 64-bit here, unlike
-/// `statvfs`, whose 32-bit counts saturate on a large volume.
-const DarwinStatfs = extern struct {
-    f_bsize: u32,
-    f_iosize: i32,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: [2]i32,
-    f_owner: u32,
-    f_type: u32,
-    f_flags: u32,
-    f_fssubtype: u32,
-    f_fstypename: [16]u8,
-    f_mntonname: [1024]u8,
-    f_mntfromname: [1024]u8,
-    f_flagext: u32,
-    f_reserved: [7]u32,
-};
-
-/// Darwin's `statfs(2)`, by the symbol that carries the layout above.
-const darwinStatfs = @extern(*const fn (path: [*:0]const u8, buffer: *DarwinStatfs) callconv(.c) c_int, .{
-    .name = if (mod.is_x86_64) "statfs$INODE64" else "statfs",
-});
-
 /// The `file://` backend: the real filesystem, addressed directly.
 ///
 /// A `file://` node's URL *is* a real path — there is no configured root and no
@@ -67,6 +39,8 @@ const darwinStatfs = @extern(*const fn (path: [*:0]const u8, buffer: *DarwinStat
 /// destination's previous contents for the whole session, and the rename that ends
 /// it is a single indivisible step.
 const StagedWrite = struct {
+    const Self = @This();
+
     /// The temp file being written, a sibling of the destination.
     temp_path: []const u8,
     /// Where the temp file is renamed on commit.
@@ -86,6 +60,8 @@ const StagedWrite = struct {
 /// the source nor the destination names, so the URL cannot be recovered from the
 /// path afterwards — a filesystem name is arbitrary bytes and a URL is not.
 const ResolvedTarget = struct {
+    const Self = @This();
+
     /// Canonical address the asset lands at, owned by the caller.
     url: []u8,
     /// Filesystem path behind that address, owned by the caller.
@@ -769,16 +745,8 @@ pub const FileBackend = struct {
         // disagree.
         try Self.requireParent(io, target.path);
 
-        if (mod.is_windows) {
-            // Windows cannot replace atomically, exactly as the session commit
-            // cannot. Absence is the normal case; anything else surfaces on the
-            // rename below.
-            std.Io.Dir.deleteFileAbsolute(io, target.path) catch |err| {
-                log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
-            };
-        }
-
-        std.Io.Dir.renameAbsolute(source_path, target.path, io) catch |err| switch (err) {
+        // Not atomic on Windows, exactly as the session commit is not.
+        mod.Platform.replace(io, source_path, target.path) catch |err| switch (err) {
             // Not an error the caller should ever see: the two paths simply sit on
             // different filesystems, which is routine wherever a mount point falls
             // inside a tree that looks like one.
@@ -800,39 +768,18 @@ pub const FileBackend = struct {
     ///
     /// A path that does not exist yet (a directory about to be created) reports
     /// its nearest existing ancestor's volume. Answered on Darwin only; other
-    /// platforms report null, for unknown. A path the process cannot reach is
-    /// `Permission` rather than a measurement of some ancestor, which could sit on
-    /// a different volume.
+    /// platforms report null, for unknown, once the address has resolved — so an
+    /// address escaping its root is `InvalidUrl` everywhere. A path the process
+    /// cannot reach is `Permission` rather than a measurement of some ancestor,
+    /// which could sit on a different volume.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The address whose volume to measure.
     /// - Returns: The available bytes, or null when the platform does not say.
     pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
-        if (comptime !mod.is_darwin) return null;
-        // `statfs` has no `std.Io` spelling, so the measurement itself is a plain
-        // blocking syscall; the `Io` serves only the confinement check.
         const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
-        var current: []const u8 = path;
-        while (true) {
-            const terminated = self.allocator.dupeSentinel(u8, current, 0) catch return mod.StorageError.OutOfMemory;
-            defer self.allocator.free(terminated);
-            var stats: DarwinStatfs = undefined;
-            const status = darwinStatfs(terminated.ptr, &stats);
-            if (status == 0) return std.math.mul(u64, stats.f_bavail, stats.f_bsize) catch std.math.maxInt(u64);
-            // Only absence walks up: an ancestor measures the volume a missing path
-            // would be created on, which is not true of a path that is there but
-            // unreachable — a mount point beneath it may be another volume.
-            switch (std.c.errno(status)) {
-                .NOENT, .NOTDIR => {},
-                .ACCES, .PERM => return mod.StorageError.Permission,
-                else => |code| {
-                    log.debug("{s}:{d} :: statfs failed [{s}] [{t}]", .{ @src().file, @src().line, current, code });
-                    return mod.StorageError.Permanent;
-                },
-            }
-            current = std.Io.Dir.path.dirname(current) orelse return null;
-        }
+        return mod.Platform.availableSpace(self.allocator, path);
     }
 
     /// Reports whether anything exists at the path, file or directory.
@@ -881,7 +828,7 @@ pub const FileBackend = struct {
         }
 
         const bits = mode orelse return;
-        try Self.applyMode(io, target, bits);
+        try mod.Platform.setMode(io, target, bits);
     }
 
     /// Sets the POSIX mode of the addressed file or directory.
@@ -897,7 +844,7 @@ pub const FileBackend = struct {
         defer self.allocator.free(path);
 
         if (try Self.statPath(io, path) == null) return mod.StorageError.NotFound;
-        try Self.applyMode(io, path, mode);
+        try mod.Platform.setMode(io, path, mode);
     }
 
     /// Removes the addressed directory and everything beneath it.
@@ -1247,9 +1194,9 @@ pub const FileBackend = struct {
 
     /// Reads `key` from `environ`, treating an empty value as absent.
     ///
-    /// Public for the same reason `mapError` and `isConfined` are: `container://`
-    /// resolves its own directory from the environment and would otherwise carry a
-    /// second copy of this, which is how two readings of "unset" drift apart. An
+    /// Public for the same reason `mapError` and `isConfined` are: each `Platform`
+    /// spells its container directory from the environment and would otherwise carry
+    /// a copy of this, which is how two readings of "unset" drift apart. An
     /// empty value counts as absent because an exported-but-empty `HOME` names no
     /// directory.
     ///
@@ -1379,28 +1326,6 @@ pub const FileBackend = struct {
             error.FileNotFound => null,
             else => Self.mapError(err),
         };
-    }
-
-    /// Sets a path's POSIX mode, or does nothing on Windows, which has none.
-    ///
-    /// Only the permission bits (`0o7777`) are applied, so a caller passing a full
-    /// `st_mode` cannot smuggle a file-type bit into the call.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `path`: The filesystem path whose mode is set.
-    /// - `mode`: The POSIX mode to apply.
-    fn applyMode(io: std.Io, path: []const u8, mode: u32) mod.StorageError!void {
-        // A comptime branch rather than an early return, so the POSIX spelling of
-        // the permissions is never analysed on a target whose type lacks it.
-        if (mod.is_windows) {
-            log.debug("{s}:{d} :: no POSIX mode on Windows [{s}]", .{ @src().file, @src().line, path });
-        } else {
-            const bits: std.posix.mode_t = @intCast(mode & 0o7777);
-            std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(bits), .{}) catch |err| {
-                log.debug("{s}:{d} :: cannot set mode [{s}] [{t}]", .{ @src().file, @src().line, path, err });
-                return Self.mapError(err);
-            };
-        }
     }
 
     /// Reports whether a directory entry resolves to a directory, following links.
@@ -1689,7 +1614,6 @@ pub const FileBackend = struct {
     /// an error here would say the move failed when it did not, and a retry would
     /// move something that has already moved.
     ///
-    /// - `io`: I/O implementation the operation runs under.
     /// A directory is touched itself and never recursively: its own mtime genuinely
     /// changed, because it was relinked, while nothing beneath it moved relative to
     /// it and claiming otherwise would be a lie about every entry.
@@ -1697,31 +1621,7 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `path`: The path that moved.
     fn touch(io: std.Io, path: []const u8) void {
-        // Zig 0.17's `Dir.setTimestamps` panics on Windows ("TODO implement
-        // dirSetTimestamps windows"), while the handle-based call is implemented.
-        const touched = if (mod.is_windows) Self.touchThroughHandle(io, path) else std.Io.Dir.cwd().setTimestamps(io, path, .{
-            .access_timestamp = .now,
-            .modify_timestamp = .now,
-        });
-        touched catch |err| {
-            log.debug("{s}:{d} :: mtime not touched [{s}] [{t}]", .{
-                @src().file, @src().line, path, err,
-            });
-        };
-    }
-
-    /// Sets a file's times to now through an open handle, for Windows.
-    ///
-    /// Opened for writing because that is what grants the right to change its
-    /// attributes; opening does not truncate. A directory cannot be opened so and
-    /// keeps its time, which `touch` already tolerates.
-    ///
-    /// - `io`: I/O implementation the operation runs under.
-    /// - `path`: The absolute path that moved.
-    fn touchThroughHandle(io: std.Io, path: []const u8) !void {
-        var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only });
-        defer file.close(io);
-        try file.setTimestampsNow(io);
+        mod.Platform.touch(io, path);
     }
 
     /// Takes the session lock, mapping cancellation onto the storage error set.
@@ -1754,14 +1654,7 @@ pub const FileBackend = struct {
         // The rename is the commit point. POSIX replaces atomically; Windows needs
         // the destination gone first, so a replace there is not atomic — a
         // documented platform divergence rather than a silent one.
-        if (mod.is_windows) {
-            // Absence is the normal case here; anything else surfaces on the
-            // rename below, which is the real commit point.
-            std.Io.Dir.deleteFileAbsolute(io, staged.dest_path) catch |err| {
-                log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
-            };
-        }
-        std.Io.Dir.renameAbsolute(staged.temp_path, staged.dest_path, io) catch |err| {
+        mod.Platform.replace(io, staged.temp_path, staged.dest_path) catch |err| {
             return Self.mapError(err);
         };
     }
@@ -1899,36 +1792,7 @@ pub const FileBackend = struct {
         // `Node.path` strips the leading separator; on POSIX the resource is
         // rooted, while a Windows URL already carries its drive letter — or names a
         // UNC server in its authority.
-        if (mod.is_windows) return Self.windowsPath(self.allocator, node.host(), path);
-        return self.allocator.print("/{s}", .{path});
-    }
-
-    /// Spells an unrooted `file://` address as a Windows path.
-    ///
-    /// A `localhost` authority is the local machine, and the path already opens with
-    /// its drive. Any other authority is a UNC server — `file://server/share/f` is
-    /// `\\server\share\f` — which `initPath` spells that way and which, read as a
-    /// drive-relative path, named a different file on the current drive. Taken apart
-    /// from `absolutePath` so the rule is testable off Windows.
-    ///
-    /// - `allocator`: Allocator the path is drawn from.
-    /// - `host`: The address's authority.
-    /// - `path`: The address's path, without its leading slash.
-    /// - Returns: The Windows path, owned by the caller; `InvalidUrl` for a local path without a drive.
-    fn windowsPath(allocator: std.mem.Allocator, host: []const u8, path: []const u8) mod.StorageError![]const u8 {
-        if (std.ascii.eqlIgnoreCase(host, mod.NodeUrl.default_host)) {
-            // A path without its drive (`initPath` of `\Windows`, or of a POSIX
-            // spelling) would trip the absolute-path assertion of every `*Absolute`
-            // call in std, so it is refused rather than passed on.
-            if (!std.Io.Dir.path.isAbsoluteWindows(path)) {
-                log.debug("{s}:{d} :: no drive in [{s}]", .{ @src().file, @src().line, path });
-                return mod.StorageError.InvalidUrl;
-            }
-            return allocator.dupe(u8, path) catch mod.StorageError.OutOfMemory;
-        }
-        const spelled = allocator.print("\\\\{s}\\{s}", .{ host, path }) catch return mod.StorageError.OutOfMemory;
-        std.mem.replaceScalar(u8, spelled, '/', '\\');
-        return spelled;
+        return mod.Platform.filesystemPath(self.allocator, node.host(), path);
     }
 
     /// Converts an `Io.Timestamp` into Unix seconds.
@@ -2990,6 +2854,8 @@ test "concurrent appends through one node all land" {
     // A named type because a task's entry point has to be a function the spawn can
     // name.
     const Worker = struct {
+        const Self = @This();
+
         /// Appends from a task of its own; failures surface as a short file.
         ///
         /// - `target`: The node every task appends to.
@@ -3144,17 +3010,4 @@ test "a session works on a long name and stays out of listings while open" {
     const bytes = try node.read(.all);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("staged", bytes);
-}
-
-test "an unrooted windows address becomes a drive path or a unc path" {
-    const allocator = std.testing.allocator;
-    const local = try mod.FileBackend.windowsPath(allocator, "localhost", "C:/Users/me/a.json");
-    defer allocator.free(local);
-    try std.testing.expectEqualStrings("C:/Users/me/a.json", local);
-
-    const shared = try mod.FileBackend.windowsPath(allocator, "fileserver", "share/dir/f.txt");
-    defer allocator.free(shared);
-    try std.testing.expectEqualStrings("\\\\fileserver\\share\\dir\\f.txt", shared);
-
-    try std.testing.expectError(mod.StorageError.InvalidUrl, mod.FileBackend.windowsPath(allocator, "localhost", "Windows/system32;C/grok"));
 }

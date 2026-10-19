@@ -1601,6 +1601,8 @@ test "concurrent attribute fetches on one node never free a value twice" {
     // The FFI submits operations on one node concurrently, and each repopulates the
     // attribute strings; a write between fetches changes the etag every time.
     const Worker = struct {
+        const Self = @This();
+
         /// Fetches repeatedly from a task of its own.
         ///
         /// - `target`: The node every task fetches through.

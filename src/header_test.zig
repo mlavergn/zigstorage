@@ -56,7 +56,7 @@ test "header open modes match the exported enum" {
     try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.read), c.INFERISE_STORAGE_OPEN_READ);
     try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.write), c.INFERISE_STORAGE_OPEN_WRITE);
     try std.testing.expectEqual(@backingInt(mod.ffi.OpenMode.append), c.INFERISE_STORAGE_OPEN_APPEND);
-    try std.testing.expectEqual(@sizeOf(mod.ffi.FileHandle), @sizeOf(c.inferise_storage_file));
+    try std.testing.expectEqual(@sizeOf(std.Io.File.Handle), @sizeOf(c.inferise_storage_file));
 }
 
 test "header structs match the exported layout" {
@@ -768,6 +768,8 @@ test "c surface leaves the content type alone when an open is refused" {
 
 /// Calls `inferise_storage_deinit` from inside a completion, as a caller must not.
 const Reentrant = struct {
+    const Self = @This();
+
     /// Whether the completion ran, and so whether the refused call returned.
     var returned: std.atomic.Value(bool) = .init(false);
 

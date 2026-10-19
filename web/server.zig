@@ -581,7 +581,12 @@ test "a configured port outside the user range is ignored" {
     // A stand-in environment is a POSIX block; Windows can only name the real one.
     if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    const Case = struct { text: [:0]const u8, port: ?u16 };
+    const Case = struct {
+        const Self = @This();
+
+        text: [:0]const u8,
+        port: ?u16,
+    };
     for ([_]Case{
         .{ .text = "ZIGSTORAGE_WEB_PORT=8080", .port = 8080 },
         .{ .text = "ZIGSTORAGE_WEB_PORT=0", .port = null },

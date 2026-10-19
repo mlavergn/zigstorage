@@ -131,6 +131,8 @@ const Hop = union(enum) {
 /// while the head is still alive, inside the exchange, rather than handed back as
 /// a slice that has already expired.
 const Exchange = struct {
+    const Self = @This();
+
     /// The response status, which is what every error mapping keys on.
     status: std.http.Status,
 
@@ -164,6 +166,8 @@ const ProgressCounter = struct {
 /// values that vary independently, and a caller setting one of them should not
 /// have to spell the other five.
 const RequestSpec = struct {
+    const Self = @This();
+
     /// The verb to send.
     method: std.http.Method,
 
@@ -213,6 +217,8 @@ const RequestSpec = struct {
 /// client ran every later caller's requests through whichever `Io` came first — the
 /// wrong one for a caller with its own, and a dangling one once that `Io` was gone.
 const SharedClient = struct {
+    const Self = @This();
+
     /// The `Io` the client was built with, compared by identity.
     io: std.Io,
     /// The client itself, at a stable address: the connection pool holds intrusive
@@ -223,7 +229,7 @@ const SharedClient = struct {
     /// read-modify-write; it lasts until 2106.
     trust_checked: std.atomic.Value(u32),
     /// The next client in the process-wide list.
-    next: ?*SharedClient,
+    next: ?*Self,
 };
 
 /// The `http://` and `https://` backend: the byte API over HTTP verbs.
@@ -2110,7 +2116,13 @@ test "http asks for a range and a size of the bytes as stored" {
 
     const journal = try fixture.journal();
     defer allocator.free(journal);
-    const Entry = struct { method: []const u8, path: []const u8, accept_encoding: []const u8 };
+    const Entry = struct {
+        const Self = @This();
+
+        method: []const u8,
+        path: []const u8,
+        accept_encoding: []const u8,
+    };
     const entries = try std.json.parseFromSlice([]const Entry, allocator, journal, .{ .ignore_unknown_fields = true });
     defer entries.deinit();
     // The journal's own read is a whole GET, so only this node's requests count.

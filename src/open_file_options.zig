@@ -35,7 +35,7 @@ pub const OpenFileOptions = struct {
     /// Reports whether the handle writes.
     ///
     /// - Returns: Whether the mode is `write` or `append`.
-    pub fn writes(self: Self) bool {
+    pub fn writes(self: *const Self) bool {
         return self.mode != .read;
     }
 };

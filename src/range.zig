@@ -47,7 +47,7 @@ pub const Range = struct {
     ///
     /// - `size`: The asset's size.
     /// - Returns: The start offset and byte count that actually apply.
-    pub fn clamp(self: Self, size: u64) struct { start: u64, count: u64 } {
+    pub fn clamp(self: *const Self, size: u64) struct { start: u64, count: u64 } {
         const start = @min(self.offset, size);
         const available = size - start;
         return .{ .start = start, .count = @min(self.length, available) };

@@ -51,6 +51,8 @@ fn demoNode(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Envir
 
 /// Sample document for the format-layer walkthrough.
 const Palette = struct {
+    const Self = @This();
+
     theme: []const u8,
     scale: u32,
 };

@@ -50,6 +50,8 @@ const MemoryEntry = struct {
 /// atomic: every fallible step happens while building this list, so applying it
 /// cannot fail part-way and leave a tree half under each address.
 const MovedKey = struct {
+    const Self = @This();
+
     /// The key the entry is stored under now, borrowed from the map.
     from: []const u8,
     /// The key it moves to, drawn from the store allocator and handed to the map.
@@ -137,6 +139,18 @@ pub const MemoryBackend = struct {
         return .{ .allocator = allocator };
     }
 
+    /// Discards any staged replacement.
+    ///
+    /// The stored assets are shared by every `memory://` node in the process and
+    /// outlive this backend, so nothing else is released here — dropping a backend
+    /// never removes an asset. A staged replacement is discarded rather than
+    /// committed, since it was never promised to anyone.
+    pub fn deinit(self: *Self) void {
+        // Unlocked, unlike `close`: the backend is being destroyed, so anything
+        // still holding a reference is a caller error no lock could rescue.
+        self.discard();
+    }
+
     /// Discards every stored asset.
     ///
     /// **For tests**, so a suite can start from a known state; nothing in ordinary
@@ -150,18 +164,6 @@ pub const MemoryBackend = struct {
         Self.lock.lock(io) catch return;
         defer Self.lock.unlock(io);
         Self.clear();
-    }
-
-    /// Discards any staged replacement.
-    ///
-    /// The stored assets are shared by every `memory://` node in the process and
-    /// outlive this backend, so nothing else is released here — dropping a backend
-    /// never removes an asset. A staged replacement is discarded rather than
-    /// committed, since it was never promised to anyone.
-    pub fn deinit(self: *Self) void {
-        // Unlocked, unlike `close`: the backend is being destroyed, so anything
-        // still holding a reference is a caller error no lock could rescue.
-        self.discard();
     }
 
     /// Begins a replacement of `node`, staged until `save` commits it.
@@ -1313,6 +1315,8 @@ test "memory backend serialises concurrent appends into one session" {
     // closure because a task's entry point has to be a function the spawn can
     // name. A plain comment, not a doc comment: Zig has no doc comments on locals.
     const Worker = struct {
+        const Self = @This();
+
         /// Hammers one session from a task of its own.
         ///
         /// Appends are swallowed rather than reported: the point is that concurrent

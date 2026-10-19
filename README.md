@@ -144,6 +144,9 @@ let real: StorageNode = try await log.resolved()
 
 ```
 src/         the Zig library — one primary type per file, barrel imports via module.zig
+  macos/     what the library asks of Darwin (CoreFoundation, statfs)
+  linux/     ... of Linux and other POSIX targets
+  windows/   ... of Windows
 cli/         the Zig command-line walkthrough
 web/         the web demo — a server exercising the library over HTTP
 include/     C-FFI header, module map, pkg-config template
@@ -174,6 +177,10 @@ built on a session). `Progress` counts an `http://` transfer for a watcher that 
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer
 and hands out the bytes as stored. `JsonFormat` sits on top and works unchanged over
 every backend.
+
+Everything operating-system-specific sits behind one `Platform` interface with an
+implementation per folder, chosen at compile time; a test holds the three to identical
+declarations, so a platform cannot drift from the others unnoticed.
 
 `src/conformance.zig` is the executable specification, generic over the backend and run
 against each writable local one, so a behavioural change has to hold everywhere or the

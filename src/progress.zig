@@ -20,23 +20,22 @@ const mod = @import("module.zig");
 /// fast enough that nothing has asked. A node whose scheme does not report leaves
 /// the counters as it found them.
 ///
+/// **The counters are `usize`, not `u64`.** 32-bit targets (the Android consumers)
+/// have no native 64-bit atomics, and `@atomicStore`/`@atomicRmw` reject a type
+/// wider than a register. `usize` is u32 there and u64 on 64-bit hosts, which is
+/// where HTTP transfers (the only reporter) actually run, so no real transfer
+/// loses range. Values at the API boundary stay `u64` to match `Content-Length`.
+///
 /// Zig-only for now; the C and Swift surfaces do not carry it yet.
 pub const Progress = struct {
     const Self = @This();
 
-    /// The counters are `usize`, not `u64`: 32-bit targets (the Android consumers)
-    /// have no native 64-bit atomics, and `@atomicStore`/`@atomicRmw` reject a type
-    /// wider than a register. `usize` is u32 there and u64 on 64-bit hosts, which is
-    /// where HTTP transfers (the only reporter) actually run, so no real transfer
-    /// loses range. Values at the API boundary stay `u64` to match `Content-Length`.
-    const Count = usize;
-
     /// Bytes received so far, as they travelled.
-    transferred: std.atomic.Value(Count) = .init(0),
+    transferred: std.atomic.Value(usize) = .init(0),
 
     /// How many bytes the transfer announced it would carry; zero while that is
     /// unknown, which a server sending no `Content-Length` leaves it.
-    expected: std.atomic.Value(Count) = .init(0),
+    expected: std.atomic.Value(usize) = .init(0),
 
     /// Starts counting a new transfer from nothing.
     ///
@@ -47,7 +46,7 @@ pub const Progress = struct {
     pub fn begin(self: *Self, expected: ?u64) void {
         self.transferred.store(0, .release);
         // Saturate rather than wrap on a 32-bit target asked to count past 4 GiB.
-        self.expected.store(std.math.cast(Count, expected orelse 0) orelse std.math.maxInt(Count), .release);
+        self.expected.store(std.math.cast(usize, expected orelse 0) orelse std.math.maxInt(usize), .release);
     }
 
     /// Counts bytes that have just arrived, saturating rather than wrapping.

@@ -563,6 +563,8 @@ pub const JsonFormat = struct {
 /// Two fields of different types, which is the least that shows a round trip
 /// preserving both rather than stringifying everything.
 const Settings = struct {
+    const Self = @This();
+
     theme: []const u8,
     scale: u32,
 };

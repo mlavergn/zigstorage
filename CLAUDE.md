@@ -69,6 +69,9 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 
 ```
 src/          the Zig library — one primary type per file, imports via module.zig
+  macos/      Darwin's Platform and the CoreFoundation bindings
+  linux/      Linux's (and every non-Darwin POSIX target's) Platform
+  windows/    Windows's Platform
 cli/          command-line walkthrough (make cli)
 web/          web demo: a server whose every route is one call into Node or JsonFormat
 include/      hand-written C header, module map, pkg-config template
@@ -84,6 +87,22 @@ zig-out/      generated
   the barrel only because that is a sibling test's sole route to it. `src/scratch.zig`
   (`Scratch`, a temporary directory by its real path) is test-only on the same terms;
   a test that touches disk uses it rather than its own `realPathFileAlloc` + `join`.
+- **Everything the library asks of an operating system goes through `mod.Platform`**,
+  chosen at compile time from `src/macos`, `src/linux` or `src/windows`, each a barrel
+  exporting one `Platform` struct. No other file branches on the OS, with one agreed
+  exception: the address grammar (`NodeUrl.initOn`, `isConfinedOn`, `Home.lookup`,
+  `writeSegments`) takes the platform as a `windows: bool` parameter so every host tests
+  every spelling. A new OS call is a method on all three `Platform`s, never an
+  `if (mod.is_windows)` in a backend; where an OS lacks the capability its method says so
+  (`null`, a no-op, `Unsupported`).
+- **The three `Platform`s declare one interface, held by a test.** "every platform
+  declares one interface" in `src/module.zig` compares their public declarations by
+  *type*, so a signature drifting on one fails on every host rather than at a
+  cross-compile. That is why every error set there is explicit: two inferred `!void`s
+  are different types. All three folders are always imported, so what does not touch
+  the OS — the Windows path spelling, each container layout — is tested on every host;
+  the rest is analysed only where selected. A platform file imports the library as
+  `mod.zigstorage`, the way `web/` does.
 - **`src/root.zig` exists only so `zig build docs` has a root.** Autodoc roots a module
   at `root.zig`; ZIGSTYLE requires the barrel to be `module.zig`, which can never match.
   Nothing imports it. **Do not delete it as dead code.**
@@ -154,7 +173,8 @@ zig-out/      generated
 - **`availableSpace` (1.10.0) answers free bytes on the volume holding an address**, for a
   caller about to create there: `file://` and `container://` on Darwin (`statfs`, walking
   up to the nearest existing ancestor only while the path is missing — an unreachable one
-  is `Permission`), null everywhere else, for unknown. In C it is
+  is `Permission`), null everywhere else, for unknown — but only once the address
+  resolves, so an escaping one is `InvalidUrl` on every platform. In C it is
   `inferise_storage_available_space`, answering in `Result.value` with `present` saying
   whether it is known; in Swift `availableSpace() -> UInt64?`.
 - **`moveTo` follows `mv`** — an existing directory takes the asset inside it, anything
@@ -279,8 +299,8 @@ separator too (`%5C` decodes into one), so `..\..\x` is refused there as three s
 path, spelled as `initPath` would spell it — it once parsed as scheme `C`, losing the
 drive. A UNC path (`\\server\share\f`) puts its server in the authority
 (`file://server/share/f`, `writePathUrlOn`), and the file backend rebuilds `\\server\…`
-on Windows from any authority but `localhost` (`windowsPath`); elsewhere a `file://` host
-is ignored, as before. A disk walk spells its URLs through the same `writeSegments`, so
+on Windows from any authority but `localhost` (`windows.Platform.filesystemPath`);
+elsewhere a `file://` host is ignored, as before. A disk walk spells its URLs through the same `writeSegments`, so
 on Windows they match `initPath`'s. Each rule takes a platform parameter so it is tested
 on macOS — none of it has run on Windows.
 
@@ -335,7 +355,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
   through and nothing to discard, so it returns. Swift's `activate()` reports whether
   the core started, and a node made without one throws `.invalidState`.
 - **The FFI hands nodes the real process environment through a hand-declared libc block**
-  (`Runtime.processEnviron`): `_NSGetEnviron` on Darwin, `environ` elsewhere, nothing on
+  (`Platform.processEnviron`): `_NSGetEnviron` on Darwin, `environ` elsewhere, nothing on
   Windows. 0.17 produces an `Environ` only from `std.process.Init`, which a library never
   sees. **This makes libc a dependency on every POSIX target**, linked in `build.zig`.
 - **A call's `Options` describe that call in full.** `applyOptions` writes every field onto
@@ -450,6 +470,14 @@ disabled — fix the code.
 - Every function carries a `///` doc stating **what it does, not how**, and documents
   every parameter; a type's doc is where its design rationale goes. Mechanism belongs in
   a `//` comment beside the code.
+- **Every named struct opens with `const Self = @This();`** — supporting records, test
+  workers and C-layout `extern struct`s included — **and `Self` is the only alias.** A
+  name for an existing type (`const Ref = *anyopaque`) is spelled out instead. A
+  function-pointer type (`Completion`, `Chunk`, `LogCallback`) is a type of its own,
+  not an alias, and keeps its name.
+- **A struct nested in another may declare `Self` but never reference it** — Zig
+  rejects the reference as ambiguous — so a supporting type with methods sits at file
+  level above the primary struct (ZIGSTYLE B.2.a). `Conformance`'s case type `Context` is there for that reason.
 - **A URL path and a filesystem path take different splitters.** `node.path()` always
   uses `/`, so split it with `std.Io.Dir.path.basenamePosix`; a path from `absolutePath` takes
   the platform-aware `dirname`. Both appear within a few lines of each other in
@@ -466,9 +494,12 @@ disabled — fix the code.
   would fix it and change every etag on that backend, so it is deliberately not done.
 - **On Darwin, syncing is `fsync(2)`, not `F_FULLFSYNC`** — survives a crash, not power
   loss. `std.Io` exposes no `fcntl`.
-- **CoreFoundation and libc bindings are hand-declared.** Nothing cross-checks the
-  signatures at compile time, so a wrong one is a runtime crash rather than a build
-  failure. Keep the declared set minimal; release every `Create`/`Copy` result once.
+- **CoreFoundation and libc bindings are hand-declared**, and only in the platform
+  folders: one `CoreFoundation` set in `src/macos`, `_NSGetEnviron`/`statfs` beside it,
+  `environ` in `src/linux` (bound by `@extern`, since a parameter there shares the name).
+  Nothing cross-checks the signatures at compile time, so a wrong one is a runtime crash
+  rather than a build failure. Keep the declared set minimal; release every
+  `Create`/`Copy` result once.
 - **`move`'s cross-device fallback cannot be reached from a unit test** — it needs a second
   mounted filesystem. A targeted test calls `copyAcrossDevices` directly, so only the
   `EXDEV` routing into it is unasserted.
@@ -490,8 +521,13 @@ disabled — fix the code.
   dispatches with `inline else`, so every variant's method takes the same shape whether or
   not it reads the instance. Do not "fix" them, and do not dispatch a new operation with
   an `else =>` arm — that is how a scheme slips past it.
-- **One deliberate ZIGSTYLE deviation**: `init`/`deinit` emit no `@src()` entry trace.
-  Diagnostics stay on the failure path.
+- **Two deliberate ZIGSTYLE deviations.** `init`/`deinit` emit no `@src()` entry trace;
+  diagnostics stay on the failure path. And the process-wide allocators — the FFI
+  runtime's, `memory://`'s store and the HTTP clients' — are `std.heap.smp_allocator`,
+  not the `std.heap.SafeAllocator` D.2.b names: that is a debug allocator, footing every
+  allocation with a checksum and stack traces and filling small buckets without reusing
+  slots, and these live as long as a host app that never tears them down. Tests keep
+  `std.testing.allocator`.
 - **Never build a `file://` address by formatting a path into it** (`"file://{s}"`). A
   space or `%` in the name then names a different file or fails as a malformed escape;
   every consumer once had such a copy, and `container://`/`bundle://` resolved their

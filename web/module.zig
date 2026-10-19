@@ -21,6 +21,9 @@ pub const asset_prefix: []const u8 = "memory://localhost/demo";
 /// one leaves its siblings untouched.
 pub const store_url: []const u8 = "memory://localhost/demo-store.json";
 
+// -----------------------------------------------------------------------------
+// Unit Tests
+
 test {
     std.testing.refAllDecls(@This());
 }

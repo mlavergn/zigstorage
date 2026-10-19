@@ -82,6 +82,25 @@ pub const StorageError = @import("error.zig").StorageError;
 pub const Version = @import("version.zig").Version;
 
 // -----------------------------------------------------------------------------
+// Platforms
+
+/// Darwin: CoreFoundation, `statfs`, and the `~/Library/Application Support` layout.
+pub const macos = @import("macos/module.zig");
+/// Linux and every other non-Darwin POSIX target: libc's `environ` and the XDG layout.
+pub const linux = @import("linux/module.zig");
+/// Windows: drive and UNC paths, `%APPDATA%`, and a replace that is not atomic.
+pub const windows = @import("windows/module.zig");
+
+/// The platform this build targets, chosen at compile time.
+///
+/// Everything the library asks of an operating system goes through here, so no
+/// other file branches on which one it is running on — only the address grammar,
+/// which takes the platform as a parameter so every host tests every spelling.
+/// All three are always importable: what does not touch the OS is tested on every
+/// host, and the rest is analysed only where it is selected.
+pub const Platform = if (is_windows) windows.Platform else if (is_darwin) macos.Platform else linux.Platform;
+
+// -----------------------------------------------------------------------------
 // Symbol emission
 
 comptime {
@@ -93,4 +112,17 @@ comptime {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "every platform declares one interface" {
+    // Compared by type, not just by name, so a signature drifting on one platform
+    // fails here on every host rather than at a cross-compile.
+    const reference = comptime std.meta.declarations(macos.Platform);
+    inline for (.{ linux.Platform, windows.Platform }) |Other| {
+        try std.testing.expectEqual(reference.len, comptime std.meta.declarations(Other).len);
+        inline for (reference) |name| {
+            try std.testing.expect(@hasDecl(Other, name));
+            try std.testing.expect(@TypeOf(@field(macos.Platform, name)) == @TypeOf(@field(Other, name)));
+        }
+    }
 }

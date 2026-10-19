@@ -54,6 +54,8 @@ const DecodedComponent = struct {
 /// in how they write them, so passing them separately would be two
 /// five-parameter signatures that have to be kept in step by hand.
 const AddressParts = struct {
+    const Self = @This();
+
     /// The scheme the address routes to.
     owner: mod.Scheme,
     /// The decoded authority.
@@ -68,6 +70,8 @@ const AddressParts = struct {
 
 /// A Windows UNC path split into the server that names it and the rest.
 const UncPath = struct {
+    const Self = @This();
+
     /// The server, which becomes the address's authority.
     server: []const u8,
     /// The share and everything beneath it, without the server.

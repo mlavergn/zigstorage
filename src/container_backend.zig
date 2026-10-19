@@ -2,31 +2,6 @@ const std = @import("std");
 const log = std.log.scoped(.zigstorage_container_backend);
 const mod = @import("module.zig");
 
-/// The slice of CoreFoundation this backend needs to read the main bundle's
-/// identifier.
-///
-/// `std` ships no CoreFoundation bindings, so these are hand-declared. Nothing
-/// cross-checks them against the real framework headers — a wrong signature is a
-/// runtime crash, not a compile error — so the set is kept as small as possible.
-/// Both calls follow the Get Rule and hand back unowned references, so nothing
-/// here is released.
-///
-/// Declared separately from `BundleBackend`'s set rather than shared: the two
-/// overlap on one function, and a hand-declared binding is safest kept beside
-/// the single call that depends on its signature.
-///
-/// Only declared on Darwin; elsewhere the backend never reaches these.
-const CoreFoundation = struct {
-    const Ref = *anyopaque;
-
-    /// `kCFStringEncodingUTF8`.
-    const utf8: u32 = 0x0800_0100;
-
-    extern "c" fn CFBundleGetMainBundle() ?Ref;
-    extern "c" fn CFBundleGetIdentifier(bundle: Ref) ?Ref;
-    extern "c" fn CFStringGetCString(string: Ref, buffer: [*]u8, buffer_size: c_long, encoding: u32) bool;
-};
-
 /// The `container://` backend: a resolver over the local application container.
 ///
 /// A container is local by definition, so the host is empty or `localhost`; any
@@ -70,9 +45,6 @@ pub const ContainerBackend = struct {
 
     /// Upper bound on an executable path read back from the process.
     const path_max: usize = 4096;
-
-    /// Upper bound on a bundle identifier, which is a reverse-DNS name.
-    const identifier_max: usize = 512;
 
     allocator: std.mem.Allocator,
     /// The process environment. `std.Io` exposes no environment access, so this
@@ -146,6 +118,22 @@ pub const ContainerBackend = struct {
         };
     }
 
+    /// Releases the backend, the file backend it forwards through, the resolved
+    /// identifier, and any owned container-directory override.
+    ///
+    /// The container's contents are untouched: they live in the filesystem and outlive
+    /// every backend that reached them. Any path previously handed to `setRoot` is
+    /// invalidated, and the cached application identifier is discarded, so a later
+    /// backend resolves it again.
+    pub fn deinit(self: *Self) void {
+        if (self.identifier) |old| self.allocator.free(old);
+        self.identifier = null;
+        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        self.owns_root = false;
+        self.root = null;
+        self.file.deinit();
+    }
+
     /// Replaces the container directory this backend resolves against, or returns
     /// to deriving it.
     ///
@@ -194,22 +182,6 @@ pub const ContainerBackend = struct {
         defer self.root_lock.unlock(io);
         const root = self.root orelse return null;
         return try self.allocator.dupe(u8, root);
-    }
-
-    /// Releases the backend, the file backend it forwards through, the resolved
-    /// identifier, and any owned container-directory override.
-    ///
-    /// The container's contents are untouched: they live in the filesystem and outlive
-    /// every backend that reached them. Any path previously handed to `setRoot` is
-    /// invalidated, and the cached application identifier is discarded, so a later
-    /// backend resolves it again.
-    pub fn deinit(self: *Self) void {
-        if (self.identifier) |old| self.allocator.free(old);
-        self.identifier = null;
-        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
-        self.owns_root = false;
-        self.root = null;
-        self.file.deinit();
     }
 
     /// Reads up to `range` bytes of the resolved asset.
@@ -697,33 +669,8 @@ pub const ContainerBackend = struct {
         const name = try self.applicationIdentifier(io);
 
         // The layout beneath the user's home is an OS invariant, not
-        // configuration, so it is a constant per platform. On a sandboxed macOS
-        // process `HOME` already points inside the sandbox container, which is what
-        // resolves these addresses there with no separate branch.
-        if (mod.is_windows) {
-            if (self.environmentValue("APPDATA")) |appdata| {
-                defer self.allocator.free(appdata);
-                return self.allocator.print("{s}\\{s}", .{ appdata, name });
-            }
-            const profile = self.environmentValue("USERPROFILE") orelse return Self.missingHome();
-            defer self.allocator.free(profile);
-            return self.allocator.print("{s}\\AppData\\Roaming\\{s}", .{ profile, name });
-        }
-
-        if (mod.is_darwin) {
-            const home = self.environmentValue("HOME") orelse return Self.missingHome();
-            defer self.allocator.free(home);
-            return self.allocator.print("{s}/Library/Application Support/{s}", .{ home, name });
-        }
-
-        // Linux and the rest follow the XDG base-directory layout.
-        if (self.environmentValue("XDG_DATA_HOME")) |data_home| {
-            defer self.allocator.free(data_home);
-            return self.allocator.print("{s}/{s}", .{ data_home, name });
-        }
-        const home = self.environmentValue("HOME") orelse return Self.missingHome();
-        defer self.allocator.free(home);
-        return self.allocator.print("{s}/.local/share/{s}", .{ home, name });
+        // configuration, so each platform spells its own.
+        return try mod.Platform.containerDirectory(self.allocator, self.environ, name) orelse return Self.missingHome();
     }
 
     /// Resolves the name this application's container directory takes.
@@ -747,7 +694,7 @@ pub const ContainerBackend = struct {
         // sources cost more than the string does. Resolved outside the lock, which
         // is never held across `Io`, so two first calls may both resolve it.
         var buffer: [Self.path_max]u8 = undefined;
-        const resolved = Self.mainBundleIdentifier(&buffer) orelse try Self.executableName(io, &buffer);
+        const resolved = mod.Platform.applicationIdentifier(&buffer) orelse try Self.executableName(io, &buffer);
         if (resolved.len == 0) return Self.missingIdentifier();
 
         const owned = try self.allocator.dupe(u8, resolved);
@@ -761,29 +708,6 @@ pub const ContainerBackend = struct {
         }
         self.identifier = owned;
         return owned;
-    }
-
-    /// Reads the main bundle's identifier into `buffer`.
-    ///
-    /// The preferred name for the container directory, because it is the identity the
-    /// platform already assigns a shipped application. Answers null rather than
-    /// failing whenever there is nothing to read — off Darwin, in a process with no
-    /// bundle, in a bundle declaring no identifier, or when the identifier does not
-    /// fit — so the caller falls through to the executable name.
-    ///
-    /// - `buffer`: Where the identifier is written.
-    /// - Returns: The identifier, written into `buffer`, or null when there is none.
-    fn mainBundleIdentifier(buffer: []u8) ?[]const u8 {
-        if (!mod.is_darwin) return null;
-
-        const bundle = CoreFoundation.CFBundleGetMainBundle() orelse return null;
-        const identifier = CoreFoundation.CFBundleGetIdentifier(bundle) orelse return null;
-        const size = @min(buffer.len, Self.identifier_max);
-        if (!CoreFoundation.CFStringGetCString(identifier, buffer.ptr, @intCast(size), CoreFoundation.utf8)) {
-            return null;
-        }
-        const text = std.mem.sliceTo(buffer, 0);
-        return if (text.len == 0) null else text;
     }
 
     /// Reads the running executable's name, without a Windows extension.
@@ -802,24 +726,7 @@ pub const ContainerBackend = struct {
             return mod.StorageError.InvalidUrl;
         };
 
-        const name = std.Io.Dir.path.basename(buffer[0..length]);
-        // A directory called `app.exe` reads as a mistake; every other platform
-        // already has a bare name.
-        if (mod.is_windows and std.ascii.endsWithIgnoreCase(name, ".exe")) {
-            return name[0 .. name.len - ".exe".len];
-        }
-        return name;
-    }
-
-    /// Reads an environment value, or reports that it is not usefully set.
-    ///
-    /// Empty and unset are one answer here, because a variable set to nothing
-    /// names no directory any more than an absent one does.
-    ///
-    /// - `key`: The environment variable name.
-    /// - Returns: The value, owned by the caller, or null when unset or empty.
-    fn environmentValue(self: *Self, key: []const u8) ?[]const u8 {
-        return mod.FileBackend.environmentValue(self.allocator, self.environ, key);
+        return mod.Platform.executableStem(std.Io.Dir.path.basename(buffer[0..length]));
     }
 
     /// Rejects an address whose container cannot be located.
@@ -1269,6 +1176,8 @@ test "container backend resolves safely while its root is being replaced" {
     // The shape of two FFI calls on one node, one carrying an override: the other
     // was resolving through the root this one replaces.
     const Worker = struct {
+        const Self = @This();
+
         /// Asks repeatedly, counting any answer other than "there".
         ///
         /// - `target`: The node every task resolves through.
