@@ -543,12 +543,7 @@ pub const NodeUrl = struct {
     /// - `is_directory`: Whether the child is itself a directory, which decides the
     ///   trailing slash that marks one.
     /// - Returns: The canonical address of the child, owned by the caller.
-    pub fn childUrl(
-        allocator: std.mem.Allocator,
-        directory: []const u8,
-        child_name: []const u8,
-        is_directory: bool,
-    ) mod.StorageError![]u8 {
+    pub fn childUrl(allocator: std.mem.Allocator, directory: []const u8, child_name: []const u8, is_directory: bool) mod.StorageError![]u8 {
         if (child_name.len == 0) return mod.StorageError.InvalidUrl;
 
         var buffer: std.Io.Writer.Allocating = .init(allocator);

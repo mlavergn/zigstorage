@@ -169,9 +169,11 @@ Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isO
 `list` (the immediate children, directories included). Those three are real on `file://`
 and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` and
 `http://`; they cross C and Swift like the rest. `removeTree` removes a directory and
-everything beneath it without following links; `remove` stays asset-only. Replacing an
-asset is a session — `open` stages, `write`/`append` build, `save` commits atomically — while the same mutators outside a session edit in
-place. Two adapters give a node a `std.Io` shape without adding an operation, and so stay
+everything beneath it without following links; `remove` stays asset-only.
+`removeTemps(older_than)` sweeps a directory of the hidden session temp files a killed
+process left behind, only those unmodified for longer than `older_than` (Zig-only for
+now). Replacing an asset is a session — `open` stages, `write`/`append` build, `save`
+commits atomically — while the same mutators outside a session edit in place. Two adapters give a node a `std.Io` shape without adding an operation, and so stay
 Zig-only: `reader` (a pull reader built on ranged reads) and `writer` (a push writer
 built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer

@@ -335,6 +335,19 @@ pub const BundleBackend = struct {
         return null;
     }
 
+    /// Refuses to sweep temp files: a bundle is read-only, so no session ever
+    /// staged one.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be swept.
+    /// - `older_than`: Unused.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+        _ = .{ self, io, older_than };
+        log.debug("{s}:{d} :: bundle cannot remove temps [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Refuses to list a bundle directory.
     ///
     /// Bundle search flattens nested addresses onto the resource root, so one level

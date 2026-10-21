@@ -1132,6 +1132,58 @@ pub const FileBackend = struct {
         return self.listChildren(io, node, node.urlString());
     }
 
+    /// Removes the directory's temp files unmodified for more than `older_than`.
+    ///
+    /// Names are collected first and deleted after, so the directory isn't
+    /// changed under its own iteration. A temp file that goes before it is
+    /// reached is skipped, not an error.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to sweep.
+    /// - `older_than`: How long a temp file must have gone unmodified.
+    /// - Returns: How many were removed.
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+        log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
+        const path = try self.absolutePath(io, node);
+        defer self.allocator.free(path);
+
+        var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| {
+            return Self.mapError(err);
+        };
+        defer dir.close(io);
+
+        var names: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (names.items) |name| self.allocator.free(name);
+            names.deinit(self.allocator);
+        }
+        var entries = dir.iterate();
+        while (true) {
+            const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
+            // A filesystem that reports no kind is stat'd below, like any other entry.
+            if (entry.kind != .file and entry.kind != .unknown) continue;
+            if (!Self.isTempName(entry.name)) continue;
+            const name = try self.allocator.dupe(u8, entry.name);
+            errdefer self.allocator.free(name);
+            try names.append(self.allocator, name);
+        }
+
+        const now = std.Io.Timestamp.now(io, .real);
+        var removed: usize = 0;
+        for (names.items) |name| {
+            // `Dir.statFile` goes through libc's `fstatat` where `statx` is missing.
+            const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
+            if (stat.kind != .file) continue;
+            if (stat.mtime.durationTo(now).nanoseconds < older_than.nanoseconds) continue;
+            dir.deleteFile(io, name) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return Self.mapError(err),
+            };
+            removed += 1;
+        }
+        return removed;
+    }
+
     /// Snapshots the immediate children of the directory `node` resolves to,
     /// addressing each beneath `base_url`.
     ///
@@ -1237,11 +1289,7 @@ pub const FileBackend = struct {
     /// - `environ`: The environment to read.
     /// - `key`: The variable to read.
     /// - Returns: The value, owned by the caller, or null when it is unset or empty.
-    pub fn environmentValue(
-        allocator: std.mem.Allocator,
-        environ: std.process.Environ,
-        key: []const u8,
-    ) ?[]const u8 {
+    pub fn environmentValue(allocator: std.mem.Allocator, environ: std.process.Environ, key: []const u8) ?[]const u8 {
         const value = environ.getAlloc(allocator, key) catch return null;
         if (value.len == 0) {
             allocator.free(value);
@@ -1496,13 +1544,7 @@ pub const FileBackend = struct {
     ///   which the caller already knows from its stat and which decides the trailing
     ///   slash on a nested address.
     /// - Returns: The resolved target, owned by the caller.
-    fn resolveTarget(
-        self: *Self,
-        io: std.Io,
-        node: *mod.Node,
-        dest: *mod.Node,
-        source_is_directory: bool,
-    ) mod.StorageError!ResolvedTarget {
+    fn resolveTarget(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node, source_is_directory: bool) mod.StorageError!ResolvedTarget {
         // Resolved through this backend rather than the destination's own, which the
         // matching-root check in `move` is what makes correct — and it is what puts
         // the escape check on the destination as well as the source.
@@ -2067,6 +2109,42 @@ test "file backend sets the mode of an asset and a directory" {
     var missing = try mod.Node.init(allocator, io, .{ .block = .empty }, missing_url);
     defer missing.deinit();
     try std.testing.expectError(mod.StorageError.NotFound, backend.setPermissions(io, &missing, 0o600));
+}
+
+test "file backend removes only stale temp files, one level deep" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try mod.Scratch.init();
+    defer temp.deinit();
+
+    const stale = ".zigstorage-00000000000000aa-1.tmp";
+    const fresh = ".zigstorage-00000000000000bb-2.tmp";
+    for ([_][]const u8{ stale, fresh, "keep.txt", "keep.zigstorage-x.tmp" }) |name| {
+        try temp.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    }
+    try temp.tmp.dir.createDirPath(io, "sub");
+    try temp.tmp.dir.writeFile(io, .{ .sub_path = "sub/" ++ stale, .data = "x" });
+    const two_hours_ago = std.Io.Timestamp.now(io, .real).subDuration(.fromSeconds(2 * 3600));
+    for ([_][]const u8{ stale, "sub/" ++ stale }) |name| {
+        try temp.tmp.dir.setTimestamps(io, name, .{ .modify_timestamp = .{ .new = two_hours_ago } });
+    }
+
+    const dir_url = try temp.url("");
+    defer allocator.free(dir_url);
+    var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
+    defer dir.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), try dir.removeTemps(.fromSeconds(3600)));
+    try std.testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, stale, .{}));
+    _ = try temp.tmp.dir.statFile(io, fresh, .{});
+    _ = try temp.tmp.dir.statFile(io, "keep.txt", .{});
+    _ = try temp.tmp.dir.statFile(io, "keep.zigstorage-x.tmp", .{}); // not a temp name
+    _ = try temp.tmp.dir.statFile(io, "sub/" ++ stale, .{}); // not recursive
+
+    // Zero age takes the fresh one too.
+    try std.testing.expectEqual(@as(usize, 1), try dir.removeTemps(.fromSeconds(0)));
+    try std.testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, fresh, .{}));
 }
 
 test "file backend lists one level, marking directories" {

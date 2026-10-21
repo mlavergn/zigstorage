@@ -527,6 +527,18 @@ pub const ContainerBackend = struct {
         return self.file.listChildren(io, &resolved, node.urlString());
     }
 
+    /// Removes stale temp files from the resolved directory, confined to the container.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory to sweep.
+    /// - `older_than`: How long a temp file must have gone unmodified.
+    /// - Returns: How many were removed.
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.removeTemps(io, &resolved, older_than);
+    }
+
     /// Opens the resolved file as a raw handle, confined to the container.
     ///
     /// Resolved through the container's confinement first, so no spelling of the
@@ -1025,6 +1037,7 @@ test "container backend confines the directory operations" {
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.createDirectory(io, &node, 0o700));
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.setPermissions(io, &node, 0o700));
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.list(io, &node));
+    try std.testing.expectError(mod.StorageError.InvalidUrl, backend.removeTemps(io, &node, .fromSeconds(0)));
 }
 
 test "container backend derives the container directory from the environment" {

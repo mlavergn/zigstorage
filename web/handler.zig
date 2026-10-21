@@ -551,11 +551,7 @@ pub const Handler = struct {
     /// - `asset`: The asset to move.
     /// - `target`: Where to move it.
     /// - Returns: The address it landed at, as JSON; the caller owns the body.
-    fn moved(
-        self: *const Self,
-        asset: *mod.zigstorage.Node,
-        target: *mod.zigstorage.Node,
-    ) mod.zigstorage.StorageError!Reply {
+    fn moved(self: *const Self, asset: *mod.zigstorage.Node, target: *mod.zigstorage.Node) mod.zigstorage.StorageError!Reply {
         var landed = try asset.moveTo(target);
         defer landed.deinit();
 

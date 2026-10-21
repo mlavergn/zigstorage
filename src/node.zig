@@ -782,6 +782,26 @@ pub const Node = struct {
         };
     }
 
+    /// Removes the session temp files a crashed or killed process left in this
+    /// directory.
+    ///
+    /// A session stages its writes in a hidden temp file beside the asset and
+    /// renames it into place on `save`, or deletes it on `close` or `deinit`.
+    /// A process that dies in between — killed, or replaced by `exec` — leaves
+    /// the temp file for good, invisible to `list` and `enumerate`. Only temp
+    /// files last modified more than `older_than` ago go, so a session still
+    /// open in another process is left alone. One level only, like `list`.
+    /// `memory://` has nothing on disk and removes none; `bundle://` and
+    /// `http://` report `Unsupported`.
+    ///
+    /// - `older_than`: How long a temp file must have gone unmodified.
+    /// - Returns: How many were removed.
+    pub fn removeTemps(self: *Self, older_than: std.Io.Duration) mod.StorageError!usize {
+        return switch (self.backend) {
+            inline else => |*backend| backend.removeTemps(self.io, self, older_than),
+        };
+    }
+
     /// Reads this asset as a pull `std.Io.Reader`, from `offset` to its end.
     ///
     /// For code written against `std.Io.Reader` — a decompressor, a parser — where

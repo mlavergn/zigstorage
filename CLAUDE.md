@@ -159,6 +159,14 @@ zig-out/      generated
 - **A directory never moves onto an asset or inside itself**: `NotADirectory` for the
   first (on `memory://` both would answer at one address), `InvalidUrl` for the second
   on every backend (`rename(2)`'s `EINVAL`, which maps onto nothing of its own).
+- **`removeTemps(older_than)` sweeps stale session temp files** (2.4.0). A session's
+  temp file outlives a process killed or `exec`-replaced between `open` and
+  `save`/`close`, and `list`/`enumerate` hide it, so a caller can't find it otherwise.
+  One level, `file://` and `container://` only (`memory://` has none and returns 0;
+  `bundle://`/`http://` are `Unsupported`, held by `Conformance.runDirectoryUnsupported`),
+  names collected before any delete, and only regular files unmodified for longer than
+  `older_than` go, so another process's open session is safe. The mtime comes from
+  `Dir.statFile` without following links (libc `fstatat` where `statx` is missing).
 - **`removeTree` is the recursive removal; `remove` stays asset-only.** `NotFound` when
   absent, `NotADirectory` on an asset — or on a symlink, since the leaf is examined
   without following links — and `InvalidUrl` on an empty path, which names a root (the
@@ -544,6 +552,8 @@ disabled — fix the code.
 
 ## Not yet implemented
 
+- **`removeTemps` across C and Swift.** Zig-only so far; it needs an
+  `inferise_storage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
 - **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two
   `uint64_t` counters in `inferise_storage_options`, applied by `applyOverrides` like
   `timeout_ms`, and Foundation's `Progress` on the Swift side. Header, `header_test.zig`

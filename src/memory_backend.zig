@@ -785,6 +785,18 @@ pub const MemoryBackend = struct {
         return null;
     }
 
+    /// Removes no temp files: a memory session stages in memory, so nothing
+    /// is left on disk when a process dies.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be swept.
+    /// - `older_than`: Unused.
+    /// - Returns: Zero.
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+        _ = .{ self, io, node, older_than };
+        return 0;
+    }
+
     /// Snapshots the immediate children of the keypath the address names.
     ///
     /// A child directory is inferred from a stored path that runs on past the next
@@ -1056,12 +1068,7 @@ pub const MemoryBackend = struct {
     /// - `is_directory`: Whether the child is itself a directory, which decides the
     ///   trailing slash that makes one addressable.
     /// - Returns: The child's decoded path, owned by the caller.
-    fn childPath(
-        self: *Self,
-        base: []const u8,
-        name: []const u8,
-        is_directory: bool,
-    ) mod.StorageError![]const u8 {
+    fn childPath(self: *Self, base: []const u8, name: []const u8, is_directory: bool) mod.StorageError![]const u8 {
         const trimmed = std.mem.trimEnd(u8, base, "/");
         const tail: []const u8 = if (is_directory) "/" else "";
         if (trimmed.len == 0) {
@@ -1103,12 +1110,7 @@ pub const MemoryBackend = struct {
     /// - `source_key`: The key the asset is stored under.
     /// - `target_key`: The key it moves to.
     /// - `target_path`: The host-qualified path behind `target_key`.
-    fn moveEntryLocked(
-        now: i96,
-        source_key: []const u8,
-        target_key: []const u8,
-        target_path: []const u8,
-    ) mod.StorageError!void {
+    fn moveEntryLocked(now: i96, source_key: []const u8, target_key: []const u8, target_path: []const u8) mod.StorageError!void {
         if (!Self.cache.contains(source_key)) return mod.StorageError.NotFound;
 
         const path = try Self.store_allocator.dupe(u8, target_path);
@@ -1148,13 +1150,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The directory being moved.
     /// - `target_url`: The address the directory lands at.
     /// - `target_path`: The host-qualified path behind `target_url`.
-    fn moveTreeLocked(
-        self: *Self,
-        now: i96,
-        node: *mod.Node,
-        target_url: []const u8,
-        target_path: []const u8,
-    ) mod.StorageError!void {
+    fn moveTreeLocked(self: *Self, now: i96, node: *mod.Node, target_url: []const u8, target_path: []const u8) mod.StorageError!void {
         const source_prefix = try self.directoryPrefix(node);
         defer self.allocator.free(source_prefix);
 
@@ -1251,6 +1247,23 @@ test "memory backend passes the conformance suite" {
 
     try mod.Conformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
     try mod.Conformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+}
+
+test "memory backend has no temp files to remove" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // A session open beneath the directory stages in memory, so even a zero age
+    // finds nothing to sweep.
+    var child = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://temps/dir/a.bin");
+    defer child.deinit();
+    try child.open();
+    defer child.close();
+    try child.append("staged");
+
+    var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, "memory://temps/dir/");
+    defer dir.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try dir.removeTemps(.fromSeconds(0)));
 }
 
 test "memory backend populates node attributes on every write" {

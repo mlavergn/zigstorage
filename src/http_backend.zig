@@ -853,6 +853,19 @@ pub const HttpBackend = struct {
         return null;
     }
 
+    /// Refuses to sweep temp files: an http:// session stages its body in memory,
+    /// never on disk, and there is no listing to sweep.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The directory that would be swept.
+    /// - `older_than`: Unused.
+    /// - Returns: Always fails with `Unsupported`.
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+        _ = .{ self, io, older_than };
+        log.debug("{s}:{d} :: http cannot remove temps [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Refuses to list a remote endpoint, for the reason `enumerate` does.
     ///
     /// There is no standard listing verb, and one level of a listing is still a
@@ -1212,18 +1225,7 @@ pub const HttpBackend = struct {
     /// - `follows`: Whether a redirect is followed rather than refused.
     /// - `location_buffer`: Where a redirect's `Location` is copied.
     /// - Returns: The answer, or the location to follow.
-    fn attempt(
-        shared: *std.http.Client,
-        node: *mod.Node,
-        spec: RequestSpec,
-        sink: ?*std.Io.Writer,
-        uri: std.Uri,
-        headers: []const std.http.Header,
-        content_type: ?[]const u8,
-        ranged: bool,
-        follows: bool,
-        location_buffer: []u8,
-    ) mod.StorageError!Hop {
+    fn attempt(shared: *std.http.Client, node: *mod.Node, spec: RequestSpec, sink: ?*std.Io.Writer, uri: std.Uri, headers: []const std.http.Header, content_type: ?[]const u8, ranged: bool, follows: bool, location_buffer: []u8) mod.StorageError!Hop {
         // Only a whole body may travel compressed, and it is decoded on arrival. A
         // range or a size is of the asset's own bytes, and a server asked for one
         // of an encoding would answer about the encoding instead.

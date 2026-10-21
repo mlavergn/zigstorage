@@ -1396,15 +1396,15 @@ pub const Conformance = struct {
         try context.removeTreeOnAnAssetIsNotADirectory();
     }
 
-    /// Asserts that a backend with no directories refuses all three directory
-    /// operations with `Unsupported`.
+    /// Asserts that a backend with no directories refuses every directory operation
+    /// with `Unsupported`.
     ///
     /// The counterpart to `runAll` for `bundle://` and `http://`, which cannot run the
     /// full suite — one is read-only and the other has no listing — but must still
-    /// answer these three the same way wherever they are asked. Every spelling is
-    /// tried, a mode and none, a directory address and an asset one, so no argument
-    /// can slip a backend past the refusal. Fails with whatever the backend or an
-    /// assertion reported.
+    /// answer them the same way wherever they are asked. Every spelling is tried, a
+    /// mode and none, a directory address and an asset one, so no argument can slip
+    /// a backend past the refusal. Fails with whatever the backend or an assertion
+    /// reported.
     ///
     /// - `Backend`: The backend type under test.
     /// - `backend`: The backend under test.
@@ -1423,6 +1423,7 @@ pub const Conformance = struct {
             try std.testing.expectError(mod.StorageError.Unsupported, backend.setPermissions(io, &node, 0o600));
             try std.testing.expectError(mod.StorageError.Unsupported, backend.list(io, &node));
             try std.testing.expectError(mod.StorageError.Unsupported, backend.removeTree(io, &node));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.removeTemps(io, &node, .fromSeconds(0)));
         }
     }
 
