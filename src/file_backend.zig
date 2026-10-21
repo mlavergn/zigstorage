@@ -85,6 +85,9 @@ const ResolvedTarget = struct {
 pub const FileBackend = struct {
     const Self = @This();
 
+    /// The most `read` takes from a file whose size reads 0 (`readUnsized`).
+    const unsized_limit: usize = 1024 * 1024;
+
     /// The scheme this backend owns.
     pub const scheme: mod.Scheme = .file;
 
@@ -361,6 +364,8 @@ pub const FileBackend = struct {
         defer file.close(io);
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
+        // procfs and sysfs files report size 0 and still have contents.
+        if (stat.size == 0) return self.readUnsized(io, file, range);
         const clamped = range.clamp(stat.size);
         const count: usize = @intCast(clamped.count);
 
@@ -378,6 +383,31 @@ pub const FileBackend = struct {
         // original if the shrink fails.
         if (read_count == bytes.len) return bytes;
         return self.allocator.realloc(bytes, read_count);
+    }
+
+    /// Reads a file whose size reads 0 to its end, as `read` does by size: a
+    /// procfs or sysfs file (`/proc/<pid>/cmdline`) has contents its size
+    /// doesn't show. Bounded by `range` and by `unsized_limit`, since a device
+    /// such as `/dev/zero` never ends. An empty regular file reads as empty.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `file`: The open file.
+    /// - `range`: The byte range to read.
+    /// - Returns: The bytes read, owned by the caller.
+    fn readUnsized(self: *Self, io: std.Io, file: std.Io.File, range: mod.Range) mod.StorageError![]u8 {
+        const limit: usize = @intCast(@min(range.length, unsized_limit));
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(self.allocator);
+        var offset = range.offset;
+        var chunk: [4096]u8 = undefined;
+        while (bytes.items.len < limit) {
+            const want = @min(chunk.len, limit - bytes.items.len);
+            const count = file.readPositional(io, &.{chunk[0..want]}, offset) catch |err| return Self.mapError(err);
+            if (count == 0) break;
+            try bytes.appendSlice(self.allocator, chunk[0..count]);
+            offset += count;
+        }
+        return bytes.toOwnedSlice(self.allocator);
     }
 
     /// Writes up to `range` bytes into `sink`, without holding the asset in memory.
@@ -931,7 +961,10 @@ pub const FileBackend = struct {
             .read => {},
             .write => if (options.truncate) file.setLength(io, 0) catch |err| return Self.mapError(err),
             .append => {
-                const end = file.length(io) catch |err| return Self.mapError(err);
+                // `stat`, not `length`: Zig's `File.length` calls the raw `statx`
+                // syscall, which Linux before 4.11 lacks (`ENOSYS`, an Android TV on
+                // 4.9), while `stat` goes through libc, whose `statx` falls back.
+                const end = (file.stat(io) catch |err| return Self.mapError(err)).size;
                 // The descriptor's own offset, which a child handed this file inherits.
                 var unbuffered: [0]u8 = .{};
                 var positioner = file.writerStreaming(io, &unbuffered);
@@ -2351,6 +2384,28 @@ test "file backend does not populate attributes on write" {
     try std.testing.expect(node.modified != null);
     // No creation time is available from `std.Io.File.Stat`.
     try std.testing.expectEqual(@as(?i64, null), node.created);
+}
+
+test "file backend reads a file that reports size 0 to its end, bounded" {
+    // /dev/zero reports size 0 and never ends, as procfs files report 0 and do.
+    var zero = try mod.Node.initPath(std.testing.allocator, std.testing.io, .{ .block = .empty }, "/dev/zero");
+    defer zero.deinit();
+    const bounded = try zero.read(.{ .length = 10 });
+    defer std.testing.allocator.free(bounded);
+    const zeros: [10]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &zeros, bounded);
+    const capped = try zero.read(.all);
+    defer std.testing.allocator.free(capped);
+    try std.testing.expectEqual(FileBackend.unsized_limit, capped.len);
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.txt", .data = "" });
+    var empty = try scratch.node("empty.txt");
+    defer empty.deinit();
+    const nothing = try empty.read(.all);
+    defer std.testing.allocator.free(nothing);
+    try std.testing.expectEqual(@as(usize, 0), nothing.len);
 }
 
 test "file backend reads a slice without loading the whole file" {
