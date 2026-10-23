@@ -775,7 +775,7 @@ pub const FileBackend = struct {
         // disagree.
         try Self.requireParent(io, target.path);
 
-        // Not atomic on Windows, exactly as the session commit is not.
+        // Atomic wherever the session commit is, through the same replace.
         mod.Platform.replace(io, source_path, target.path) catch |err| switch (err) {
             // Not an error the caller should ever see: the two paths simply sit on
             // different filesystems, which is routine wherever a mount point falls
@@ -1726,9 +1726,8 @@ pub const FileBackend = struct {
         // contents still only in the page cache.
         try Self.syncFile(io, staged.file);
 
-        // The rename is the commit point. POSIX replaces atomically; Windows needs
-        // the destination gone first, so a replace there is not atomic — a
-        // documented platform divergence rather than a silent one.
+        // The rename is the commit point. POSIX replaces atomically, and so does
+        // Windows on NTFS; on FAT32 or exFAT it replaces with no such promise.
         mod.Platform.replace(io, staged.temp_path, staged.dest_path) catch |err| {
             return Self.mapError(err);
         };

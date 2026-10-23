@@ -494,8 +494,10 @@ disabled — fix the code.
 ## Project-state heads-ups
 
 - **`created` is null for `file://`.** The platform stat carries no creation time.
-- **A Windows commit is not atomic**, and neither is a move onto an existing destination:
-  the destination must be unlinked first, leaving a window.
+- **A Windows commit is atomic only on NTFS** (Windows 10 1607 on), as is a move onto an
+  existing destination: 0.17's rename replaces with `POSIX_SEMANTICS`, so
+  `windows.Platform.replace` no longer unlinks first. FAT32/exFAT fall back to a plain
+  `REPLACE_IF_EXISTS` with no atomicity promised. Read from std, never run on Windows.
 - **A move does not always change `file://`'s etag.** It is `"{size}-{modified}"` with
   `modified` in whole **seconds**, so a rename changing neither leaves it identical —
   which is most moves, though the mtime touch is applied regardless. Sub-second precision

@@ -111,18 +111,18 @@ pub const Platform = struct {
 
     /// Renames `source` onto `dest`, replacing whatever is there.
     ///
-    /// **Not atomic**: Windows cannot rename onto an existing file, so the
-    /// destination is unlinked first, and a crash between the two loses it.
+    /// Atomic on NTFS from Windows 10 1607: the destination is replaced in one step
+    /// with POSIX semantics, so a crash leaves the old contents or the new ones,
+    /// never neither. On a filesystem without those semantics (FAT32, exFAT) the
+    /// replace still happens in one call, but Windows promises no atomicity there.
     ///
     /// - `io`: I/O implementation the rename runs under.
     /// - `source`: The absolute path to move.
     /// - `dest`: The absolute path it lands at.
     pub fn replace(io: std.Io, source: []const u8, dest: []const u8) std.Io.Dir.RenameError!void {
-        // Absence is the normal case; anything else surfaces on the rename, which
-        // is the real commit point.
-        std.Io.Dir.deleteFileAbsolute(io, dest) catch |err| {
-            log.debug("{s}:{d} :: pre-rename unlink [{t}]", .{ @src().file, @src().line, err });
-        };
+        // 0.17's rename asks for `FileRenameInformationEx` with `REPLACE_IF_EXISTS`
+        // and `POSIX_SEMANTICS`, falling back to plain `REPLACE_IF_EXISTS`, so no
+        // unlink beforehand — that unlink was the window a crash fell through.
         return std.Io.Dir.renameAbsolute(source, dest, io);
     }
 

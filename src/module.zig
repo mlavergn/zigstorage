@@ -88,7 +88,7 @@ pub const Version = @import("version.zig").Version;
 pub const macos = @import("macos/module.zig");
 /// Linux and every other non-Darwin POSIX target: libc's `environ` and the XDG layout.
 pub const linux = @import("linux/module.zig");
-/// Windows: drive and UNC paths, `%APPDATA%`, and a replace that is not atomic.
+/// Windows: drive and UNC paths, `%APPDATA%`, and no POSIX mode.
 pub const windows = @import("windows/module.zig");
 
 /// The platform this build targets, chosen at compile time.
