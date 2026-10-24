@@ -2,7 +2,6 @@
 zig-out
 .inferise
 .claude
-styleguide/
 .build/
 .vscode/
 

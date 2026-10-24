@@ -52,7 +52,10 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 - **`make test-zig` starts a Python HTTP fixture** (`scripts/http_fixture.py`) for the
   `http://` tests and publishes its port through `ZIGSTORAGE_HTTP_FIXTURE_PORT`. Raw
   `zig build test` finds it unset and fails rather than skipping the request path.
-- `zlint` and the Swift tools are invoked by absolute path under `/usr/local/inferise/`.
+- **`format`, `lint` and `validate` come from `../styleguide/Makefile.in`.** `make format` runs
+  `zig fmt` (build.zig, `src cli web`, build.zig.zon) and `swiftformat` over `Sources Tests`;
+  `make lint` runs `zlintpre`, `zlint -c ../styleguide -S --deny-warnings`, then
+  `swiftlint lint --strict` over `Sources Tests`. Any finding or warning fails.
 - **`build.zig.zon`'s `.version` is the single source of truth**, read by `build.zig`, the
   FFI and `make tag`, so nothing can drift.
 - **The static library is installed with plain `b.installArtifact`.** Zig 0.17
@@ -78,7 +81,6 @@ include/      hand-written C header, module map, pkg-config template
 Sources/      the Swift wrapper over the FFI
 Tests/        Swift tests and the committed fixture bundle
 scripts/      the Python HTTP test fixture
-styleguide/   separately cloned, gitignored — never edit or commit
 zig-out/      generated
 ```
 
@@ -470,7 +472,8 @@ chooses concurrency via `io.async`/`io.concurrent`.
 
 ### Documentation and style
 
-Follow `styleguide/ZIGSTYLE.md`; read `ZIGMIGRATE.md` before using any `std` API not
+Follow `../styleguide/ZIGSTYLE.md` (the shared sibling checkout at `../styleguide`, its own repo —
+never edit it from here); read `ZIGMIGRATE.md` before using any `std` API not
 verified against 0.17.0, and never leave a deprecation warning behind. Swift follows
 `SWIFTSTYLE.md`; SwiftLint runs `--strict` with zero violations and its rules are never
 disabled — fix the code.

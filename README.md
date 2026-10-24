@@ -21,7 +21,6 @@ the SPM's `async` API so existing callers need no changes.
   SwiftLint. All are invoked by absolute path under `/usr/local/inferise/`.
 - macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only.
 - `python3` on PATH: the `http://` tests talk to a fixture the Makefile starts and stops.
-- `styleguide/` is a separately cloned repo and is gitignored — clone it before building.
 
 ## Setup
 

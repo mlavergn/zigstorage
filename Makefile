@@ -7,6 +7,9 @@
 #
 ###############################################
 
+# Optional include to extend the makefile targets
+-include ../styleguide/Makefile.in
+
 .DEFAULT_GOAL := all
 
 # ---------------------------------------------
@@ -33,13 +36,13 @@ DOCS_PORT := 8080
 # install step touching system state.
 export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
 
-.PHONY: all validate \
+.PHONY: all \
         build build-zig build-swift release \
         linux windows targets error \
         test test-zig test-swift \
-        format format-zig format-swift lint lint-zig lint-swift \
+              \
         cli web run-demo-swift \
-        docs docs-zig docs-swift tag substyle subwiki subpull \
+        docs docs-zig docs-swift tag subwiki subpull \
         st open github clone claude help clean
 
 # ---------------------------------------------
@@ -48,10 +51,6 @@ export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
 
 # Build, format, and test.
 all: build format test
-	@echo "done"
-
-# Full pre-commit gate: format, lint, build, then test — both toolchains.
-validate: clean format lint build test
 	@echo "done"
 
 # ---------------------------------------------
@@ -132,33 +131,6 @@ test-swift: build-swift
 	swift test
 
 # ---------------------------------------------
-# Format & lint
-# ---------------------------------------------
-
-# Format both languages.
-format: format-zig format-swift
-
-# Format the Zig sources.
-format-zig:
-	zig fmt .
-
-# Format the Swift sources against the shared config.
-format-swift:
-	swiftformat --config styleguide/swiftformat.cfg $(SWIFT_SOURCES)
-
-# Lint both languages.
-lint: lint-zig lint-swift
-
-# Lint the Zig sources. Warnings are errors, and zlint only sees tracked files.
-lint-zig:
-	zlintpre
-	zlint -c styleguide
-
-# Lint the Swift sources. --strict promotes warnings to errors.
-lint-swift:
-	swiftlint lint --strict --config styleguide/swiftlint.yml $(SWIFT_SOURCES)
-
-# ---------------------------------------------
 # Demos
 # ---------------------------------------------
 
@@ -234,10 +206,6 @@ tag:
 # ---------------------------------------------
 # Submodules
 # ---------------------------------------------
-
-# Add the shared styleguide submodule.
-substyle:
-	git submodule add git@github.com:inferise/styleguide.git styleguide
 
 # Add the wiki submodule.
 subwiki:
