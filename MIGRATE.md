@@ -1,4 +1,4 @@
-# Porting from the Swift `InferiseStorage` SPM
+# Porting from the Swift `ZigStorage` SPM
 
 This package replaces the pure-Swift SPM at `../swiftstorage` (`packageVersion`
 1.0.3). The module name, the product name, and the shape of the API are
@@ -17,7 +17,7 @@ package no longer builds with `swift build` alone.
 
 |           | Old                  | New                                                             |
 | --------- | -------------------- | --------------------------------------------------------------- |
-| Targets   | one Swift target     | Swift target + `CInferiseStorage` system library                |
+| Targets   | one Swift target     | Swift target + `CZigStorage` system library                |
 | Build     | `swift build`        | `make build` — `swift build` cannot find the archive on its own |
 | Platforms | macOS 26, **iOS 26** | macOS 26 only                                                   |
 

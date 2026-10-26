@@ -2,7 +2,7 @@ import Foundation
 import os
 
 /// Diagnostics for the best-effort failures this layer otherwise swallows.
-private let jsonLog: Logger = Logger(subsystem: "com.inferise.storage", category: "StorageJSONFormat")
+private let jsonLog: Logger = Logger(subsystem: "com.marclavergne.storage", category: "StorageJSONFormat")
 
 /// The `.json` implementation of `StorageFormat`: `Codable` persistence over a node.
 ///

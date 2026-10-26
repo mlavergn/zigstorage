@@ -1,6 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
-/// Build system extensions: `Xcode` floors the macOS target, `Docs` patches autodoc.
+/// Build system extensions: `Xcode` floors the macOS target and supplies the SDK, `Docs` patches autodoc.
 const zigbuildx = @import("zigbuildx");
 
 /// The package version, read from `build.zig.zon` so nothing else declares one.
@@ -21,10 +22,9 @@ pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
 
     // The floor makes the target non-native, and Zig then searches no SDK for
-    // frameworks; `xcode` supplies the path to every module linking one.
-    // Resolvable only where `xcrun` exists.
-    var xcode = try zigbuildx.Xcode.init(b);
-    if (target.result.os.tag.isDarwin() and b.graph.host.result.os.tag == .macos) try xcode.resolve();
+    // frameworks or the libraries they depend on; `xcode` supplies both to
+    // every module linking one, and links nothing off Apple targets.
+    var xcode = try zigbuildx.Xcode.initFor(b, target);
 
     // Compile-time constants handed to the library. `version` originates in
     // build.zig.zon and is surfaced again through the C-FFI in Phase 7.
@@ -53,13 +53,16 @@ pub fn build(b: *std.Build) !void {
     // `bundle://` resolves through CoreFoundation, which exists only on Darwin.
     // Both are linked on the module, not the compile step — 0.16 moved it.
     if (target.result.os.tag != .windows) lib_mod.link_libc = true;
-    if (target.result.os.tag.isDarwin()) xcode.linkFramework(lib_mod, "CoreFoundation");
+    xcode.linkFramework(lib_mod, "CoreFoundation");
 
     const lib = b.addLibrary(.{
-        .name = "inferise_storage",
+        .name = "zigstorage_c",
         .root_module = lib_mod,
         .linkage = .static,
     });
+    // Adds the SDK's C library for iOS, tvOS, visionOS and watchOS, which Zig 0.17
+    // finds for macOS alone; every compile step for the target takes the same.
+    try xcode.configure(lib);
     b.installArtifact(lib);
 
     // -------------------------------------------------------------------------
@@ -77,10 +80,10 @@ pub fn build(b: *std.Build) !void {
         \\libdir=${{prefix}}/lib
         \\includedir={s}/include
         \\
-        \\Name: inferise_storage
+        \\Name: zigstorage_c
         \\Description: Byte storage over scheme-routed backends, with a JSON format layer
         \\Version: {s}
-        \\Libs: -L${{libdir}} -linferise_storage{s}
+        \\Libs: -L${{libdir}} -lzigstorage_c{s}
         \\Cflags: -I${{includedir}}
         \\
     , .{
@@ -90,12 +93,23 @@ pub fn build(b: *std.Build) !void {
     });
 
     const pkg_config_files = b.addWriteFiles();
-    const pkg_config_file = pkg_config_files.add("inferise_storage.pc", pkg_config);
+    const pkg_config_file = pkg_config_files.add("zigstorage_c.pc", pkg_config);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(
         pkg_config_file,
         .prefix,
-        "lib/pkgconfig/inferise_storage.pc",
+        "lib/pkgconfig/zigstorage_c.pc",
     ).step);
+
+    // -------------------------------------------------------------------------
+    // XCFramework
+    //
+    // The static library for macOS, iOS and the iOS simulator, with the header and
+    // module map, as `zig-out/CZigStorage.xcframework`. Kept off the default
+    // install: stock 0.17.0 cannot compile the library for iOS, so the step reports
+    // that and `make xcframework` runs it through `../zig17`'s patched toolchain.
+
+    const xcframework_step = b.step("xcframework", "Build CZigStorage.xcframework for macOS and iOS (needs ../zig17's 0.17.0+1)");
+    try addXcframework(b, xcframework_step, target, optimize, options);
 
     // -------------------------------------------------------------------------
     // Demo executable
@@ -113,6 +127,7 @@ pub fn build(b: *std.Build) !void {
         .name = "zigstorage-demo",
         .root_module = cli_mod,
     });
+    try xcode.configure(demo_exe);
 
     // `cli` builds and runs the walkthrough. `cli-exe` only compiles it, and exists
     // for the cross-compile checks, which cannot run what they build.
@@ -146,6 +161,7 @@ pub fn build(b: *std.Build) !void {
         .name = "zigstorage-web",
         .root_module = web_mod,
     });
+    try xcode.configure(web_exe);
 
     const install_web = b.addInstallArtifact(web_exe, .{});
     const run_web = b.addRunArtifact(web_exe);
@@ -167,7 +183,7 @@ pub fn build(b: *std.Build) !void {
     // exports and linking the library — drift fails the build rather than the
     // Swift wrapper at runtime.
     const header_c = b.addTranslateC(.{
-        .root_source_file = b.path("include/inferise_storage.h"),
+        .root_source_file = b.path("include/zigstorage.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -178,18 +194,21 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "zigstorage", .module = lib_mod },
-            .{ .name = "inferise_storage_h", .module = header_c.createModule() },
+            .{ .name = "zigstorage_h", .module = header_c.createModule() },
         },
     });
     header_mod.linkLibrary(lib);
 
     const header_tests = b.addTest(.{ .root_module = header_mod });
+    try xcode.configure(header_tests);
     const run_header_tests = b.addRunArtifact(header_tests);
 
     const lib_tests = b.addTest(.{ .root_module = lib_mod });
+    try xcode.configure(lib_tests);
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
+    try xcode.configure(cli_tests);
     const run_cli_tests = b.addRunArtifact(cli_tests);
 
     // Rooted at the barrel rather than the entry point: `web/main.zig` is a `main`
@@ -203,6 +222,7 @@ pub fn build(b: *std.Build) !void {
         },
     });
     const web_tests = b.addTest(.{ .root_module = web_test_mod });
+    try xcode.configure(web_tests);
     const run_web_tests = b.addRunArtifact(web_tests);
 
     const test_step = b.step("test", "Run all unit tests");
@@ -235,12 +255,13 @@ pub fn build(b: *std.Build) !void {
     });
     docs_mod.addOptions("build_options", options);
     if (target.result.os.tag != .windows) docs_mod.link_libc = true;
-    if (target.result.os.tag.isDarwin()) xcode.linkFramework(docs_mod, "CoreFoundation");
+    xcode.linkFramework(docs_mod, "CoreFoundation");
     const docs_lib = b.addLibrary(.{
-        .name = "inferise_storage",
+        .name = "zigstorage",
         .root_module = docs_mod,
         .linkage = .static,
     });
+    try xcode.configure(docs_lib);
 
     // Autodoc lists public declarations only; `includePrivate` patches the
     // emitted front end so the private helpers, which carry the same doc
@@ -252,4 +273,79 @@ pub fn build(b: *std.Build) !void {
     });
     const docs_step = b.step("docs", "Generate library documentation into zig-out/docs");
     docs_step.dependOn(&install_docs.step);
+}
+
+/// Declare the library's xcframework under `step`, or a failure saying why it cannot be built here.
+///
+/// One Apple Silicon slice each for macOS, iOS and the iOS simulator, every one
+/// configured through its own `zigbuildx.Xcode` handle, since a handle serves one
+/// platform.
+///
+/// - `b`: The build graph the slices and the assembly are added to.
+/// - `step`: The step that builds the xcframework and installs it into the prefix.
+/// - `target`: The build's target; a macOS one lends the macOS slice its floor.
+/// - `optimize`: The mode every slice is built in.
+/// - `options`: The build options every slice's module takes.
+fn addXcframework(b: *std.Build, step: *std.Build.Step, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options: *std.Build.Step.Options) !void {
+    if (b.graph.host.result.os.tag != .macos) {
+        step.dependOn(&b.addFail("an xcframework is assembled by xcodebuild, which only macOS has").step);
+        return;
+    }
+    // `../zig17` reports `0.17.0+1`. Stock 0.17.0 analyses `std.Io.Threaded`'s process
+    // replacement for iOS, where its null file has no descriptor (`../zig17` fix 1),
+    // and the FFI's runtime is a `Threaded`. Checked first, so a stock build never asks
+    // `xcrun` for an SDK it cannot use.
+    if (builtin.zig_version.build == null) {
+        step.dependOn(&b.addFail("stock Zig 0.17.0 cannot compile the library for iOS (../zig17 fix 1); run `make xcframework`, which builds with ../zig17's 0.17.0+1").step);
+        return;
+    }
+
+    const queries = [_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = if (target.result.os.tag == .macos) target.query.os_version_min else null },
+        .{ .cpu_arch = .aarch64, .os_tag = .ios },
+        .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .simulator },
+    };
+    // SAFETY: every element is set by the loop below, which returns before reading on any failure.
+    var libraries: [queries.len]*std.Build.Step.Compile = undefined;
+    for (queries, &libraries) |query, *library| {
+        const slice = b.resolveTargetQuery(query);
+        // Probed rather than left to `initFor`, which fails the whole configure, every
+        // other step included, when Xcode lacks a platform.
+        const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &slice.result) orelse {
+            // Nothing tracks xcrun's answer, so installing the platform must reconfigure.
+            b.graph.poisonCache();
+            step.dependOn(&b.addFail(b.fmt("xcrun found no SDK for {s}; install that platform in Xcode", .{try slice.result.zigTriple(b.allocator)})).step);
+            return;
+        };
+        b.allocator.free(sdk);
+
+        var xcode = try zigbuildx.Xcode.initFor(b, slice);
+        const module = b.createModule(.{
+            .root_source_file = b.path("src/module.zig"),
+            .target = slice,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        module.addOptions("build_options", options);
+        xcode.linkFramework(module, "CoreFoundation");
+        library.* = b.addLibrary(.{
+            .name = "zigstorage_c",
+            .root_module = module,
+            .linkage = .static,
+        });
+        try xcode.configure(library.*);
+    }
+
+    // `include/` is the header and the module map, so the bundle imports as
+    // `CZigStorage` exactly as the `systemLibrary` target does.
+    const bundle = try zigbuildx.Xcode.addXcframework(b, .{
+        .name = "CZigStorage",
+        .libraries = &libraries,
+        .headers = b.path("include"),
+    }) orelse unreachable; // null only off a macOS host, refused above
+    step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = bundle,
+        .install_dir = .prefix,
+        .install_subdir = "CZigStorage.xcframework",
+    }).step);
 }

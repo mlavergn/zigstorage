@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// Every failure the storage API can surface, as a closed, typed set.
@@ -59,21 +59,21 @@ public enum StorageError: Error, Sendable, Equatable {
     ///
     /// - Parameter code: The code the C boundary reported.
     /// - Returns: The matching typed error.
-    static func from(_ code: inferise_storage_error) -> Self {
+    static func from(_ code: zigstorage_error) -> Self {
         switch code {
-        case INFERISE_STORAGE_NOT_FOUND: .notFound
-        case INFERISE_STORAGE_ALREADY_EXISTS: .alreadyExists
-        case INFERISE_STORAGE_INVALID_URL: .invalidURL
-        case INFERISE_STORAGE_PERMISSION: .permission
-        case INFERISE_STORAGE_DIRECTORY_NOT_EMPTY: .directoryNotEmpty
-        case INFERISE_STORAGE_NOT_A_DIRECTORY: .notADirectory
-        case INFERISE_STORAGE_UNSUPPORTED: .unsupported
-        case INFERISE_STORAGE_TRANSIENT: .transient
-        case INFERISE_STORAGE_PERMANENT: .permanent
-        case INFERISE_STORAGE_CANCELLED: .cancelled
-        case INFERISE_STORAGE_OUT_OF_MEMORY: .outOfMemory
-        case INFERISE_STORAGE_NOT_DURABLE: .notDurable
-        case INFERISE_STORAGE_BUSY: .busy
+        case ZIGSTORAGE_NOT_FOUND: .notFound
+        case ZIGSTORAGE_ALREADY_EXISTS: .alreadyExists
+        case ZIGSTORAGE_INVALID_URL: .invalidURL
+        case ZIGSTORAGE_PERMISSION: .permission
+        case ZIGSTORAGE_DIRECTORY_NOT_EMPTY: .directoryNotEmpty
+        case ZIGSTORAGE_NOT_A_DIRECTORY: .notADirectory
+        case ZIGSTORAGE_UNSUPPORTED: .unsupported
+        case ZIGSTORAGE_TRANSIENT: .transient
+        case ZIGSTORAGE_PERMANENT: .permanent
+        case ZIGSTORAGE_CANCELLED: .cancelled
+        case ZIGSTORAGE_OUT_OF_MEMORY: .outOfMemory
+        case ZIGSTORAGE_NOT_DURABLE: .notDurable
+        case ZIGSTORAGE_BUSY: .busy
         default: .invalidState
         }
     }

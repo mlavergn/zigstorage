@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// Carries a stream's continuation, and the node it reads, across the C boundary.
@@ -40,7 +40,7 @@ final class StorageStreamBox: @unchecked Sendable {
 }
 
 /// Delivers one chunk from the core.
-private let storageStreamChunk: inferise_storage_chunk = { context, bytes, length in
+private let storageStreamChunk: zigstorage_chunk = { context, bytes, length in
     guard let context, let bytes, length > 0 else { return }
     let box: StorageStreamBox = Unmanaged<StorageStreamBox>.fromOpaque(context).takeUnretainedValue()
     // Once a yield reports the consumer gone, later chunks are dropped before the
@@ -54,11 +54,11 @@ private let storageStreamChunk: inferise_storage_chunk = { context, bytes, lengt
 }
 
 /// Ends the stream when the transfer completes.
-private let storageStreamCompletion: inferise_storage_completion = { context, result in
+private let storageStreamCompletion: zigstorage_completion = { context, result in
     guard let context else { return }
     let box: StorageStreamBox = Unmanaged<StorageStreamBox>.fromOpaque(context).takeRetainedValue()
-    guard let result, result.pointee.code == INFERISE_STORAGE_OK else {
-        let code: inferise_storage_error = result?.pointee.code ?? INFERISE_STORAGE_INVALID_STATE
+    guard let result, result.pointee.code == ZIGSTORAGE_OK else {
+        let code: zigstorage_error = result?.pointee.code ?? ZIGSTORAGE_INVALID_STATE
         box.continuation.finish(throwing: StorageError.from(code))
         return
     }
@@ -104,14 +104,14 @@ enum StorageStreamService {
             let box: StorageStreamBox = StorageStreamBox(continuation: continuation, node: node)
             let pointer: UnsafeMutableRawPointer = Unmanaged.passRetained(box).toOpaque()
 
-            let code: inferise_storage_error = options.withCOptions { optionsPointer in
+            let code: zigstorage_error = options.withCOptions { optionsPointer in
                 let isBounded: Bool = length < Int64.max
-                var request: inferise_storage_read_request = inferise_storage_read_request(offset: UInt64(max(0, offset)), length: isBounded ? UInt64(max(0, length)) : 0, has_length: isBounded, options: optionsPointer)
+                var request: zigstorage_read_request = zigstorage_read_request(offset: UInt64(max(0, offset)), length: isBounded ? UInt64(max(0, length)) : 0, has_length: isBounded, options: optionsPointer)
                 return withUnsafePointer(to: &request) {
-                    inferise_storage_stream(node.handle, $0, storageStreamChunk, pointer, storageStreamCompletion)
+                    zigstorage_stream(node.handle, $0, storageStreamChunk, pointer, storageStreamCompletion)
                 }
             }
-            guard code != INFERISE_STORAGE_OK else { return }
+            guard code != ZIGSTORAGE_OK else { return }
 
             // Nothing was submitted, so no callback is coming — reclaim the box.
             Unmanaged<StorageStreamBox>.fromOpaque(pointer).release()

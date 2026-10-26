@@ -4,7 +4,7 @@
 
 ## Overview
 
-Zig Storage is a Zig 0.17.0 port of the Swift `InferiseStorage` SPM. **A `Node` is the
+Zig Storage is a Zig 0.17.0 port of the Swift `ZigStorage` SPM. **A `Node` is the
 whole API**: a URL you operate on directly. Every operation is a method on it, the scheme
 in the URL selects the backend, and a caller never dispatches by hand. Five backends sit
 behind that one interface — an in-memory store, the real filesystem, the local application
@@ -18,14 +18,14 @@ the SPM's `async` API so existing callers need no changes.
 ## Requirements
 
 - Zig 0.17.0, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
-  SwiftLint. All are invoked by absolute path under `/usr/local/inferise/`.
+  SwiftLint. All are invoked by absolute path under `/usr/local/marclavergne/`.
 - macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only.
 - `python3` on PATH: the `http://` tests talk to a fixture the Makefile starts and stops.
 
 ## Setup
 
 ```sh
-git clone git@github.com:inferise/zigstorage.git
+git clone git@github.com:mlavergn/zigstorage.git
 cd zigstorage
 make build
 ```
@@ -42,7 +42,19 @@ make linux       # cross-compile check
 make windows     # cross-compile check
 make cli         # build and run the command-line walkthrough
 make web         # serve the web demo on a random loopback port
+make xcframework # zig-out/CZigStorage.xcframework, for macOS and iOS (needs ../zig17)
 ```
+
+`make xcframework` packages the static library for Apple Silicon macOS, iOS and the
+iOS simulator, with the C header and module map, as `zig-out/CZigStorage.xcframework`.
+A Swift package or Xcode project can use it as `.binaryTarget(name: "CZigStorage", ...)`
+and import `CZigStorage` exactly as the in-tree `systemLibrary` target does. The consumer
+links CoreFoundation itself, which any Foundation app already does. Stock Zig 0.17.0
+cannot compile the library for iOS, so the target builds with the patched `0.17.0+1`
+toolchain from `../zig17` (`make xcframework ZIG17=/path/to/zig` to point elsewhere);
+`zig build xcframework` on a stock toolchain fails saying so. The slices are arm64 only,
+so an Xcode build for "Any iOS Simulator Device" needs `ARCHS=arm64`. The bundle is built
+under `zig-out/` like everything else; nothing publishes it.
 
 `make web` exercises the library by hand over HTTP — create, read, update, delete and
 list byte assets, plus a JSON store where each top-level key belongs to a different
@@ -83,7 +95,7 @@ walkthrough reads `TMPDIR`, and `make docs` reads `DOCS_PORT`.
   a compressed transfer, so a hostile server can make a small response expand into a
   very large allocation. Use `streamTo` into a bounded writer when the server is not
   trusted; a cap is planned (see CLAUDE.md, "Not yet implemented").
-- **Diagnostics** — `inferise_storage_set_log_level` and `inferise_storage_set_log_callback`
+- **Diagnostics** — `zigstorage_set_log_level` and `zigstorage_set_log_callback`
   redirect the scoped logger, which otherwise writes to stderr.
 
 ## Usage
@@ -159,7 +171,7 @@ Three stacked layers, each consuming the one below it:
 | --- | --- |
 | `src/` | The Zig library — async, cancelable, `std.Io`-driven. macOS, Linux, Windows. |
 | `include/` | A hand-written C-FFI header and module map — opaque handles, `int` error codes. |
-| `Sources/InferiseStorage/` | A Swift wrapper over the FFI restoring `async` / `AsyncThrowingStream`. macOS only. |
+| `Sources/ZigStorage/` | A Swift wrapper over the FFI restoring `async` / `AsyncThrowingStream`. macOS only. |
 
 Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isOpen`,
 `write`, `append`, `truncate`, `save`, `enumerate`, `fetchAttributes`, `remove`, `moveTo`,

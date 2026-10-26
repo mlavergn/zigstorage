@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// What one C operation reported back.
@@ -35,7 +35,7 @@ final class StorageCompletionBox: @unchecked Sendable {
 ///
 /// Copies any delivered bytes into `Data` and releases the library's buffer before
 /// resuming, so ownership never escapes this function.
-private let storageCompletion: inferise_storage_completion = { context, result in
+private let storageCompletion: zigstorage_completion = { context, result in
     guard let context else { return }
     let box: StorageCompletionBox = Unmanaged<StorageCompletionBox>.fromOpaque(context).takeRetainedValue()
     guard let result else {
@@ -43,8 +43,8 @@ private let storageCompletion: inferise_storage_completion = { context, result i
         return
     }
 
-    let payload: inferise_storage_result = result.pointee
-    guard payload.code == INFERISE_STORAGE_OK else {
+    let payload: zigstorage_result = result.pointee
+    guard payload.code == ZIGSTORAGE_OK else {
         box.resume(.failure(StorageError.from(payload.code)))
         return
     }
@@ -52,10 +52,10 @@ private let storageCompletion: inferise_storage_completion = { context, result i
     var data: Data?
     if let bytes = payload.bytes, payload.length > 0 {
         data = Data(bytes: bytes, count: payload.length)
-        inferise_storage_free(bytes, payload.length)
+        zigstorage_free(bytes, payload.length)
     } else if payload.bytes != nil {
         data = Data()
-        inferise_storage_free(payload.bytes, 0)
+        zigstorage_free(payload.bytes, 0)
     }
     box.resume(.success(StorageOutcomeModel(data: data, isPresent: payload.present, value: payload.value)))
 }
@@ -74,7 +74,7 @@ enum StorageBridgeService {
     /// rather than one per operation.
     /// - Parameter operation: Submits the work and returns its status code.
     /// - Returns: The operation's outcome.
-    static func submit(_ operation: (UnsafeMutableRawPointer, inferise_storage_completion) -> inferise_storage_error) async throws(StorageError) -> StorageOutcomeModel {
+    static func submit(_ operation: (UnsafeMutableRawPointer, zigstorage_completion) -> zigstorage_error) async throws(StorageError) -> StorageOutcomeModel {
         StorageRuntimeService.activate()
 
         let outcome: Result<StorageOutcomeModel, StorageError> = await withCheckedContinuation { continuation in
@@ -82,8 +82,8 @@ enum StorageBridgeService {
                 continuation.resume(returning: result)
             }
             let pointer: UnsafeMutableRawPointer = Unmanaged.passRetained(box).toOpaque()
-            let code: inferise_storage_error = operation(pointer, storageCompletion)
-            guard code != INFERISE_STORAGE_OK else { return }
+            let code: zigstorage_error = operation(pointer, storageCompletion)
+            guard code != ZIGSTORAGE_OK else { return }
 
             // Nothing was submitted, so no callback is coming — reclaim the box
             // and fail here rather than leaking the continuation.

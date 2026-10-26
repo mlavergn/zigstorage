@@ -32,12 +32,16 @@ HTTP_FIXTURE_ENV := ZIGSTORAGE_HTTP_FIXTURE_PORT
 # Port the local documentation server binds to.
 DOCS_PORT := 8080
 
+# The patched toolchain `make xcframework` builds with: stock 0.17.0 cannot compile
+# the library for iOS. `../zig17` builds it into stage/zig and reports `0.17.0+1`.
+ZIG17 ?= ../zig17/stage/zig/zig
+
 # In-tree pkg-config, so `swift build` finds the static library without any
 # install step touching system state.
 export PKG_CONFIG_PATH := $(CURDIR)/zig-out/lib/pkgconfig
 
 .PHONY: all \
-        build build-zig build-swift release \
+        build build-zig build-swift release xcframework \
         linux windows targets error \
         test test-zig test-swift \
               \
@@ -72,6 +76,13 @@ build-swift: build-zig
 release:
 	zig build -Doptimize=safe
 
+# Assemble zig-out/CZigStorage.xcframework: the static library for macOS, iOS and the
+# iOS simulator (Apple Silicon each), with the header and module map. Not part of
+# `build` or `validate`, since it needs ../zig17's toolchain rather than the stock one.
+xcframework:
+	@test -x "$(ZIG17)" || { echo "❌ $(ZIG17) not found; build ../zig17 or set ZIG17"; exit 1; }
+	$(ZIG17) build xcframework -Doptimize=safe
+
 # ---------------------------------------------
 # Cross-compilation
 # ---------------------------------------------
@@ -87,7 +98,7 @@ release:
 linux:
 	zig build -Dtarget=x86_64-linux
 	zig build cli-exe web-exe test-exe -Dtarget=x86_64-linux
-	zig build cli-exe web-exe test-exe -Dtarget=arm-linux-gnueabihf
+	zig build cli-exe web-exe test-exe -Dtarget=arm-linux-musleabihf
 
 # Compile for Windows, the test binaries included.
 windows:
@@ -149,7 +160,7 @@ web:
 
 # Build and run the Swift walkthrough, mirroring the Zig one.
 run-demo-swift: build-swift
-	swift run InferiseStorageDemo
+	swift run ZigStorageDemo
 
 # ---------------------------------------------
 # Documentation
@@ -159,7 +170,7 @@ run-demo-swift: build-swift
 # sites can be served at once.
 DOCS_SWIFT_PORT ?= 8081
 # A DocC site renders under /documentation/<module>, not at the root shell.
-DOCS_SWIFT_URL := http://127.0.0.1:$(DOCS_SWIFT_PORT)/documentation/inferisestorage
+DOCS_SWIFT_URL := http://127.0.0.1:$(DOCS_SWIFT_PORT)/documentation/zigstorage
 
 # The Zig docs, kept as the bare target name for the callers that already use it.
 docs: docs-zig
@@ -185,7 +196,7 @@ docs-zig:
 # static library through pkg-config.
 docs-swift: build-zig
 	xcrun swift package --allow-writing-to-directory docs-swift generate-documentation \
-		--target InferiseStorage \
+		--target ZigStorage \
 		--symbol-graph-minimum-access-level internal \
 		--output-path docs-swift
 	@echo "📚 Serving $(DOCS_SWIFT_URL)  (Ctrl-C to stop)"
@@ -209,7 +220,7 @@ tag:
 
 # Add the wiki submodule.
 subwiki:
-	git submodule add git@github.com:inferise/zigstorage.wiki.git wiki
+	git submodule add git@github.com:mlavergn/zigstorage.wiki.git wiki
 
 # Init/update all submodules.
 subpull:
@@ -229,11 +240,11 @@ open:
 
 # Open the repository on GitHub.
 github:
-	open "https://github.com/inferise/zigstorage"
+	open "https://github.com/mlavergn/zigstorage"
 
 # Clone a fresh working copy.
 clone:
-	git clone https://github.com/inferise/zigstorage.git
+	git clone https://github.com/mlavergn/zigstorage.git
 
 # Start Claude Code here.
 claude:

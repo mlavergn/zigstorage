@@ -1,10 +1,10 @@
 //
 //  main.swift
-//  InferiseStorage
+//  ZigStorage
 //
 
 import Foundation
-import InferiseStorage
+import ZigStorage
 
 /// Sample document for the format-layer walkthrough.
 struct PaletteModel: Codable, Sendable {
@@ -84,7 +84,7 @@ func showEnumeration() async throws {
 /// Mirrors the Zig demo step for step, so the two layers can be compared by
 /// reading them side by side.
 func run() async throws {
-    emit("InferiseStorage \(StorageRuntimeService.version)")
+    emit("ZigStorage \(StorageRuntimeService.version)")
     emit("")
     try await showBytes()
     try await showFormat()

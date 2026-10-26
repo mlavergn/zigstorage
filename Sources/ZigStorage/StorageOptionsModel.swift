@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// Per-call configuration a service carries on behalf of its caller.
@@ -64,7 +64,7 @@ public struct StorageOptionsModel: Sendable {
     /// have to outlive this scope.
     /// - Parameter body: Runs with the prepared value, which is valid only for the call.
     /// - Returns: Whatever `body` returns.
-    func withCOptions<T>(_ body: (UnsafePointer<inferise_storage_options>?) -> T) -> T {
+    func withCOptions<T>(_ body: (UnsafePointer<zigstorage_options>?) -> T) -> T {
         guard !self.isEmpty else {
             return body(nil)
         }
@@ -72,7 +72,7 @@ public struct StorageOptionsModel: Sendable {
             Self.withOptionalCString(self.bundlePath) { bundle in
                 Self.withOptionalCString(self.fileRoot) { file in
                     // Zero is the default for both bounds anyway, so only a real one is flagged.
-                    var options: inferise_storage_options = inferise_storage_options(container_root: container, bundle_path: bundle, timeout_ms: self.timeoutMilliseconds, has_timeout_ms: self.timeoutMilliseconds > 0, file_root: file, max_body_bytes: self.maximumBodyBytes, has_max_body_bytes: self.maximumBodyBytes > 0)
+                    var options: zigstorage_options = zigstorage_options(container_root: container, bundle_path: bundle, timeout_ms: self.timeoutMilliseconds, has_timeout_ms: self.timeoutMilliseconds > 0, file_root: file, max_body_bytes: self.maximumBodyBytes, has_max_body_bytes: self.maximumBodyBytes > 0)
                     return withUnsafePointer(to: &options) { body($0) }
                 }
             }

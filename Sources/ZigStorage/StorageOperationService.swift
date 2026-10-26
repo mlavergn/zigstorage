@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// Every byte-layer operation, as one place that talks to the C boundary.
@@ -20,8 +20,8 @@ enum StorageOperationService {
     static func read(_ node: StorageNode, offset: Int64, length: Int64, options: StorageOptionsModel) async throws(StorageError) -> Data {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                var request: inferise_storage_read_request = Self.readRequest(offset: offset, length: length, options: optionsPointer)
-                return withUnsafePointer(to: &request) { inferise_storage_read(node.handle, $0, context, completion) }
+                var request: zigstorage_read_request = Self.readRequest(offset: offset, length: length, options: optionsPointer)
+                return withUnsafePointer(to: &request) { zigstorage_read(node.handle, $0, context, completion) }
             }
         }
         return outcome.data ?? Data()
@@ -35,7 +35,7 @@ enum StorageOperationService {
     ///   - options: Per-call configuration.
     static func open(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await self.submitWrite(node, data: Data(), offset: 0, length: Int64.max, contentType: node.contentType, options: options) { handle, request, context, completion in
-            inferise_storage_open(handle, request, context, completion)
+            zigstorage_open(handle, request, context, completion)
         }
     }
 
@@ -46,7 +46,7 @@ enum StorageOperationService {
     /// - Parameters:
     ///   - node: The asset whose session is ended.
     static func close(_ node: StorageNode) {
-        _ = inferise_storage_close(node.handle)
+        _ = zigstorage_close(node.handle)
     }
 
     /// Reports whether a replacement is staged and awaiting a commit.
@@ -57,7 +57,7 @@ enum StorageOperationService {
     ///   - node: The asset to test.
     /// - Returns: Whether a session is open on the node.
     static func isOpen(_ node: StorageNode) -> Bool {
-        inferise_storage_is_open(node.handle)
+        zigstorage_is_open(node.handle)
     }
 
     /// Overwrites up to `length` bytes at `offset` in an asset that must already exist.
@@ -72,7 +72,7 @@ enum StorageOperationService {
     ///   - options: Per-call configuration.
     static func write(_ node: StorageNode, data: Data, offset: Int64, length: Int64, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await self.submitWrite(node, data: data, offset: offset, length: length, contentType: nil, options: options) { handle, request, context, completion in
-            inferise_storage_write(handle, request, context, completion)
+            zigstorage_write(handle, request, context, completion)
         }
     }
 
@@ -86,7 +86,7 @@ enum StorageOperationService {
     ///   - options: Per-call configuration.
     static func append(_ node: StorageNode, data: Data, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await self.submitWrite(node, data: data, offset: 0, length: Int64.max, contentType: nil, options: options) { handle, request, context, completion in
-            inferise_storage_append(handle, request, context, completion)
+            zigstorage_append(handle, request, context, completion)
         }
     }
 
@@ -101,7 +101,7 @@ enum StorageOperationService {
     static func truncate(_ node: StorageNode, length: Int64, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_truncate(node.handle, UInt64(max(0, length)), optionsPointer, context, completion)
+                zigstorage_truncate(node.handle, UInt64(max(0, length)), optionsPointer, context, completion)
             }
         }
     }
@@ -116,7 +116,7 @@ enum StorageOperationService {
     static func remove(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_remove(node.handle, optionsPointer, context, completion)
+                zigstorage_remove(node.handle, optionsPointer, context, completion)
             }
         }
     }
@@ -135,7 +135,7 @@ enum StorageOperationService {
     static func move(_ node: StorageNode, destination: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> StorageNode {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_move(node.handle, destination.handle, optionsPointer, context, completion)
+                zigstorage_move(node.handle, destination.handle, optionsPointer, context, completion)
             }
         }
         return try Self.landedNode(outcome)
@@ -151,7 +151,7 @@ enum StorageOperationService {
     static func resolve(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> StorageNode {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_resolve(node.handle, optionsPointer, context, completion)
+                zigstorage_resolve(node.handle, optionsPointer, context, completion)
             }
         }
         return try Self.landedNode(outcome)
@@ -180,11 +180,11 @@ enum StorageOperationService {
     ///   - options: Per-call configuration.
     /// - Returns: A handle that closes its descriptor when released.
     static func openFile(_ node: StorageNode, mode: StorageOpenMode, create: Bool, truncate: Bool, options: StorageOptionsModel) throws(StorageError) -> FileHandle {
-        var descriptor: inferise_storage_file = -1
-        let opened: inferise_storage_error = options.withCOptions { optionsPointer in
-            inferise_storage_open_file(node.handle, mode.cValue, create, truncate, optionsPointer, &descriptor)
+        var descriptor: zigstorage_file = -1
+        let opened: zigstorage_error = options.withCOptions { optionsPointer in
+            zigstorage_open_file(node.handle, mode.cValue, create, truncate, optionsPointer, &descriptor)
         }
-        guard opened == INFERISE_STORAGE_OK else { throw StorageError.from(opened) }
+        guard opened == ZIGSTORAGE_OK else { throw StorageError.from(opened) }
         return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
@@ -199,7 +199,7 @@ enum StorageOperationService {
     static func save(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_save(node.handle, optionsPointer, context, completion)
+                zigstorage_save(node.handle, optionsPointer, context, completion)
             }
         }
     }
@@ -215,7 +215,7 @@ enum StorageOperationService {
     static func exists(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Bool {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_exists(node.handle, optionsPointer, context, completion)
+                zigstorage_exists(node.handle, optionsPointer, context, completion)
             }
         }
         return outcome.isPresent
@@ -232,7 +232,7 @@ enum StorageOperationService {
     static func availableSpace(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> UInt64? {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_available_space(node.handle, optionsPointer, context, completion)
+                zigstorage_available_space(node.handle, optionsPointer, context, completion)
             }
         }
         return outcome.isPresent ? outcome.value : nil
@@ -250,7 +250,7 @@ enum StorageOperationService {
     static func isEmpty(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Bool {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_is_empty(node.handle, optionsPointer, context, completion)
+                zigstorage_is_empty(node.handle, optionsPointer, context, completion)
             }
         }
         node.reloadAttributes()
@@ -268,7 +268,7 @@ enum StorageOperationService {
     static func createDirectory(_ node: StorageNode, mode: UInt32?, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_create_directory(node.handle, mode ?? 0, mode != nil, optionsPointer, context, completion)
+                zigstorage_create_directory(node.handle, mode ?? 0, mode != nil, optionsPointer, context, completion)
             }
         }
     }
@@ -283,7 +283,7 @@ enum StorageOperationService {
     static func removeTree(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_remove_tree(node.handle, optionsPointer, context, completion)
+                zigstorage_remove_tree(node.handle, optionsPointer, context, completion)
             }
         }
     }
@@ -299,7 +299,7 @@ enum StorageOperationService {
     static func setPermissions(_ node: StorageNode, mode: UInt32, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_set_permissions(node.handle, mode, optionsPointer, context, completion)
+                zigstorage_set_permissions(node.handle, mode, optionsPointer, context, completion)
             }
         }
     }
@@ -315,7 +315,7 @@ enum StorageOperationService {
     static func jsonLoad(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> Data? {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_json_load(node.handle, optionsPointer, context, completion)
+                zigstorage_json_load(node.handle, optionsPointer, context, completion)
             }
         }
         return outcome.data
@@ -334,7 +334,7 @@ enum StorageOperationService {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 data.withUnsafeBytes { raw in
-                    inferise_storage_json_save(node.handle, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
+                    zigstorage_json_save(node.handle, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
                 }
             }
         }
@@ -352,7 +352,7 @@ enum StorageOperationService {
     static func jsonGetKey(_ node: StorageNode, key: String, options: StorageOptionsModel) async throws(StorageError) -> Data? {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_json_get_key(node.handle, key, optionsPointer, context, completion)
+                zigstorage_json_get_key(node.handle, key, optionsPointer, context, completion)
             }
         }
         return outcome.data
@@ -372,7 +372,7 @@ enum StorageOperationService {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 data.withUnsafeBytes { raw in
-                    inferise_storage_json_set_key(node.handle, key, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
+                    zigstorage_json_set_key(node.handle, key, raw.bindMemory(to: UInt8.self).baseAddress, data.count, optionsPointer, context, completion)
                 }
             }
         }
@@ -390,7 +390,7 @@ enum StorageOperationService {
     static func fetchAttributes(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) {
         _ = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_fetch_attributes(node.handle, optionsPointer, context, completion)
+                zigstorage_fetch_attributes(node.handle, optionsPointer, context, completion)
             }
         }
         node.reloadAttributes()
@@ -405,9 +405,9 @@ enum StorageOperationService {
     ///   - length: How many bytes to read; `Int64.max` means to the end.
     ///   - options: Prepared C options pointer, or nil.
     /// - Returns: The prepared C request.
-    private static func readRequest(offset: Int64, length: Int64, options: UnsafePointer<inferise_storage_options>?) -> inferise_storage_read_request {
+    private static func readRequest(offset: Int64, length: Int64, options: UnsafePointer<zigstorage_options>?) -> zigstorage_read_request {
         let isBounded: Bool = length < Int64.max
-        return inferise_storage_read_request(offset: UInt64(max(0, offset)), length: isBounded ? UInt64(max(0, length)) : 0, has_length: isBounded, options: options)
+        return zigstorage_read_request(offset: UInt64(max(0, offset)), length: isBounded ? UInt64(max(0, length)) : 0, has_length: isBounded, options: options)
     }
 
     /// Marshals and submits one of the three write-shaped operations.
@@ -423,13 +423,13 @@ enum StorageOperationService {
     ///   - options: Per-call configuration.
     ///   - call: The C entry point this operation submits through.
     /// - Returns: The operation's outcome.
-    private static func submitWrite(_ node: StorageNode, data: Data, offset: Int64, length: Int64, contentType: String?, options: StorageOptionsModel, _ call: @escaping (OpaquePointer?, UnsafePointer<inferise_storage_write_request>?, UnsafeMutableRawPointer?, inferise_storage_completion?) -> inferise_storage_error) async throws(StorageError) -> StorageOutcomeModel {
+    private static func submitWrite(_ node: StorageNode, data: Data, offset: Int64, length: Int64, contentType: String?, options: StorageOptionsModel, _ call: @escaping (OpaquePointer?, UnsafePointer<zigstorage_write_request>?, UnsafeMutableRawPointer?, zigstorage_completion?) -> zigstorage_error) async throws(StorageError) -> StorageOutcomeModel {
         try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
                 Self.withOptionalCString(contentType) { typePointer in
                     data.withUnsafeBytes { buffer in
                         let isCapped: Bool = length < Int64.max
-                        var request: inferise_storage_write_request = inferise_storage_write_request(bytes: buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), length: buffer.count, offset: UInt64(max(0, offset)), limit: isCapped ? UInt64(max(0, length)) : 0, has_limit: isCapped, content_type: typePointer, options: optionsPointer)
+                        var request: zigstorage_write_request = zigstorage_write_request(bytes: buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), length: buffer.count, offset: UInt64(max(0, offset)), limit: isCapped ? UInt64(max(0, length)) : 0, has_limit: isCapped, content_type: typePointer, options: optionsPointer)
                         return withUnsafePointer(to: &request) { call(node.handle, $0, context, completion) }
                     }
                 }

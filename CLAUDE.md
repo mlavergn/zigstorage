@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Zig Storage is a Zig 0.17.0 port of the Swift `InferiseStorage` SPM: byte storage over
+Zig Storage is a Zig 0.17.0 port of the Swift `ZigStorage` SPM: byte storage over
 scheme-routed backends (`memory`, `file`, `container`, `bundle`, `http`/`https`) behind
 one interface, with a JSON format layer on top. Three stacked layers — the Zig library,
 a C-FFI, and a Swift wrapper restoring the SPM's `async` API.
@@ -13,7 +13,7 @@ Targets macOS (Apple Silicon), Linux and Windows; the Swift wrapper and `bundle:
 macOS-only. Swift 6.x for the wrapper.
 
 - **`../swiftstorage` is the behavioural spec.** Read its `CLAUDE.md` and the relevant
-  `Sources/InferiseStorage/*.swift` before changing semantics — error mapping and edge
+  `Sources/ZigStorage/*.swift` before changing semantics — error mapping and edge
   cases come from there. Never modify it.
 - **The Swift wrapper, not the Zig API, restores the Swift-facing shape.** Never contort
   the Zig layer to suit the boundary.
@@ -30,6 +30,7 @@ make linux / make windows  # cross-compile checks, tests included; linux adds 32
 make cli                   # build and run the command-line walkthrough
 make web                   # build and serve the web demo (WEB_PORT=9000 to pin the port)
 make docs                  # generated docs on DOCS_PORT (8080 by default)
+make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig17's toolchain
 ```
 
 - Run `make validate` before considering a change done.
@@ -64,6 +65,25 @@ make docs                  # generated docs on DOCS_PORT (8080 by default)
 - **The pkg-config file locates the library through `${pcfiledir}`.** The install prefix
   exists only once a step runs, so `build.zig` cannot write it; the include directory is
   the absolute source root, resolved when `build.zig` runs.
+- **Every compile step goes through `zigbuildx.Xcode`**: one `initFor(b, target)` handle,
+  `linkFramework` for CoreFoundation (it adds the SDK paths a floored, non-native target
+  loses, and does nothing off Apple), and `configure` on each library, executable and
+  test, which gives iOS, tvOS, visionOS and watchOS the SDK's C library. Those platforms
+  are not supported targets: on stock 0.17.0 the library cannot compile for them, since
+  every `std.Io.Threaded` user trips `../zig17` fix 1. With `../zig17`'s `0.17.0+1`
+  toolchain, `-Dtarget=aarch64-ios` and `aarch64-ios-simulator` build everything.
+- **`zig build xcframework` assembles `zig-out/CZigStorage.xcframework`** through
+  `Xcode.addXcframework`: arm64 slices for macOS (at the build's macOS floor), iOS and
+  the iOS simulator, each its own module and `initFor` handle, with `include/` as the
+  headers, so it imports as `CZigStorage` like the `systemLibrary` target. It is off the
+  default install and out of `validate`. The step reports a failure rather than declaring
+  slices off a macOS host, on a stock toolchain (`builtin.zig_version.build == null`;
+  `../zig17` reports `0.17.0+1`), and when `xcrun` has no SDK for a slice. That last one is
+  probed with `darwin.getSdk` first, since `initFor` would fail the whole configure, and it
+  poisons the configure cache. A stock `make validate` therefore never runs `xcrun` for
+  iOS. `make xcframework` runs it with `ZIG17` (`../zig17/stage/zig/zig`). Checked by
+  linking it as a `.binaryTarget` for macOS (and running it), iOS and the iOS simulator.
+  It changes nothing about the Swift package here, which still links through pkg-config.
 - **`zigbuildx` is the one Zig package dependency, and it is build-only** — imported from
   `build.zig` and nowhere else, pinned by `.url` + `.hash`, never `.path`. Moving it to a
   newer version is `zig fetch --save` and nothing else.
@@ -134,7 +154,7 @@ zig-out/      generated
   paths. `memory://` stores nothing for a directory: `createDirectory` only checks no
   asset is in the chain, the mode is accepted and ignored, and `list` is `NotFound` until
   something is stored beneath. `bundle://` and `http://` report `Unsupported`. In C,
-  `list` opens with `inferise_storage_list_open` and reads back through the
+  `list` opens with `zigstorage_list_open` and reads back through the
   `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
   as `mode` plus `has_mode`.
 - **`Home` is the one home-directory rule** (`HOME`, else `USERPROFILE` on Windows; an
@@ -151,9 +171,9 @@ zig-out/      generated
   follows every link and returns a node in the same scheme and confinement; a
   `container://` link leading out is `InvalidUrl`. Both are `file://`/`container://` only;
   the other schemes report `Unsupported` (`Conformance.runFileUnsupported`). In C they are
-  `inferise_storage_node_create_path`, `inferise_storage_open_file` (synchronous;
-  `inferise_storage_file` is an `int` on POSIX and a `HANDLE` on Windows) and
-  `inferise_storage_resolve` (the address as text, like `move`); in Swift
+  `zigstorage_node_create_path`, `zigstorage_open_file` (synchronous;
+  `zigstorage_file` is an `int` on POSIX and a `HANDLE` on Windows) and
+  `zigstorage_resolve` (the address as text, like `move`); in Swift
   `StorageNode(path:)`, `openFile(mode:create:truncate:)` → `FileHandle`, and `resolved()`.
 - **`remove` unlinks a link as the entry it is**, examining the leaf without following
   it, so a dangling link — which a following stat calls absent — and a link to a
@@ -185,7 +205,7 @@ zig-out/      generated
   up to the nearest existing ancestor only while the path is missing — an unreachable one
   is `Permission`), null everywhere else, for unknown — but only once the address
   resolves, so an escaping one is `InvalidUrl` on every platform. In C it is
-  `inferise_storage_available_space`, answering in `Result.value` with `present` saying
+  `zigstorage_available_space`, answering in `Result.value` with `present` saying
   whether it is known; in Swift `availableSpace() -> UInt64?`.
 - **`moveTo` follows `mv`** — an existing directory takes the asset inside it, anything
   else is a rename onto the destination — so it answers with a *new* node at wherever the
@@ -358,10 +378,10 @@ chooses concurrency via `io.async`/`io.concurrent`.
   captured at `init`. `Runtime.allocator`, `Runtime.io` and `Runtime.threaded` are
   process-wide and take no receiver.
 - **The runtime is taken by a call, not merely read.** `acquireRuntime`/`releaseRuntime`
-  bracket every entry point; `inferise_storage_deinit` clears the pointer then drains.
+  bracket every entry point; `zigstorage_deinit` clears the pointer then drains.
   Called from inside a completion or chunk callback it would wait for its own
   operation, so a thread-local `in_callback` makes it refuse (a warning and a no-op)
-  instead. `inferise_storage_memory_reset` before the first init has no `Io` to lock
+  instead. `zigstorage_memory_reset` before the first init has no `Io` to lock
   through and nothing to discard, so it returns. Swift's `activate()` reports whether
   the core started, and a node made without one throws `.invalidState`.
 - **The FFI hands nodes the real process environment through a hand-declared libc block**
@@ -370,7 +390,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
   sees. **This makes libc a dependency on every POSIX target**, linked in `build.zig`.
 - **A call's `Options` describe that call in full.** `applyOptions` writes every field onto
   **the node's own backend** before each call, and a null field — or a null struct — takes
-  the runtime default from `inferise_storage_init`, so one call's override never carries
+  the runtime default from `zigstorage_init`, so one call's override never carries
   into the next (`StorageContainerService(applicationSupport:)` writing, then
   `node.read()` reading the real container, is the case this is for). `timeout_ms` counts
   only with `has_timeout_ms` set, because zero means "no bound" and a struct carrying
@@ -378,7 +398,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
   `has_max_body_bytes` for the same reason. `file_root` confines `file://`.
   A session survives later calls changing them, having fixed its destination at `open`.
   Node creation applies the defaults the same way, copying: a handle outlives
-  `inferise_storage_deinit`, which frees the runtime's own.
+  `zigstorage_deinit`, which frees the runtime's own.
 - **An earlier call on the same node may still be resolving through the value being
   replaced**, so the `file://` and `container://` roots and `bundle://`'s path sit behind
   a small `std.Io.Mutex`, readers take their own copy under it, and an unchanged value is
@@ -387,23 +407,23 @@ chooses concurrency via `io.async`/`io.concurrent`.
   Zig enum holding a value it does not name is undefined behaviour. `LogLevel` is
   `enum(c_int)` to match the header's width, which `header_test.zig` now compares.
 - **A `CallContext` carries no inline buffer**: the chunk sink's 64 KiB is allocated only
-  by `inferise_storage_stream` (`bufferChunks`), since an inline one pushed every call
+  by `zigstorage_stream` (`bufferChunks`), since an inline one pushed every call
   past the allocator's largest size class into an `mmap`/`munmap` pair.
 - **A node's attribute strings are swapped under `Node.attributes_lock`**, since
   overlapping operations each repopulate them — two replacements once freed one value
   twice. An unchanged value keeps its string, so a borrow survives a refetch; the library
   itself copies (`contentTypeCopy`) wherever it holds one across I/O.
-- **`inferise_storage_move` is the only entry point taking two handles**; both must stay
+- **`zigstorage_move` is the only entry point taking two handles**; both must stay
   valid until completion, one `Options` governs both, and the landing address comes back
   as text in `Result.bytes`.
 - **Identity and address components cross the boundary; Swift rebuilds none of them** —
   comparing a Foundation `URL` would drift from the core the moment canonicalisation
   changed. Each accessor returns a pointer borrowed until the node is freed; the port
-  and query come back through `inferise_storage_node_port`/`_query` too.
+  and query come back through `zigstorage_node_port`/`_query` too.
 - **A Swift service carries its `options` to every operation**, and every operation lives
   once in a `StorageServiceProtocol` extension over the `options` requirement — the five
   services are a scheme, an `options` and an initialiser each, since their bodies were
-  identical. `list()` runs on the core's pool through `inferise_storage_list`, which
+  identical. `list()` runs on the core's pool through `zigstorage_list`, which
   answers with newline-separated addresses (none can hold a newline), so it never
   blocks the cooperative pool; `openFile` stays synchronous, one open. `StorageNode`'s own
   methods carry none, so they run under the defaults, and a node a service hands back is
@@ -416,7 +436,7 @@ chooses concurrency via `io.async`/`io.concurrent`.
   which add no operation, only a Zig shape — their C and Swift equivalents are the ranged
   read and the session already exported. **`Progress` (`Node.progress`) is not yet
   exported** (see "Not yet implemented"); it is meant to be, not an exception.
-- `include/inferise_storage.h` is hand-written and kept honest by `src/header_test.zig`,
+- `include/zigstorage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
   together.**
 - `src/module.zig` has a `comptime { _ = ffi; }` block. **Do not remove it** — without it
@@ -558,9 +578,9 @@ disabled — fix the code.
 ## Not yet implemented
 
 - **`removeTemps` across C and Swift.** Zig-only so far; it needs an
-  `inferise_storage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
+  `zigstorage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
 - **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two
-  `uint64_t` counters in `inferise_storage_options`, applied by `applyOverrides` like
+  `uint64_t` counters in `zigstorage_options`, applied by `applyOverrides` like
   `timeout_ms`, and Foundation's `Progress` on the Swift side. Header, `header_test.zig`
   and the wrapper move together.
 - **A cross-device *directory* move** reports `Unsupported`. `removeTree` now exists, but
@@ -573,4 +593,5 @@ disabled — fix the code.
 - Compare-and-swap, an S3 backend, and every serialization
   format except JSON — deferred in the Swift package and deferred here.
 - **Nothing is installed or distributed.** No committed `.a`, no `.binaryTarget`; every
-  artifact stays under the build directory. Revisit when an external consumer exists.
+  artifact stays under the build directory, `CZigStorage.xcframework` included — it is
+  built for a consumer to take, not published. Revisit when an external consumer exists.

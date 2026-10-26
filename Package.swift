@@ -3,10 +3,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "InferiseStorage",
+    name: "ZigStorage",
     platforms: [.macOS(.v26)],
     products: [
-        .library(name: "InferiseStorage", targets: ["InferiseStorage"]),
+        .library(name: "ZigStorage", targets: ["ZigStorage"]),
     ],
     dependencies: [
         // Dev-only command plugin for `make docs-swift` (DocC). No target links it,
@@ -17,10 +17,10 @@ let package = Package(
         // The hand-written C header and module map. `pkgConfig` resolves the
         // static library through the descriptor `zig build` writes into
         // zig-out/lib/pkgconfig; the Makefile points PKG_CONFIG_PATH at it.
-        .systemLibrary(name: "CInferiseStorage", path: "include", pkgConfig: "inferise_storage"),
-        .target(name: "InferiseStorage", dependencies: ["CInferiseStorage"]),
-        .executableTarget(name: "InferiseStorageDemo", dependencies: ["InferiseStorage"]),
-        .testTarget(name: "InferiseStorageTests", dependencies: ["InferiseStorage"]),
+        .systemLibrary(name: "CZigStorage", path: "include", pkgConfig: "zigstorage_c"),
+        .target(name: "ZigStorage", dependencies: ["CZigStorage"]),
+        .executableTarget(name: "ZigStorageDemo", dependencies: ["ZigStorage"]),
+        .testTarget(name: "ZigStorageTests", dependencies: ["ZigStorage"]),
     ],
     swiftLanguageModes: [.v5]
 )

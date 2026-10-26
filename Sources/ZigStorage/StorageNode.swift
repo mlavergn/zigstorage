@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// The star of the API: a URL you operate on directly.
@@ -40,41 +40,41 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// Backend-routing scheme string — e.g. `file`, `memory`. Never empty: an
     /// address naming no routable scheme is a `file` address.
     public var scheme: String {
-        StorageTextService.text(inferise_storage_node_scheme, self.handle)
+        StorageTextService.text(zigstorage_node_scheme, self.handle)
     }
 
     /// Container within the scheme. Never empty: an address carrying no authority
     /// takes the default.
     public var host: String {
-        StorageTextService.text(inferise_storage_node_host, self.handle)
+        StorageTextService.text(zigstorage_node_host, self.handle)
     }
 
     /// The port the address named, never a scheme default; nil when it named none.
     public var port: Int? {
         var value: UInt16 = 0
-        return inferise_storage_node_port(self.handle, &value) ? Int(value) : nil
+        return zigstorage_node_port(self.handle, &value) ? Int(value) : nil
     }
 
     /// The query exactly as written, without its leading `?`; nil when there is none.
     public var query: String? {
         var length: Int = 0
-        guard let bytes = inferise_storage_node_query(self.handle, &length) else { return nil }
+        guard let bytes = zigstorage_node_query(self.handle, &length) else { return nil }
         return StorageTextService.copy(bytes, length: length)
     }
 
     /// Key within the container, decoded and without a leading slash.
     public var path: String {
-        StorageTextService.text(inferise_storage_node_path, self.handle)
+        StorageTextService.text(zigstorage_node_path, self.handle)
     }
 
     /// Whether this address denotes a directory rather than an asset.
     public var isDirectory: Bool {
-        inferise_storage_node_is_directory(self.handle)
+        zigstorage_node_is_directory(self.handle)
     }
 
     /// Content type derived from the path extension.
     public var inferredContentType: String {
-        StorageTextService.text(inferise_storage_node_inferred_content_type, self.handle)
+        StorageTextService.text(zigstorage_node_inferred_content_type, self.handle)
     }
 
     /// The address with every escape decoded, for display.
@@ -83,7 +83,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// that delimit a URL, so a decoded address can name a different asset when
     /// re-parsed. Use `url` for anything but display.
     public var absoluteString: String {
-        StorageTextService.text(inferise_storage_node_absolute_string, self.handle)
+        StorageTextService.text(zigstorage_node_absolute_string, self.handle)
     }
 
     /// The address in string form, decoded.
@@ -102,7 +102,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///
     /// - Parameter url: The URL to address.
     public convenience init(_ url: URL) throws(StorageError) {
-        try self.init { inferise_storage_node_create(url.absoluteString) }
+        try self.init { zigstorage_node_create(url.absoluteString) }
     }
 
     /// Addresses a filesystem path, activating the core if it is not already running.
@@ -113,7 +113,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     ///
     /// - Parameter path: The filesystem path, absolute or relative.
     public convenience init(path: String) throws(StorageError) {
-        try self.init { inferise_storage_node_create_path(path) }
+        try self.init { zigstorage_node_create_path(path) }
     }
 
     /// Starts the core, makes a handle, and reads its address back.
@@ -125,8 +125,8 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     private init(_ create: () -> OpaquePointer?) throws(StorageError) {
         guard StorageRuntimeService.activate() else { throw StorageError.invalidState }
         guard let handle = create() else { throw StorageError.invalidURL }
-        guard let canonical = URL(string: StorageTextService.text(inferise_storage_node_url, handle)) else {
-            inferise_storage_node_free(handle)
+        guard let canonical = URL(string: StorageTextService.text(zigstorage_node_url, handle)) else {
+            zigstorage_node_free(handle)
             throw StorageError.invalidURL
         }
         self.handle = handle
@@ -141,7 +141,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// the core keeps its allocator alive past `shutDown()` precisely so a handle
     /// outliving it can still be freed rather than stranded.
     deinit {
-        inferise_storage_node_free(handle)
+        zigstorage_node_free(handle)
     }
 
     /// Two nodes are equal when they address the same asset.
@@ -149,7 +149,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// The core answers, so two spellings of one address are equal here exactly
     /// when they are equal to every operation.
     public static func == (lhs: StorageNode, rhs: StorageNode) -> Bool {
-        inferise_storage_node_equals(lhs.handle, rhs.handle)
+        zigstorage_node_equals(lhs.handle, rhs.handle)
     }
 
     /// Hashes the identity through the core, so it agrees with `==`.
@@ -158,7 +158,7 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// disagree with the library about which addresses are the same.
     /// - Parameter into: The hasher to feed.
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(inferise_storage_node_hash(self.handle))
+        hasher.combine(zigstorage_node_hash(self.handle))
     }
 
     /// Reads up to `length` bytes from `offset` (defaults: the whole asset).
@@ -484,8 +484,8 @@ public final class StorageNode: Hashable, @unchecked Sendable, CustomStringConve
     /// The attributes live on the Zig node; this makes them visible on the Swift one
     /// after an operation that populates them.
     func reloadAttributes() {
-        var attributes: inferise_storage_attributes = inferise_storage_attributes()
-        guard inferise_storage_node_attributes(self.handle, &attributes) == INFERISE_STORAGE_OK else { return }
+        var attributes: zigstorage_attributes = zigstorage_attributes()
+        guard zigstorage_node_attributes(self.handle, &attributes) == ZIGSTORAGE_OK else { return }
 
         self.size = attributes.has_size ? Int64(bitPattern: attributes.size) : nil
         self.created = attributes.has_created ? Date(timeIntervalSince1970: TimeInterval(attributes.created)) : nil

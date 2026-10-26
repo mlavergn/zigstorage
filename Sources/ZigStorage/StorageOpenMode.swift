@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// What `StorageNode.openFile(mode:create:truncate:)` opens a file for.
@@ -12,14 +12,14 @@ public enum StorageOpenMode: Sendable, CaseIterable {
     case append
 
     /// The core's spelling of this mode.
-    var cValue: inferise_storage_open_mode {
+    var cValue: zigstorage_open_mode {
         switch self {
         case .read:
-            INFERISE_STORAGE_OPEN_READ
+            ZIGSTORAGE_OPEN_READ
         case .write:
-            INFERISE_STORAGE_OPEN_WRITE
+            ZIGSTORAGE_OPEN_WRITE
         case .append:
-            INFERISE_STORAGE_OPEN_APPEND
+            ZIGSTORAGE_OPEN_APPEND
         }
     }
 }

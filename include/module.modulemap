@@ -1,5 +1,5 @@
-module CInferiseStorage {
-    header "inferise_storage.h"
-    link "inferise_storage"
+module CZigStorage {
+    header "zigstorage.h"
+    link "zigstorage_c"
     export *
 }

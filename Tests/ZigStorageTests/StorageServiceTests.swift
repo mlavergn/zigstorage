@@ -1,10 +1,10 @@
 import Foundation
 import os
 import Testing
-@testable import InferiseStorage
+@testable import ZigStorage
 
 /// Diagnostics for test cleanup that fails without failing the test.
-private let testLog: Logger = Logger(subsystem: "com.inferise.storage", category: "Tests")
+private let testLog: Logger = Logger(subsystem: "com.marclavergne.storage", category: "Tests")
 
 /// Tests for the service façades and the format layer.
 struct StorageServiceTests {

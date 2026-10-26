@@ -1,22 +1,22 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 import os
 
 /// Diagnostics from the Zig core, forwarded into the unified logging system.
-private let storageLog: Logger = Logger(subsystem: "com.inferise.storage", category: "InferiseStorage")
+private let storageLog: Logger = Logger(subsystem: "com.marclavergne.storage", category: "ZigStorage")
 
 /// Receives the Zig core's diagnostics and re-emits them through `os.Logger`,
 /// preserving the subsystem and category the package has always used.
 ///
 /// `scope` and `message` are borrowed for the duration of the call, so both are
 /// copied into Swift strings before anything else happens.
-private let storageLogCallback: inferise_storage_log_callback = { level, scope, message in
+private let storageLogCallback: zigstorage_log_callback = { level, scope, message in
     let scopeText: String = scope.map { String(cString: $0) } ?? "storage"
     let messageText: String = message.map { String(cString: $0) } ?? ""
     switch level {
-    case INFERISE_STORAGE_LOG_ERROR: storageLog.error("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
-    case INFERISE_STORAGE_LOG_WARN: storageLog.warning("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
-    case INFERISE_STORAGE_LOG_INFO: storageLog.info("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
+    case ZIGSTORAGE_LOG_ERROR: storageLog.error("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
+    case ZIGSTORAGE_LOG_WARN: storageLog.warning("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
+    case ZIGSTORAGE_LOG_INFO: storageLog.info("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
     default: storageLog.debug("\(scopeText, privacy: .public): \(messageText, privacy: .public)")
     }
 }
@@ -45,8 +45,8 @@ public enum StorageRuntimeService {
         defer { Self.activation.unlock() }
         guard !self.isActive else { return true }
 
-        let code: inferise_storage_error = inferise_storage_init(nil)
-        guard code == INFERISE_STORAGE_OK else {
+        let code: zigstorage_error = zigstorage_init(nil)
+        guard code == ZIGSTORAGE_OK else {
             storageLog.error("storage init failed: \(code.rawValue, privacy: .public)")
             return false
         }
@@ -60,7 +60,7 @@ public enum StorageRuntimeService {
     /// Split out of `activate()` so a test that installs a callback of its own can
     /// hand the route back afterwards.
     static func routeDiagnostics() {
-        inferise_storage_set_log_callback(storageLogCallback)
+        zigstorage_set_log_callback(storageLogCallback)
     }
 
     /// Waits for in-flight work, then releases the core.
@@ -74,13 +74,13 @@ public enum StorageRuntimeService {
         self.activation.lock()
         defer { Self.activation.unlock() }
         guard self.isActive else { return }
-        inferise_storage_set_log_callback(nil)
-        inferise_storage_deinit()
+        zigstorage_set_log_callback(nil)
+        zigstorage_deinit()
         self.isActive = false
     }
 
     /// The version reported by the Zig core, which is the package version.
     public static var version: String {
-        String(cString: inferise_storage_version())
+        String(cString: zigstorage_version())
     }
 }

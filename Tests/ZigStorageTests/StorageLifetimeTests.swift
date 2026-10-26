@@ -1,14 +1,14 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 import Synchronization
 import Testing
-@testable import InferiseStorage
+@testable import ZigStorage
 
 /// How many diagnostics the counting callback has received.
 private let deliveredDiagnostics: Atomic<Int> = Atomic(0)
 
 /// Counts every diagnostic the core delivers, for the test that installs it.
-private let countingLogCallback: inferise_storage_log_callback = { _, _, _ in
+private let countingLogCallback: zigstorage_log_callback = { _, _, _ in
     deliveredDiagnostics.add(1, ordering: .relaxed)
 }
 
@@ -30,8 +30,8 @@ struct StorageLifetimeTests {
     @Test("the core's diagnostics reach the installed callback")
     func diagnosticsReachTheCallback() throws {
         StorageRuntimeService.activate()
-        inferise_storage_set_log_level(INFERISE_STORAGE_LOG_DEBUG)
-        inferise_storage_set_log_callback(countingLogCallback)
+        zigstorage_set_log_level(ZIGSTORAGE_LOG_DEBUG)
+        zigstorage_set_log_callback(countingLogCallback)
         defer { StorageRuntimeService.routeDiagnostics() }
 
         let before: Int = deliveredDiagnostics.load(ordering: .relaxed)

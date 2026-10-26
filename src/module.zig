@@ -25,7 +25,7 @@ pub const build_options = @import("build_options");
 ///
 /// `std.log` reads `std_options` from the root module alone, so without this the
 /// shipped library logs through `std.log.defaultLog` to the host's stderr and
-/// `inferise_storage_set_log_callback` never hears a thing. Every level is compiled
+/// `zigstorage_set_log_callback` never hears a thing. Every level is compiled
 /// in and `Logger`'s runtime threshold does the filtering, so a host can turn
 /// diagnostics up without a rebuild. An executable importing this module as a
 /// dependency is its own root and keeps its own `std_options`.

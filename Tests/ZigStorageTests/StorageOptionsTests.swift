@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import InferiseStorage
+@testable import ZigStorage
 
 /// Tests that a service's configuration reaches every call made through it, and no
 /// call made any other way.

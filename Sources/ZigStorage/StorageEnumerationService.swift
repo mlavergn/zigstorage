@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// Turns the core's pull-based walk into an `AsyncThrowingStream`.
@@ -24,21 +24,21 @@ enum StorageEnumerationService {
         AsyncThrowingStream { continuation in
             let task: Task<Void, Never> = Task {
                 var iterator: OpaquePointer?
-                let opened: inferise_storage_error = options.withCOptions { optionsPointer in
-                    inferise_storage_enumerate_open(node.handle, optionsPointer, &iterator)
+                let opened: zigstorage_error = options.withCOptions { optionsPointer in
+                    zigstorage_enumerate_open(node.handle, optionsPointer, &iterator)
                 }
-                guard opened == INFERISE_STORAGE_OK, let iterator else {
+                guard opened == ZIGSTORAGE_OK, let iterator else {
                     continuation.finish(throwing: StorageError.from(opened))
                     return
                 }
-                defer { inferise_storage_enumerate_close(iterator) }
+                defer { zigstorage_enumerate_close(iterator) }
 
                 var page: [StorageNode] = []
                 while !Task.isCancelled {
                     var bytes: UnsafePointer<UInt8>?
                     var length: Int = 0
-                    let code: inferise_storage_error = inferise_storage_enumerate_next(iterator, &bytes, &length)
-                    guard code == INFERISE_STORAGE_OK else {
+                    let code: zigstorage_error = zigstorage_enumerate_next(iterator, &bytes, &length)
+                    guard code == ZIGSTORAGE_OK else {
                         continuation.finish(throwing: StorageError.from(code))
                         return
                     }
@@ -81,7 +81,7 @@ enum StorageEnumerationService {
     static func list(_ node: StorageNode, options: StorageOptionsModel) async throws(StorageError) -> [StorageNode] {
         let outcome: StorageOutcomeModel = try await StorageBridgeService.submit { context, completion in
             options.withCOptions { optionsPointer in
-                inferise_storage_list(node.handle, optionsPointer, context, completion)
+                zigstorage_list(node.handle, optionsPointer, context, completion)
             }
         }
         guard let data = outcome.data, !data.isEmpty else { return [] }

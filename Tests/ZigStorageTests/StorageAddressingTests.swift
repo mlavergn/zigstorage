@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import InferiseStorage
+@testable import ZigStorage
 
 /// Tests for how an address is parsed, canonicalised, and compared.
 ///

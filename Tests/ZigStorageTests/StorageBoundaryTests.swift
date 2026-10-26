@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import InferiseStorage
+@testable import ZigStorage
 
 /// Tests for the wrapper's own concerns — error mapping, stream shape, buffer
 /// ownership across the C boundary.

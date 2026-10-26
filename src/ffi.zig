@@ -66,7 +66,7 @@ pub const ErrorCode = enum(c_int) {
 /// One shape for every operation, so the header carries a single callback type.
 /// `bytes` is populated by the operations that hand back bytes or an address, and
 /// is owned by the caller from the moment the callback fires: it must be released
-/// with `inferise_storage_free`.
+/// with `zigstorage_free`.
 pub const Result = extern struct {
     const Self = @This();
 
@@ -76,7 +76,7 @@ pub const Result = extern struct {
     /// The answer from a yes-or-no operation, whether a document was found, or
     /// whether `value` is known; false otherwise.
     present: bool = false,
-    /// The number `inferise_storage_available_space` answered, meaningful only
+    /// The number `zigstorage_available_space` answered, meaningful only
     /// when `present` is true; zero for every other operation.
     ///
     /// Its own field rather than `length`, which is a `size_t` and would truncate
@@ -95,7 +95,7 @@ pub const Completion = *const fn (context: ?*anyopaque, result: *const Result) c
 /// setter: the values travel with the call, so two service instances configured
 /// differently cannot interfere. **A call's options describe it in full**: a field
 /// left null — or the whole struct — takes the process default from
-/// `inferise_storage_init`, so one call's override never leaks into the next.
+/// `zigstorage_init`, so one call's override never leaks into the next.
 pub const Options = extern struct {
     const Self = @This();
 
@@ -112,7 +112,7 @@ pub const Options = extern struct {
     /// Ignored by every other scheme, which has no request to bound.
     timeout_ms: u64 = 0,
     /// Whether `timeout_ms` says anything for this call, rather than leaving the
-    /// process default. Read only per call: `inferise_storage_init` takes
+    /// process default. Read only per call: `zigstorage_init` takes
     /// `timeout_ms` as the default either way.
     has_timeout_ms: bool = false,
     /// Confines `file://` beneath this directory: every address resolves under it,
@@ -148,7 +148,7 @@ pub const Attributes = extern struct {
 
 /// What a raw file handle is opened for, as it crosses into C.
 ///
-/// Mirrors `OpenFileMode` value for value; `inferise_storage_open_mode` in the
+/// Mirrors `OpenFileMode` value for value; `zigstorage_open_mode` in the
 /// header, kept honest by `header_test.zig`.
 pub const OpenMode = enum(c_int) {
     read = 0,
@@ -168,8 +168,8 @@ pub const OpenMode = enum(c_int) {
     }
 };
 
-/// Everything the library owns between `inferise_storage_init` and
-/// `inferise_storage_deinit`.
+/// Everything the library owns between `zigstorage_init` and
+/// `zigstorage_deinit`.
 ///
 /// The `Io` is deliberately **not**
 /// `Io.Threaded.global_single_threaded`, which ZIGMIGRATE suggests for FFI
@@ -195,10 +195,10 @@ const Runtime = struct {
     /// The `Io` every operation and every node handle runs on.
     ///
     /// Process-wide and **never torn down**, on the same terms as the allocator
-    /// below. A node handle may outlive `inferise_storage_deinit`, and releasing
+    /// below. A node handle may outlive `zigstorage_deinit`, and releasing
     /// one takes its backend's session lock — which runs through this `Io`. Shutting
     /// the worker pool down while a handle still refers to it would turn
-    /// `inferise_storage_node_free` into a use-after-free, which is precisely the
+    /// `zigstorage_node_free` into a use-after-free, which is precisely the
     /// call that has to work unconditionally. Re-initialising the library reuses it
     /// rather than building a second pool.
     // SAFETY: started by `create` before anything reads it, under the runtime
@@ -281,14 +281,14 @@ var runtime_guard: std.atomic.Value(bool) = .init(false);
 ///
 /// The guard alone cannot make releasing the runtime safe: a call reads the pointer
 /// and then uses it for as long as submission takes, so clearing the pointer under
-/// the guard would still leave `inferise_storage_deinit` free to destroy the
+/// the guard would still leave `zigstorage_deinit` free to destroy the
 /// runtime underneath a call already in progress. This count is what closes that
 /// window.
 var runtime_users: std.atomic.Value(usize) = .init(0);
 
 /// Whether this thread is inside a caller's callback — a completion or a chunk.
 ///
-/// `inferise_storage_deinit` waits for every operation in flight, and the one whose
+/// `zigstorage_deinit` waits for every operation in flight, and the one whose
 /// callback is running is among them: called from there it would wait for itself
 /// forever. This is how it notices and refuses instead.
 threadlocal var in_callback: bool = false;
@@ -344,11 +344,11 @@ fn releaseRuntime() void {
 /// several components of one process can each initialise defensively. The options
 /// are process-wide defaults that every node created afterwards starts from; a
 /// per-call `Options` overrides them for one operation. The worker pool it starts is
-/// never torn down, so a handle can be released after `inferise_storage_deinit`.
+/// never torn down, so a handle can be released after `zigstorage_deinit`.
 ///
 /// - `options`: Process-wide defaults, or null to take the built-in ones.
 /// - Returns: `ok` on success or when already initialised, `outOfMemory` otherwise.
-export fn inferise_storage_init(options: ?*const Options) ErrorCode {
+export fn zigstorage_init(options: ?*const Options) ErrorCode {
     lockRuntime();
     defer unlockRuntime();
     if (runtime != null) return .ok;
@@ -360,9 +360,9 @@ export fn inferise_storage_init(options: ?*const Options) ErrorCode {
 /// Waits for in-flight work, then releases everything the library owns.
 ///
 /// The worker pool is deliberately left running — see `Runtime.threaded`.
-export fn inferise_storage_deinit() void {
+export fn zigstorage_deinit() void {
     if (in_callback) {
-        log.warn("{s}:{d} :: inferise_storage_deinit called from a callback; refused, since it would wait for that callback's own operation", .{ @src().file, @src().line });
+        log.warn("{s}:{d} :: zigstorage_deinit called from a callback; refused, since it would wait for that callback's own operation", .{ @src().file, @src().line });
         return;
     }
     lockRuntime();
@@ -393,7 +393,7 @@ export fn inferise_storage_deinit() void {
 /// fail, and must not be freed. Its bytes stay valid for the life of the process.
 ///
 /// - Returns: The version text, owned by the library and valid for its lifetime.
-export fn inferise_storage_version() [*:0]const u8 {
+export fn zigstorage_version() [*:0]const u8 {
     return mod.Version.c_string.ptr;
 }
 
@@ -407,7 +407,7 @@ export fn inferise_storage_version() [*:0]const u8 {
 ///
 /// - `bytes`: The buffer a completion handed out, or null to do nothing.
 /// - `length`: How many bytes it holds.
-export fn inferise_storage_free(bytes: ?[*]const u8, length: usize) void {
+export fn zigstorage_free(bytes: ?[*]const u8, length: usize) void {
     const pointer = bytes orelse return;
     Runtime.allocator().free(@constCast(pointer[0..length]));
 }
@@ -420,7 +420,7 @@ export fn inferise_storage_free(bytes: ?[*]const u8, length: usize) void {
 /// The message and scope are borrowed for the duration of the call only.
 ///
 /// - `callback`: The sink diagnostics are delivered to, or null for stderr.
-export fn inferise_storage_set_log_callback(callback: ?mod.LogCallback) void {
+export fn zigstorage_set_log_callback(callback: ?mod.LogCallback) void {
     mod.Logger.setCallback(callback);
 }
 
@@ -432,7 +432,7 @@ export fn inferise_storage_set_log_callback(callback: ?mod.LogCallback) void {
 /// delivered is unaffected.
 ///
 /// - `level`: The lowest severity that is still delivered.
-export fn inferise_storage_set_log_level(level: c_int) void {
+export fn zigstorage_set_log_level(level: c_int) void {
     // Taken as the raw integer: a C caller can pass any value, and an exhaustive
     // Zig enum holding one it does not name is undefined behaviour.
     const known = std.enums.fromInt(mod.LogLevel, level) orelse return;
@@ -447,14 +447,14 @@ export fn inferise_storage_set_log_level(level: c_int) void {
 /// The entry point every operation starts from: a handle carries the canonicalised
 /// address and the backend its scheme selected, and stays valid until it is freed.
 /// The address is canonicalised rather than kept verbatim, so the text a later
-/// `inferise_storage_node_url` reports may differ from what was passed in. The
+/// `zigstorage_node_url` reports may differ from what was passed in. The
 /// process-wide defaults are copied onto the new node's own backend, so two handles
 /// never contend over configuration. Answers null rather than a code for every
 /// failure — a malformed URL, an uninitialised library, or exhausted memory.
 ///
 /// - `url`: The URL to address, NUL-terminated.
 /// - Returns: A handle the caller must free, or null when it could not be made.
-export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
+export fn zigstorage_node_create(url: ?[*:0]const u8) ?*mod.Node {
     const current = acquireRuntime() orelse return null;
     defer releaseRuntime();
     const text = url orelse return null;
@@ -468,16 +468,16 @@ export fn inferise_storage_node_create(url: ?[*:0]const u8) ?*mod.Node {
 
 /// Addresses a filesystem path, handing back a `file://` node handle.
 ///
-/// `inferise_storage_node_create` reads its argument as a URL, which is wrong for a
+/// `zigstorage_node_create` reads its argument as a URL, which is wrong for a
 /// path in two ways: a `%` in a name is taken for an escape, and a relative path
 /// resolves from the root. This resolves the path against the current directory
 /// and escapes it, so the node names exactly the file the path does; a trailing
 /// separator addresses a directory. Answers null for every failure, as
-/// `inferise_storage_node_create` does.
+/// `zigstorage_node_create` does.
 ///
 /// - `path`: The filesystem path, absolute or relative, NUL-terminated.
 /// - Returns: A handle the caller must free, or null when it could not be made.
-export fn inferise_storage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
+export fn zigstorage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
     const current = acquireRuntime() orelse return null;
     defer releaseRuntime();
     const text = path orelse return null;
@@ -492,11 +492,11 @@ export fn inferise_storage_node_create_path(path: ?[*:0]const u8) ?*mod.Node {
 /// replacement was never promised to anyone, and invalidates every string previously
 /// borrowed from the handle. Null is accepted and does nothing. Deliberately
 /// independent of the library's initialisation state: a handle
-/// outliving `inferise_storage_deinit` must still be releasable, or it is stranded
+/// outliving `zigstorage_deinit` must still be releasable, or it is stranded
 /// for the life of the process.
 ///
 /// - `handle`: The node to release.
-export fn inferise_storage_node_free(handle: ?*mod.Node) void {
+export fn zigstorage_node_free(handle: ?*mod.Node) void {
     const node = handle orelse return;
     node.deinit();
     Runtime.allocator().destroy(node);
@@ -505,13 +505,13 @@ export fn inferise_storage_node_free(handle: ?*mod.Node) void {
 /// Reports the node's canonical URL.
 ///
 /// This is the spelling to store or hand to another process, and the one to pass back
-/// to `inferise_storage_node_create`. The bytes are borrowed for the node's lifetime
+/// to `zigstorage_node_create`. The bytes are borrowed for the node's lifetime
 /// and are not NUL-terminated, so a caller wanting a C string copies them.
 ///
 /// - `handle`: The node whose URL is wanted.
 /// - `length`: Set to the URL's byte count, or null when the caller does not want it.
 /// - Returns: The URL bytes, or null when the handle is null.
-export fn inferise_storage_node_url(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_url(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     if (length) |out| out.* = node.urlString().len;
     return node.urlString().ptr;
@@ -520,13 +520,13 @@ export fn inferise_storage_node_url(handle: ?*mod.Node, length: ?*usize) ?[*]con
 /// Reports the node's decoded address.
 ///
 /// For display only. Decoding is lossy for the characters that delimit a URL, so
-/// this cannot be handed back to `inferise_storage_node_create` — use
-/// `inferise_storage_node_url` for that.
+/// this cannot be handed back to `zigstorage_node_create` — use
+/// `zigstorage_node_url` for that.
 ///
 /// - `handle`: The node whose address is wanted.
 /// - `length`: Set to the byte count, or null when the caller does not want it.
 /// - Returns: The decoded address, or null when the handle is null.
-export fn inferise_storage_node_absolute_string(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_absolute_string(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.absoluteString();
     if (length) |out| out.* = text.len;
@@ -542,7 +542,7 @@ export fn inferise_storage_node_absolute_string(handle: ?*mod.Node, length: ?*us
 /// - `handle`: The node whose scheme is wanted.
 /// - `length`: Set to the byte count, or null when the caller does not want it.
 /// - Returns: The scheme text, or null when the handle is null.
-export fn inferise_storage_node_scheme(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_scheme(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.scheme().toString();
     if (length) |out| out.* = text.len;
@@ -557,7 +557,7 @@ export fn inferise_storage_node_scheme(handle: ?*mod.Node, length: ?*usize) ?[*]
 /// - `handle`: The node whose host is wanted.
 /// - `length`: Set to the byte count, or null when the caller does not want it.
 /// - Returns: The host text, or null when the handle is null.
-export fn inferise_storage_node_host(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_host(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.host();
     if (length) |out| out.* = text.len;
@@ -574,7 +574,7 @@ export fn inferise_storage_node_host(handle: ?*mod.Node, length: ?*usize) ?[*]co
 /// - `handle`: The node whose path is wanted.
 /// - `length`: Set to the byte count, or null when the caller does not want it.
 /// - Returns: The path text, or null when the handle is null.
-export fn inferise_storage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.path();
     if (length) |out| out.* = text.len;
@@ -590,7 +590,7 @@ export fn inferise_storage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]co
 /// - `handle`: The node whose port is wanted.
 /// - `port`: Set to the port when there is one; left alone otherwise.
 /// - Returns: Whether the address named a port.
-export fn inferise_storage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
+export fn zigstorage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
     const node = handle orelse return false;
     const value = node.port() orelse return false;
     if (port) |out| out.* = value;
@@ -605,7 +605,7 @@ export fn inferise_storage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
 /// - `handle`: The node whose query is wanted.
 /// - `length`: Set to the query's byte count, or null when the caller does not want it.
 /// - Returns: The query bytes, or null when the address carries none.
-export fn inferise_storage_node_query(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_query(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const value = node.query() orelse return null;
     if (length) |out| out.* = value.len;
@@ -621,7 +621,7 @@ export fn inferise_storage_node_query(handle: ?*mod.Node, length: ?*usize) ?[*]c
 ///
 /// - `handle`: The node to inspect.
 /// - Returns: Whether the address denotes a directory; false when the handle is null.
-export fn inferise_storage_node_is_directory(handle: ?*mod.Node) bool {
+export fn zigstorage_node_is_directory(handle: ?*mod.Node) bool {
     const node = handle orelse return false;
     return node.isDirectory();
 }
@@ -635,7 +635,7 @@ export fn inferise_storage_node_is_directory(handle: ?*mod.Node) bool {
 /// - `handle`: The node to inspect.
 /// - `length`: Set to the byte count, or null when the caller does not want it.
 /// - Returns: The inferred type, or null when the handle is null.
-export fn inferise_storage_node_inferred_content_type(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
+export fn zigstorage_node_inferred_content_type(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.inferredContentType();
     if (length) |out| out.* = text.len;
@@ -650,7 +650,7 @@ export fn inferise_storage_node_inferred_content_type(handle: ?*mod.Node, length
 /// - `left`: The first address.
 /// - `right`: The second address.
 /// - Returns: Whether both name the same asset; false when either handle is null.
-export fn inferise_storage_node_equals(left: ?*mod.Node, right: ?*mod.Node) bool {
+export fn zigstorage_node_equals(left: ?*mod.Node, right: ?*mod.Node) bool {
     const first = left orelse return false;
     const second = right orelse return false;
     return first.eql(second);
@@ -658,13 +658,13 @@ export fn inferise_storage_node_equals(left: ?*mod.Node, right: ?*mod.Node) bool
 
 /// Hashes the node's address.
 ///
-/// Agrees with `inferise_storage_node_equals`, so a host keying a table on this never
+/// Agrees with `zigstorage_node_equals`, so a host keying a table on this never
 /// sees one asset as two entries, and is stable for the handle's whole life. Not a
 /// cryptographic hash, and not stable across builds.
 ///
 /// - `handle`: The node to hash.
 /// - Returns: The hash, or zero when the handle is null.
-export fn inferise_storage_node_hash(handle: ?*mod.Node) u64 {
+export fn zigstorage_node_hash(handle: ?*mod.Node) u64 {
     const node = handle orelse return 0;
     return node.hash();
 }
@@ -677,7 +677,7 @@ export fn inferise_storage_node_hash(handle: ?*mod.Node) u64 {
 ///
 /// Independent of the library's initialisation state, like the other handle-free
 /// entry points.
-export fn inferise_storage_memory_reset() void {
+export fn zigstorage_memory_reset() void {
     // Before the first init there is no `Io` to take the store's lock through —
     // and nothing the C surface could have stored to discard.
     lockRuntime();
@@ -714,7 +714,7 @@ export fn inferise_storage_memory_reset() void {
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked once; a non-null `bytes` must be freed by the caller.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_json_load(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_json_load(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.JsonFormat.loadData, .{}, Bridge.optionalBytes);
     return .ok;
@@ -732,7 +732,7 @@ export fn inferise_storage_json_load(handle: ?*mod.Node, options: ?*const Option
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once; `present` reports whether it was stored.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_json_save(handle: ?*mod.Node, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_json_save(handle: ?*mod.Node, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const data = json orelse return .invalidState;
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     const payload = call.context.adopt(data[0..length]) orelse {
@@ -746,7 +746,7 @@ export fn inferise_storage_json_save(handle: ?*mod.Node, json: ?[*]const u8, len
 /// Reads one top-level key's value.
 ///
 /// The read half of letting several stores share one document, each owning one
-/// top-level key. Best-effort like `inferise_storage_json_load`: an absent asset, a
+/// top-level key. Best-effort like `zigstorage_json_load`: an absent asset, a
 /// document that is not an object, and an absent key all complete `ok` with a null
 /// `bytes` pointer.
 ///
@@ -756,7 +756,7 @@ export fn inferise_storage_json_save(handle: ?*mod.Node, json: ?[*]const u8, len
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked once; a non-null `bytes` must be freed by the caller.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_json_get_key(handle: ?*mod.Node, key: ?[*:0]const u8, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_json_get_key(handle: ?*mod.Node, key: ?[*:0]const u8, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const name = key orelse return .invalidState;
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     const owned = call.context.adoptKey(std.mem.span(name)) orelse {
@@ -782,7 +782,7 @@ export fn inferise_storage_json_get_key(handle: ?*mod.Node, key: ?[*:0]const u8,
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once; `present` reports whether it was written.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_json_set_key(handle: ?*mod.Node, key: ?[*:0]const u8, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_json_set_key(handle: ?*mod.Node, key: ?[*:0]const u8, json: ?[*]const u8, length: usize, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const name = key orelse return .invalidState;
     const data = json orelse return .invalidState;
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
@@ -801,7 +801,7 @@ export fn inferise_storage_json_set_key(handle: ?*mod.Node, key: ?[*:0]const u8,
 /// Copies the node's currently-known attributes into `out`.
 ///
 /// Synchronous and reads nothing: it reports the snapshot the last
-/// `inferise_storage_fetch_attributes` or walk left on the node, so a caller wanting
+/// `zigstorage_fetch_attributes` or walk left on the node, so a caller wanting
 /// current values fetches first. Anything the node does not know is reported through
 /// the matching `has_` flag rather than a sentinel, and a string field is null when
 /// unset. The strings are borrowed for the node's lifetime.
@@ -809,7 +809,7 @@ export fn inferise_storage_json_set_key(handle: ?*mod.Node, key: ?[*:0]const u8,
 /// - `handle`: The node whose attributes are wanted.
 /// - `out`: Where the attributes are written.
 /// - Returns: `ok`, or `invalidState` when either argument is null.
-export fn inferise_storage_node_attributes(handle: ?*mod.Node, out: ?*Attributes) ErrorCode {
+export fn zigstorage_node_attributes(handle: ?*mod.Node, out: ?*Attributes) ErrorCode {
     const node = handle orelse return .invalidState;
     const attributes = out orelse return .invalidState;
 
@@ -851,7 +851,7 @@ export fn inferise_storage_node_attributes(handle: ?*mod.Node, out: ?*Attributes
 /// Reads an asset, delivering its bytes to the completion.
 ///
 /// The completion's buffer is owned by the caller and must be released with
-/// `inferise_storage_free`; nothing else can free it correctly. A range running past
+/// `zigstorage_free`; nothing else can free it correctly. A range running past
 /// the end delivers what is there, and one starting past it delivers no bytes rather
 /// than failing. Reports `notFound` when nothing is stored, which is what keeps
 /// absent distinguishable from empty. While a session is open on the node this still
@@ -862,25 +862,25 @@ export fn inferise_storage_node_attributes(handle: ?*mod.Node, out: ?*Attributes
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_read(handle: ?*mod.Node, request: ?*const ReadRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_read(handle: ?*mod.Node, request: ?*const ReadRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     call.submit(mod.Node.read, .{parameters.range()}, Bridge.bytes);
     return .ok;
 }
 
-/// Begins replacing an asset's contents, staged until `inferise_storage_save`.
+/// Begins replacing an asset's contents, staged until `zigstorage_save`.
 ///
-/// The staged contents start empty. Write into them with `inferise_storage_write`
-/// or `inferise_storage_append`; `inferise_storage_save` commits atomically, and
-/// `inferise_storage_close` discards. Freeing the node discards too.
+/// The staged contents start empty. Write into them with `zigstorage_write`
+/// or `zigstorage_append`; `zigstorage_save` commits atomically, and
+/// `zigstorage_close` discards. Freeing the node discards too.
 ///
 /// - `handle`: The node the operation runs against.
 /// - `request`: The content type and any per-call overrides; byte fields are ignored.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_open(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_open(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     // Recorded before submitting, since the backend reads it off the node when the
@@ -898,13 +898,13 @@ export fn inferise_storage_open(handle: ?*mod.Node, request: ?*const WriteReques
 
 /// Ends a write session without committing it, leaving the asset untouched.
 ///
-/// The counterpart to `inferise_storage_save`, and not an error path. Whatever was
+/// The counterpart to `zigstorage_save`, and not an error path. Whatever was
 /// staged is discarded; nothing here can overwrite the asset. Synchronous, and safe
 /// to call when no session is open.
 ///
 /// - `handle`: The node whose session is ended.
 /// - Returns: `ok`, or `invalidState` when uninitialised or the handle is null.
-export fn inferise_storage_close(handle: ?*mod.Node) ErrorCode {
+export fn zigstorage_close(handle: ?*mod.Node) ErrorCode {
     if (acquireRuntime() == null) return .invalidState;
     defer releaseRuntime();
     const node = handle orelse return .invalidState;
@@ -921,7 +921,7 @@ export fn inferise_storage_close(handle: ?*mod.Node) ErrorCode {
 ///
 /// - `handle`: The node to test.
 /// - Returns: True when a session is open on the node.
-export fn inferise_storage_is_open(handle: ?*mod.Node) bool {
+export fn zigstorage_is_open(handle: ?*mod.Node) bool {
     if (acquireRuntime() == null) return false;
     defer releaseRuntime();
     const node = handle orelse return false;
@@ -932,7 +932,7 @@ export fn inferise_storage_is_open(handle: ?*mod.Node) bool {
 ///
 /// Edits in place rather than staging a replacement, so it is neither atomic nor
 /// durable on its own: another reader can observe it part-way, and
-/// `inferise_storage_save` is what makes it survive a crash. Inside a session the same
+/// `zigstorage_save` is what makes it survive a crash. Inside a session the same
 /// call builds the staged contents instead. Reports `notFound` when the asset does not
 /// exist, since a write never creates, and fails rather than leaving a sparse hole at
 /// an offset past the end. The payload is copied, so it need only survive this call.
@@ -942,7 +942,7 @@ export fn inferise_storage_is_open(handle: ?*mod.Node) bool {
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_write(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_write(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
@@ -967,7 +967,7 @@ export fn inferise_storage_write(handle: ?*mod.Node, request: ?*const WriteReque
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_append(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_append(handle: ?*mod.Node, request: ?*const WriteRequest, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
     const payload = call.context.adopt(parameters.slice()) orelse {
@@ -991,7 +991,7 @@ export fn inferise_storage_append(handle: ?*mod.Node, request: ?*const WriteRequ
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_truncate(handle: ?*mod.Node, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_truncate(handle: ?*mod.Node, length: u64, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.truncate, .{length}, Bridge.empty);
     return .ok;
@@ -1009,7 +1009,7 @@ export fn inferise_storage_truncate(handle: ?*mod.Node, length: u64, options: ?*
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_save(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_save(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.save, .{}, Bridge.empty);
     return .ok;
@@ -1027,7 +1027,7 @@ export fn inferise_storage_save(handle: ?*mod.Node, options: ?*const Options, co
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_remove(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_remove(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.remove, .{}, Bridge.empty);
     return .ok;
@@ -1039,8 +1039,8 @@ export fn inferise_storage_remove(handle: ?*mod.Node, options: ?*const Options, 
 /// asset inside it, and anything else is a rename onto the destination itself.
 /// Which of the two happens is decided from the destination's state at the moment
 /// of the call. The address it lands at comes back in `bytes`/`length` and must be
-/// released with `inferise_storage_free`; a caller wanting a handle for it passes
-/// that text to `inferise_storage_node_create`.
+/// released with `zigstorage_free`; a caller wanting a handle for it passes
+/// that text to `zigstorage_node_create`.
 ///
 /// **Both handles must stay valid until the completion fires**, and both must name
 /// the same scheme — moving between two of them is a copy the caller writes.
@@ -1061,7 +1061,7 @@ export fn inferise_storage_remove(handle: ?*mod.Node, options: ?*const Options, 
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_move(handle: ?*mod.Node, destination: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     const target = destination orelse {
         call.abandon();
@@ -1080,8 +1080,8 @@ export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, opt
 /// Resolves the address through every symbolic link.
 ///
 /// Reports the canonical address in the result's bytes, as
-/// `inferise_storage_move` reports where an asset landed: the text to hand to
-/// `inferise_storage_node_create` for a handle at it. The address keeps the node's
+/// `zigstorage_move` reports where an asset landed: the text to hand to
+/// `zigstorage_node_create` for a handle at it. The address keeps the node's
 /// scheme, so a `container://` node answers a `container://` address, and one whose
 /// links lead out of the container reports `invalidUrl`. `notFound` when nothing is
 /// there, a dangling link included; `memory://`, `bundle://` and `http://` report
@@ -1092,7 +1092,7 @@ export fn inferise_storage_move(handle: ?*mod.Node, destination: ?*mod.Node, opt
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_resolve(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_resolve(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.resolve, .{}, Bridge.address);
     return .ok;
@@ -1101,7 +1101,7 @@ export fn inferise_storage_resolve(handle: ?*mod.Node, options: ?*const Options,
 /// Reports whether anything exists at the address.
 ///
 /// Answers presence without moving bytes. A zero-length asset exists, so a caller
-/// deciding whether there is anything worth reading wants `inferise_storage_is_empty`
+/// deciding whether there is anything worth reading wants `zigstorage_is_empty`
 /// instead. A directory address answers true on the local backends, which is what
 /// makes it usable before a walk.
 ///
@@ -1110,7 +1110,7 @@ export fn inferise_storage_resolve(handle: ?*mod.Node, options: ?*const Options,
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_exists(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_exists(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.exists, .{}, Bridge.boolean);
     return .ok;
@@ -1129,7 +1129,7 @@ export fn inferise_storage_exists(handle: ?*mod.Node, options: ?*const Options, 
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_is_empty(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_is_empty(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.isEmpty, .{}, Bridge.boolean);
     return .ok;
@@ -1139,7 +1139,7 @@ export fn inferise_storage_is_empty(handle: ?*mod.Node, options: ?*const Options
 ///
 /// Size, type, and timestamps without moving the body, which is the whole reason to
 /// ask rather than read; the values are then read back with
-/// `inferise_storage_node_attributes`. Reports `notFound` when nothing is there, so
+/// `zigstorage_node_attributes`. Reports `notFound` when nothing is there, so
 /// absent attributes are never reported as zeroes. `created` is always absent for
 /// `file://` and `http://`, neither of which carries a creation time. Invalidates any
 /// attribute string previously borrowed from the node.
@@ -1149,7 +1149,7 @@ export fn inferise_storage_is_empty(handle: ?*mod.Node, options: ?*const Options
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_fetch_attributes(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_fetch_attributes(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.fetchAttributes, .{}, Bridge.empty);
     return .ok;
@@ -1157,16 +1157,16 @@ export fn inferise_storage_fetch_attributes(handle: ?*mod.Node, options: ?*const
 
 /// Lists the immediate children of the directory the node addresses, on the pool.
 ///
-/// `inferise_storage_list_open` with the work off the caller's thread: the children
+/// `zigstorage_list_open` with the work off the caller's thread: the children
 /// arrive in the result's bytes as canonical addresses separated by `\n`, which no
-/// canonical address can hold, and are released with `inferise_storage_free`.
+/// canonical address can hold, and are released with `zigstorage_free`.
 ///
 /// - `handle`: The directory whose children are listed.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_list(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_list(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(listAddresses, .{}, Bridge.bytes);
     return .ok;
@@ -1185,7 +1185,7 @@ export fn inferise_storage_list(handle: ?*mod.Node, options: ?*const Options, co
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_available_space(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_available_space(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.availableSpace, .{}, Bridge.quantity);
     return .ok;
@@ -1206,7 +1206,7 @@ export fn inferise_storage_available_space(handle: ?*mod.Node, options: ?*const 
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_stream(handle: ?*mod.Node, request: ?*const ReadRequest, chunk: ?Chunk, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_stream(handle: ?*mod.Node, request: ?*const ReadRequest, chunk: ?Chunk, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const parameters = request orelse return .invalidState;
     const sink = chunk orelse return .invalidState;
     const call = begin(handle, context, completion, parameters.options) catch |err| return beginCode(err);
@@ -1236,7 +1236,7 @@ export fn inferise_storage_stream(handle: ?*mod.Node, request: ?*const ReadReque
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_create_directory(handle: ?*mod.Node, mode: u32, has_mode: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_create_directory(handle: ?*mod.Node, mode: u32, has_mode: bool, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     const leaf_mode: ?u32 = if (has_mode) mode else null;
     call.submit(mod.Node.createDirectory, .{leaf_mode}, Bridge.empty);
@@ -1245,7 +1245,7 @@ export fn inferise_storage_create_directory(handle: ?*mod.Node, mode: u32, has_m
 
 /// Removes the directory the node addresses and everything beneath it.
 ///
-/// The recursive counterpart to `inferise_storage_remove`, which stays asset-only.
+/// The recursive counterpart to `zigstorage_remove`, which stays asset-only.
 /// Reports `notFound` when nothing is there and `notADirectory` when the address
 /// names an asset or a symbolic link, which is never followed; a link inside the
 /// tree is unlinked rather than descended. An empty path names a root and is refused
@@ -1257,7 +1257,7 @@ export fn inferise_storage_create_directory(handle: ?*mod.Node, mode: u32, has_m
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_remove_tree(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_remove_tree(handle: ?*mod.Node, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.removeTree, .{}, Bridge.empty);
     return .ok;
@@ -1275,7 +1275,7 @@ export fn inferise_storage_remove_tree(handle: ?*mod.Node, options: ?*const Opti
 /// - `context`: The caller's opaque context, passed back untouched.
 /// - `completion`: Invoked exactly once when the operation finishes.
 /// - Returns: `ok` once the operation is submitted, or the code for why it was not.
-export fn inferise_storage_set_permissions(handle: ?*mod.Node, mode: u32, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
+export fn zigstorage_set_permissions(handle: ?*mod.Node, mode: u32, options: ?*const Options, context: ?*anyopaque, completion: ?Completion) ErrorCode {
     const call = begin(handle, context, completion, options) catch |err| return beginCode(err);
     call.submit(mod.Node.setPermissions, .{mode}, Bridge.empty);
     return .ok;
@@ -1293,26 +1293,26 @@ export fn inferise_storage_set_permissions(handle: ?*mod.Node, mode: u32, option
 /// Pull-based rather than completion-based, because a disk walk recurses and one page
 /// of results can be arbitrarily large: the consumer decides when to advance. The walk
 /// yields only assets, never the directories between them, and must be closed with
-/// `inferise_storage_enumerate_close` even when abandoned part-way. `http://` reports
+/// `zigstorage_enumerate_close` even when abandoned part-way. `http://` reports
 /// `unsupported`, having no listing verb at all.
 ///
 /// - `handle`: The directory whose contents are walked.
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `out`: Where the open walk is written; the caller must close it.
 /// - Returns: `ok`, or the code for why the walk could not be opened.
-export fn inferise_storage_enumerate_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
+export fn zigstorage_enumerate_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
     return openIterator(handle, options, out, mod.Node.enumerate);
 }
 
 /// Opens a listing of the immediate children of the directory the node addresses.
 ///
-/// One level, unlike `inferise_storage_enumerate_open`, and directories are
+/// One level, unlike `zigstorage_enumerate_open`, and directories are
 /// included: a child directory's URL ends in a separator, so a handle built from it
-/// reports `inferise_storage_node_is_directory` true. Each URL is built from the
+/// reports `zigstorage_node_is_directory` true. Each URL is built from the
 /// node's own address, so it stays in the node's scheme and beneath its root. The
 /// children are collected here, in no guaranteed order, and are read back with
-/// `inferise_storage_enumerate_next` and released with
-/// `inferise_storage_enumerate_close` exactly as a walk is. Reports `notFound`
+/// `zigstorage_enumerate_next` and released with
+/// `zigstorage_enumerate_close` exactly as a walk is. Reports `notFound`
 /// when the directory does not exist and `notADirectory` when an asset occupies the
 /// address; `bundle://` and `http://` report `unsupported`.
 ///
@@ -1320,7 +1320,7 @@ export fn inferise_storage_enumerate_open(handle: ?*mod.Node, options: ?*const O
 /// - `options`: Per-call overrides, or null for the process defaults.
 /// - `out`: Where the open listing is written; the caller must close it.
 /// - Returns: `ok`, or the code for why the listing could not be opened.
-export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
+export fn zigstorage_list_open(handle: ?*mod.Node, options: ?*const Options, out: ?**mod.NodeIterator) ErrorCode {
     return openIterator(handle, options, out, mod.Node.list);
 }
 
@@ -1340,9 +1340,9 @@ export fn inferise_storage_list_open(handle: ?*mod.Node, options: ?*const Option
 /// - `create`: Make the file when it is missing.
 /// - `truncate`: Empty the file first; `write` mode only.
 /// - `options`: Per-call overrides, or null for the process defaults.
-/// - `out`: Where the handle (`inferise_storage_file`) is written; untouched on failure.
+/// - `out`: Where the handle (`zigstorage_file`) is written; untouched on failure.
 /// - Returns: `ok`, or the code for why the file could not be opened.
-export fn inferise_storage_open_file(handle: ?*mod.Node, mode: c_int, create: bool, truncate: bool, options: ?*const Options, out: ?*std.Io.File.Handle) ErrorCode {
+export fn zigstorage_open_file(handle: ?*mod.Node, mode: c_int, create: bool, truncate: bool, options: ?*const Options, out: ?*std.Io.File.Handle) ErrorCode {
     const node = handle orelse return .invalidState;
     const current = acquireRuntime() orelse return .invalidState;
     defer releaseRuntime();
@@ -1369,7 +1369,7 @@ export fn inferise_storage_open_file(handle: ?*mod.Node, mode: c_int, create: bo
 /// - `url`: Where the next URL's bytes are written, or null once exhausted.
 /// - `length`: Where that URL's byte count is written.
 /// - Returns: `ok`, or the code for why the walk could not advance.
-export fn inferise_storage_enumerate_next(handle: ?*mod.NodeIterator, url: ?*?[*]const u8, length: ?*usize) ErrorCode {
+export fn zigstorage_enumerate_next(handle: ?*mod.NodeIterator, url: ?*?[*]const u8, length: ?*usize) ErrorCode {
     const iterator = handle orelse return .invalidState;
     const url_out = url orelse return .invalidState;
     const length_out = length orelse return .invalidState;
@@ -1392,11 +1392,11 @@ export fn inferise_storage_enumerate_next(handle: ?*mod.NodeIterator, url: ?*?[*
 /// invalid afterwards, and null is accepted and does nothing.
 ///
 /// Deliberately independent of the library's initialisation state, on the same
-/// terms as `inferise_storage_node_free`: refusing to close after
-/// `inferise_storage_deinit` would leak the directory handle, not protect it.
+/// terms as `zigstorage_node_free`: refusing to close after
+/// `zigstorage_deinit` would leak the directory handle, not protect it.
 ///
 /// - `handle`: The walk to release.
-export fn inferise_storage_enumerate_close(handle: ?*mod.NodeIterator) void {
+export fn zigstorage_enumerate_close(handle: ?*mod.NodeIterator) void {
     const iterator = handle orelse return;
     iterator.close();
     Runtime.allocator().destroy(iterator);
@@ -1523,7 +1523,7 @@ const Call = struct {
 /// The first thing every asynchronous entry point does, and the thing that takes the
 /// runtime: exactly one of `submit` or `abandon` must be reached on every path out of
 /// that entry point, or the runtime is never handed back and
-/// `inferise_storage_deinit` cannot drain. The call's options are written onto the
+/// `zigstorage_deinit` cannot drain. The call's options are written onto the
 /// node's own backend here, every field stated, so no earlier call's override
 /// survives into this one. Nothing has been submitted when it fails, so no completion
 /// will fire and the caller learns the outcome from the return value.
@@ -1602,7 +1602,7 @@ fn adoptHandle(current: *const Runtime, node: mod.Node) ?*mod.Node {
 /// so a configured call's override is gone again by the next call that does not
 /// repeat it: options describe the call, not the node. Copied rather than borrowed,
 /// for two reasons: the caller's strings need only survive submission, and a handle
-/// outlives `inferise_storage_deinit`, which frees the runtime's own. A session is
+/// outlives `zigstorage_deinit`, which frees the runtime's own. A session is
 /// unaffected by a later call changing them, since it fixed its destination at
 /// `open`.
 ///
@@ -1879,8 +1879,8 @@ const Bridge = struct {
     /// A `Node` has no C spelling and a second handle would be the first one this
     /// library creates on a caller's behalf, needing a lifetime rule of its own. The
     /// canonical address needs neither: it goes back through the same `bytes` field
-    /// every other result uses, released with `inferise_storage_free`, and a caller
-    /// that wants a handle passes it straight to `inferise_storage_node_create`.
+    /// every other result uses, released with `zigstorage_free`, and a caller
+    /// that wants a handle passes it straight to `zigstorage_node_create`.
     ///
     /// - `context`: The caller's opaque context, passed back untouched.
     /// - `result`: The operation's outcome.
@@ -1959,7 +1959,7 @@ const Bridge = struct {
 
 /// Opens a walk or a listing, honouring the call's options, and hands it to C.
 ///
-/// The whole of `inferise_storage_enumerate_open` and `inferise_storage_list_open`,
+/// The whole of `zigstorage_enumerate_open` and `zigstorage_list_open`,
 /// which differ only in which of the node's two iterators they open.
 ///
 /// - `handle`: The directory to iterate.

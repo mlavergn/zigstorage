@@ -1,5 +1,5 @@
 /*
- * inferise_storage.h — C interface to Zig Storage.
+ * zigstorage.h — C interface to Zig Storage.
  *
  * Byte storage over scheme-routed backends (memory, file, container, bundle)
  * behind one interface, with a JSON format layer above it.
@@ -20,7 +20,7 @@
  * Overlapping calls on one node are safe but unordered — the library serialises
  * them internally, so nothing is corrupted, but which lands first is undefined,
  * exactly as for two write(2)s to one descriptor. Getting the bytes in the order
- * you meant is the caller's job. The cost is that inferise_storage_close, which is
+ * you meant is the caller's job. The cost is that zigstorage_close, which is
  * synchronous, waits for any operation still running on that node.
  *
  * Lifetimes
@@ -29,14 +29,14 @@
  * callback has run. Byte buffers passed to write/append need only be valid
  * for the duration of the submitting call — the library copies them — so a
  * scoped buffer is safe. Bytes delivered by a read callback are owned by the
- * caller and must be released with inferise_storage_free.
+ * caller and must be released with zigstorage_free.
  *
  * This header is hand-written and kept in step with src/ffi.zig by a test that
  * compiles the two against each other.
  */
 
-#ifndef INFERISE_STORAGE_H
-#define INFERISE_STORAGE_H
+#ifndef ZIGSTORAGE_H
+#define ZIGSTORAGE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,65 +51,65 @@ extern "C" {
 
 /* Zero is success; every other value maps onto one storage error case. */
 typedef enum {
-    INFERISE_STORAGE_OK = 0,
-    INFERISE_STORAGE_NOT_FOUND = 1,
-    INFERISE_STORAGE_ALREADY_EXISTS = 2,
-    INFERISE_STORAGE_INVALID_URL = 3,
-    INFERISE_STORAGE_PERMISSION = 4,
-    INFERISE_STORAGE_DIRECTORY_NOT_EMPTY = 5,
-    INFERISE_STORAGE_NOT_A_DIRECTORY = 6,
-    INFERISE_STORAGE_UNSUPPORTED = 7,
-    INFERISE_STORAGE_TRANSIENT = 8,
-    INFERISE_STORAGE_PERMANENT = 9,
-    INFERISE_STORAGE_CANCELLED = 10,
-    INFERISE_STORAGE_OUT_OF_MEMORY = 11,
+    ZIGSTORAGE_OK = 0,
+    ZIGSTORAGE_NOT_FOUND = 1,
+    ZIGSTORAGE_ALREADY_EXISTS = 2,
+    ZIGSTORAGE_INVALID_URL = 3,
+    ZIGSTORAGE_PERMISSION = 4,
+    ZIGSTORAGE_DIRECTORY_NOT_EMPTY = 5,
+    ZIGSTORAGE_NOT_A_DIRECTORY = 6,
+    ZIGSTORAGE_UNSUPPORTED = 7,
+    ZIGSTORAGE_TRANSIENT = 8,
+    ZIGSTORAGE_PERMANENT = 9,
+    ZIGSTORAGE_CANCELLED = 10,
+    ZIGSTORAGE_OUT_OF_MEMORY = 11,
     /* Not initialised, or a required argument was null. */
-    INFERISE_STORAGE_INVALID_STATE = 12,
+    ZIGSTORAGE_INVALID_STATE = 12,
     /*
      * The contents could not be flushed to the storage medium. Committing a
      * staged replacement leaves the destination untouched, so a retry is safe.
      * Flushing in-place mutations means they have already landed and are visible;
      * only their durability is unknown, so retrying them would apply them twice.
      */
-    INFERISE_STORAGE_NOT_DURABLE = 13,
+    ZIGSTORAGE_NOT_DURABLE = 13,
     /*
-     * A node in the operation has a session open. Only inferise_storage_move
+     * A node in the operation has a session open. Only zigstorage_move
      * reports this: every other operation waits for the session ahead of it, but a
      * session commit renames a staged file onto the very path being moved, so
      * waiting would commit onto an address the caller no longer means.
      */
-    INFERISE_STORAGE_BUSY = 14
-} inferise_storage_error;
+    ZIGSTORAGE_BUSY = 14
+} zigstorage_error;
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                       */
 
-/* An address. Created with inferise_storage_node_create. */
-typedef struct inferise_storage_node inferise_storage_node;
+/* An address. Created with zigstorage_node_create. */
+typedef struct zigstorage_node zigstorage_node;
 
-/* An open directory walk. Created with inferise_storage_enumerate_open. */
-typedef struct inferise_storage_iterator inferise_storage_iterator;
+/* An open directory walk. Created with zigstorage_enumerate_open. */
+typedef struct zigstorage_iterator zigstorage_iterator;
 
 /*
- * A raw file handle, opened with inferise_storage_open_file and owned by the
+ * A raw file handle, opened with zigstorage_open_file and owned by the
  * caller: a file descriptor on POSIX, closed with close(2); a HANDLE on Windows,
  * closed with CloseHandle.
  */
 #ifdef _WIN32
-typedef void *inferise_storage_file;
+typedef void *zigstorage_file;
 #else
-typedef int inferise_storage_file;
+typedef int zigstorage_file;
 #endif
 
-/* What inferise_storage_open_file opens a file for. */
+/* What zigstorage_open_file opens a file for. */
 typedef enum {
     /* Read only, from the start. */
-    INFERISE_STORAGE_OPEN_READ = 0,
+    ZIGSTORAGE_OPEN_READ = 0,
     /* Write only, from the start, over what is there. */
-    INFERISE_STORAGE_OPEN_WRITE = 1,
+    ZIGSTORAGE_OPEN_WRITE = 1,
     /* Write only, from the end the file had when it was opened (not O_APPEND). */
-    INFERISE_STORAGE_OPEN_APPEND = 2
-} inferise_storage_open_mode;
+    ZIGSTORAGE_OPEN_APPEND = 2
+} zigstorage_open_mode;
 
 /*
  * The outcome of one operation.
@@ -120,12 +120,12 @@ typedef enum {
  * `value` is known. `value` is zero for every other operation.
  */
 typedef struct {
-    inferise_storage_error code;
+    zigstorage_error code;
     const uint8_t *bytes;
     size_t length;
     bool present;
     uint64_t value;
-} inferise_storage_result;
+} zigstorage_result;
 
 /*
  * Delivers the outcome of one submitted operation.
@@ -135,13 +135,13 @@ typedef struct {
  * arrive. May run on any thread, and may run before the submitting call returns
  * when the runtime cannot spawn, so an implementation must tolerate both
  * orderings. The result is borrowed for the duration of the call; the bytes it
- * carries are not, and must be released with inferise_storage_free.
+ * carries are not, and must be released with zigstorage_free.
  *
  * - `context`: The opaque context handed to the submitting call, untouched.
  * - `result`: The outcome, borrowed for the duration of this call.
  */
-typedef void (*inferise_storage_completion)(void *context,
-                                            const inferise_storage_result *result);
+typedef void (*zigstorage_completion)(void *context,
+                                            const zigstorage_result *result);
 
 /*
  * The configuration one call runs under.
@@ -169,7 +169,7 @@ typedef struct {
     uint64_t timeout_ms;
     /*
      * Whether timeout_ms applies to this call, rather than the default from init.
-     * inferise_storage_init itself takes timeout_ms as the default either way.
+     * zigstorage_init itself takes timeout_ms as the default either way.
      */
     bool has_timeout_ms;
     /*
@@ -187,7 +187,7 @@ typedef struct {
     uint64_t max_body_bytes;
     /* Whether max_body_bytes applies to this call, rather than the default from init. */
     bool has_max_body_bytes;
-} inferise_storage_options;
+} zigstorage_options;
 
 /*
  * A node's attributes.
@@ -205,15 +205,15 @@ typedef struct {
     const char *content_type;
     const char *etag;
     const char *owner;
-} inferise_storage_attributes;
+} zigstorage_attributes;
 
 /* Parameters for read. has_length false means "to the end of the asset". */
 typedef struct {
     uint64_t offset;
     uint64_t length;
     bool has_length;
-    const inferise_storage_options *options;
-} inferise_storage_read_request;
+    const zigstorage_options *options;
+} zigstorage_read_request;
 
 /* Parameters for open, write, and append. */
 typedef struct {
@@ -227,8 +227,8 @@ typedef struct {
     bool has_limit;
     /* open only: content type to record, or null to infer it from the URL. */
     const char *content_type;
-    const inferise_storage_options *options;
-} inferise_storage_write_request;
+    const zigstorage_options *options;
+} zigstorage_write_request;
 
 /*
  * Receives one chunk of a streamed read.
@@ -239,19 +239,19 @@ typedef struct {
  * retained. There is no way to pause or refuse a chunk, so a consumer slower than
  * the backend has to absorb the difference itself.
  *
- * - `context`: The opaque context handed to inferise_storage_stream, untouched.
+ * - `context`: The opaque context handed to zigstorage_stream, untouched.
  * - `bytes`: The chunk, borrowed for the duration of this call.
  * - `length`: How many bytes the chunk holds.
  */
-typedef void (*inferise_storage_chunk)(void *context, const uint8_t *bytes, size_t length);
+typedef void (*zigstorage_chunk)(void *context, const uint8_t *bytes, size_t length);
 
 /* Diagnostic severity, ordered least to most severe. */
 typedef enum {
-    INFERISE_STORAGE_LOG_DEBUG = 0,
-    INFERISE_STORAGE_LOG_INFO = 1,
-    INFERISE_STORAGE_LOG_WARN = 2,
-    INFERISE_STORAGE_LOG_ERROR = 3
-} inferise_storage_log_level;
+    ZIGSTORAGE_LOG_DEBUG = 0,
+    ZIGSTORAGE_LOG_INFO = 1,
+    ZIGSTORAGE_LOG_WARN = 2,
+    ZIGSTORAGE_LOG_ERROR = 3
+} zigstorage_log_level;
 
 /*
  * Receives one diagnostic record.
@@ -266,7 +266,7 @@ typedef enum {
  * - `scope`: The library scope it came from, borrowed for this call.
  * - `message`: The rendered text, borrowed for this call.
  */
-typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
+typedef void (*zigstorage_log_callback)(zigstorage_log_level level,
                                               const char *scope,
                                               const char *message);
 
@@ -285,14 +285,14 @@ typedef void (*inferise_storage_log_callback)(inferise_storage_log_level level,
  * - `options`: Process-wide defaults, or null to take the built-in ones.
  * - Returns: OK on success or when already initialised, OUT_OF_MEMORY otherwise.
  */
-inferise_storage_error inferise_storage_init(const inferise_storage_options *options);
+zigstorage_error zigstorage_init(const zigstorage_options *options);
 
 /*
  * Waits for in-flight operations, then releases the library's state.
  *
  * Safe to call while other threads are calling in: a call that has already been
  * accepted completes, and one arriving afterwards reports
- * INFERISE_STORAGE_INVALID_STATE rather than touching released memory. The worker
+ * ZIGSTORAGE_INVALID_STATE rather than touching released memory. The worker
  * pool is deliberately kept alive, because node and iterator handles may outlive
  * this call and releasing one runs through it. Cannot fail, and does nothing when
  * the library was never initialised.
@@ -301,7 +301,7 @@ inferise_storage_error inferise_storage_init(const inferise_storage_options *opt
  * operation is one of those in flight, so the wait could never end. Such a call is
  * refused — logged and ignored — rather than deadlocking.
  */
-void inferise_storage_deinit(void);
+void zigstorage_deinit(void);
 
 /*
  * Reports the package version.
@@ -312,7 +312,7 @@ void inferise_storage_deinit(void);
  * - Returns: The version text, NUL-terminated and valid for the life of the
  *   process.
  */
-const char *inferise_storage_version(void);
+const char *zigstorage_version(void);
 
 /*
  * Releases bytes a completion delivered.
@@ -321,12 +321,12 @@ const char *inferise_storage_version(void);
  * rather than the host's, so free() on them is undefined. Every completion whose
  * result carries non-null `bytes` hands over a buffer the caller then owns — read,
  * the JSON loads, move, resolve and list among them. A null pointer is accepted
- * and does nothing, and the call works after inferise_storage_deinit.
+ * and does nothing, and the call works after zigstorage_deinit.
  *
  * - `bytes`: The buffer a completion delivered, or null to do nothing.
  * - `length`: How many bytes it holds, exactly as the completion reported.
  */
-void inferise_storage_free(const uint8_t *bytes, size_t length);
+void zigstorage_free(const uint8_t *bytes, size_t length);
 
 /* -------------------------------------------------------------------------- */
 /* Diagnostics                                                                 */
@@ -341,7 +341,7 @@ void inferise_storage_free(const uint8_t *bytes, size_t length);
  *
  * - `callback`: The sink diagnostics are delivered to, or null for stderr.
  */
-void inferise_storage_set_log_callback(inferise_storage_log_callback callback);
+void zigstorage_set_log_callback(zigstorage_log_callback callback);
 
 /*
  * Sets the minimum severity that is still delivered.
@@ -352,7 +352,7 @@ void inferise_storage_set_log_callback(inferise_storage_log_callback callback);
  *
  * - `level`: The lowest severity that is still delivered.
  */
-void inferise_storage_set_log_level(inferise_storage_log_level level);
+void zigstorage_set_log_level(zigstorage_log_level level);
 
 /* -------------------------------------------------------------------------- */
 /* Nodes                                                                       */
@@ -365,30 +365,30 @@ void inferise_storage_set_log_level(inferise_storage_log_level level);
  * is canonicalised rather than kept verbatim — escapes are decoded and re-encoded
  * by one rule, a text naming no routable scheme becomes a file:// address, and an
  * empty authority becomes localhost — so the string handed back by
- * inferise_storage_node_url may differ from the one passed in, and two spellings of
+ * zigstorage_node_url may differ from the one passed in, and two spellings of
  * one address produce equal nodes.
  *
  * - `url`: The URL to address, NUL-terminated.
- * - Returns: A handle the caller must release with inferise_storage_node_free, or
+ * - Returns: A handle the caller must release with zigstorage_node_free, or
  *   null when the URL cannot be represented, the library is not initialised, or
  *   memory ran out.
  */
-inferise_storage_node *inferise_storage_node_create(const char *url);
+zigstorage_node *zigstorage_node_create(const char *url);
 
 /*
  * Addresses a filesystem path, handing back a file:// node handle.
  *
- * inferise_storage_node_create reads its argument as a URL, which is wrong for a
+ * zigstorage_node_create reads its argument as a URL, which is wrong for a
  * path: a `%` in a name is taken for an escape, and a relative path resolves from
  * the root. This resolves the path against the current directory and escapes each
  * segment, so the node names exactly the file the path does. A trailing separator
  * addresses a directory.
  *
  * - `path`: The filesystem path, absolute or relative, NUL-terminated.
- * - Returns: A handle the caller must release with inferise_storage_node_free, or
+ * - Returns: A handle the caller must release with zigstorage_node_free, or
  *   null when the path is empty, the library is not initialised, or memory ran out.
  */
-inferise_storage_node *inferise_storage_node_create_path(const char *path);
+zigstorage_node *zigstorage_node_create_path(const char *path);
 
 /*
  * Releases a node handle.
@@ -396,12 +396,12 @@ inferise_storage_node *inferise_storage_node_create_path(const char *path);
  * Discards any session open on it rather than committing, since staged contents
  * were never promised to anyone, and invalidates every string previously borrowed
  * from the handle. A null pointer is accepted and does nothing, and the call works
- * after inferise_storage_deinit — a handle that outlives the library must still be
+ * after zigstorage_deinit — a handle that outlives the library must still be
  * releasable, or it is stranded for the life of the process.
  *
  * - `node`: The handle to release, or null to do nothing.
  */
-void inferise_storage_node_free(inferise_storage_node *node);
+void zigstorage_node_free(zigstorage_node *node);
 
 /*
  * Reports the node's canonical URL.
@@ -415,20 +415,20 @@ void inferise_storage_node_free(inferise_storage_node *node);
  *   it.
  * - Returns: The URL bytes, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_url(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_url(zigstorage_node *node, size_t *length);
 
 /*
  * Reports the node's decoded address.
  *
  * For display only. Decoding is lossy for the characters that delimit a URL, so
- * this must not be handed back to node_create — use inferise_storage_node_url for
+ * this must not be handed back to node_create — use zigstorage_node_url for
  * that. Borrowed for the node's lifetime and not NUL-terminated.
  *
  * - `node`: The handle whose address is wanted.
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The decoded address, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_absolute_string(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_absolute_string(zigstorage_node *node, size_t *length);
 
 /*
  * Reports the node's scheme.
@@ -441,7 +441,7 @@ const uint8_t *inferise_storage_node_absolute_string(inferise_storage_node *node
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The scheme text, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_scheme(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_scheme(zigstorage_node *node, size_t *length);
 
 /*
  * Reports the node's authority.
@@ -453,7 +453,7 @@ const uint8_t *inferise_storage_node_scheme(inferise_storage_node *node, size_t 
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The host text, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_host(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_host(zigstorage_node *node, size_t *length);
 
 /*
  * Reports the node's key within its container.
@@ -467,7 +467,7 @@ const uint8_t *inferise_storage_node_host(inferise_storage_node *node, size_t *l
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The path text, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_path(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_path(zigstorage_node *node, size_t *length);
 
 /*
  * Reports the port the address named — never a scheme default, so https://h/a and
@@ -477,7 +477,7 @@ const uint8_t *inferise_storage_node_path(inferise_storage_node *node, size_t *l
  * - `port`: Set to the port when there is one; left alone otherwise.
  * - Returns: Whether the address named a port.
  */
-bool inferise_storage_node_port(inferise_storage_node *node, uint16_t *port);
+bool zigstorage_node_port(zigstorage_node *node, uint16_t *port);
 
 /*
  * Reports the query, without its leading `?`, exactly as written — never decoded.
@@ -487,7 +487,7 @@ bool inferise_storage_node_port(inferise_storage_node *node, uint16_t *port);
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The query text, or null when the address carries none.
  */
-const uint8_t *inferise_storage_node_query(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_query(zigstorage_node *node, size_t *length);
 
 /*
  * Reports whether the address denotes a directory rather than an asset.
@@ -500,7 +500,7 @@ const uint8_t *inferise_storage_node_query(inferise_storage_node *node, size_t *
  * - `node`: The handle to inspect.
  * - Returns: Whether the address denotes a directory; false when `node` is null.
  */
-bool inferise_storage_node_is_directory(inferise_storage_node *node);
+bool zigstorage_node_is_directory(zigstorage_node *node);
 
 /*
  * Reports the content type the address implies.
@@ -513,7 +513,7 @@ bool inferise_storage_node_is_directory(inferise_storage_node *node);
  * - `length`: Set to the byte count, or null when the caller does not want it.
  * - Returns: The inferred type, or null when `node` is null.
  */
-const uint8_t *inferise_storage_node_inferred_content_type(inferise_storage_node *node, size_t *length);
+const uint8_t *zigstorage_node_inferred_content_type(zigstorage_node *node, size_t *length);
 
 /*
  * Reports whether two handles address the same asset.
@@ -526,19 +526,19 @@ const uint8_t *inferise_storage_node_inferred_content_type(inferise_storage_node
  * - `right`: The second handle.
  * - Returns: Whether both name the same asset; false when either is null.
  */
-bool inferise_storage_node_equals(inferise_storage_node *left, inferise_storage_node *right);
+bool zigstorage_node_equals(zigstorage_node *left, zigstorage_node *right);
 
 /*
  * Hashes the node's address.
  *
- * Agrees with inferise_storage_node_equals, so a host keying a table on this never
+ * Agrees with zigstorage_node_equals, so a host keying a table on this never
  * sees one asset as two entries, and is stable for the handle's whole life. Not a
  * cryptographic hash, and not stable across builds.
  *
  * - `node`: The handle to hash.
  * - Returns: The hash, or zero when `node` is null.
  */
-uint64_t inferise_storage_node_hash(inferise_storage_node *node);
+uint64_t zigstorage_node_hash(zigstorage_node *node);
 
 /*
  * Discards every asset held by the process-wide memory:// store.
@@ -549,7 +549,7 @@ uint64_t inferise_storage_node_hash(inferise_storage_node *node);
  * it commits — call this with no live nodes. Cannot fail, and works whether or not
  * the library is initialised.
  */
-void inferise_storage_memory_reset(void);
+void zigstorage_memory_reset(void);
 
 /* -------------------------------------------------------------------------- */
 /* JSON format layer                                                           */
@@ -575,19 +575,19 @@ void inferise_storage_memory_reset(void);
  * - `options`: Per-call overrides, or null for the process defaults.
  * - `context`: The caller's opaque context, passed back untouched.
  * - `completion`: Invoked exactly once; `bytes` is null when there is no usable
- *   document, and must otherwise be released with inferise_storage_free.
+ *   document, and must otherwise be released with zigstorage_free.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_json_load(inferise_storage_node *node,
-                                                  const inferise_storage_options *options,
+zigstorage_error zigstorage_json_load(zigstorage_node *node,
+                                                  const zigstorage_options *options,
                                                   void *context,
-                                                  inferise_storage_completion completion);
+                                                  zigstorage_completion completion);
 
 /*
  * Stores `json` as the whole document, atomically.
  *
  * Replaces the document outright, so any key it previously held is gone —
- * inferise_storage_json_set_key is what preserves siblings. The text is normalised
+ * zigstorage_json_set_key is what preserves siblings. The text is normalised
  * before it lands, with sorted keys, so a document written here is byte-identical to
  * one the Zig entries wrote, whatever encoder produced it. Committed through a
  * session and flushed, because configuration is precisely what must not be
@@ -601,19 +601,19 @@ inferise_storage_error inferise_storage_json_load(inferise_storage_node *node,
  * - `completion`: Invoked exactly once; `present` reports whether it was stored.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_json_save(inferise_storage_node *node,
+zigstorage_error zigstorage_json_save(zigstorage_node *node,
                                                   const uint8_t *json,
                                                   size_t length,
-                                                  const inferise_storage_options *options,
+                                                  const zigstorage_options *options,
                                                   void *context,
-                                                  inferise_storage_completion completion);
+                                                  zigstorage_completion completion);
 
 /*
  * Reads one top-level key's value.
  *
  * The read half of letting several stores share one document, each owning one
  * top-level key, so a caller never parses the siblings. Best-effort like
- * inferise_storage_json_load: an absent asset, a document that is not an object, and
+ * zigstorage_json_load: an absent asset, a document that is not an object, and
  * an absent key all complete OK with a null `bytes` pointer.
  *
  * - `node`: The handle the operation runs against.
@@ -621,14 +621,14 @@ inferise_storage_error inferise_storage_json_save(inferise_storage_node *node,
  * - `options`: Per-call overrides, or null for the process defaults.
  * - `context`: The caller's opaque context, passed back untouched.
  * - `completion`: Invoked exactly once; `bytes` is null when the key is absent, and
- *   must otherwise be released with inferise_storage_free.
+ *   must otherwise be released with zigstorage_free.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_json_get_key(inferise_storage_node *node,
+zigstorage_error zigstorage_json_get_key(zigstorage_node *node,
                                                       const char *key,
-                                                      const inferise_storage_options *options,
+                                                      const zigstorage_options *options,
                                                       void *context,
-                                                      inferise_storage_completion completion);
+                                                      zigstorage_completion completion);
 
 /*
  * Merges `json` in under `key`, leaving every sibling key untouched.
@@ -649,19 +649,19 @@ inferise_storage_error inferise_storage_json_get_key(inferise_storage_node *node
  * - `completion`: Invoked exactly once; `present` reports whether it was written.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_json_set_key(inferise_storage_node *node,
+zigstorage_error zigstorage_json_set_key(zigstorage_node *node,
                                                         const char *key,
                                                         const uint8_t *json,
                                                         size_t length,
-                                                        const inferise_storage_options *options,
+                                                        const zigstorage_options *options,
                                                         void *context,
-                                                        inferise_storage_completion completion);
+                                                        zigstorage_completion completion);
 
 /*
  * Copies the node's currently-known attributes into `out`.
  *
  * Synchronous and reads nothing: it reports the snapshot the last
- * inferise_storage_fetch_attributes or walk left on the node, so a caller wanting
+ * zigstorage_fetch_attributes or walk left on the node, so a caller wanting
  * current values fetches first. Anything the node does not know is reported through
  * the matching has_ flag rather than a sentinel, and a string field is null when
  * unset. The strings borrow from the node and stay valid until it is freed or its
@@ -671,8 +671,8 @@ inferise_storage_error inferise_storage_json_set_key(inferise_storage_node *node
  * - `out`: Where the attributes are written, overwritten in full.
  * - Returns: OK, or INVALID_STATE when either argument is null.
  */
-inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *node,
-                                                        inferise_storage_attributes *out);
+zigstorage_error zigstorage_node_attributes(zigstorage_node *node,
+                                                        zigstorage_attributes *out);
 
 /* -------------------------------------------------------------------------- */
 /* Operations                                                                  */
@@ -684,7 +684,7 @@ inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *n
  * Reads an asset, delivering its bytes to the completion.
  *
  * The bytes arrive as one buffer the caller then owns and must release with
- * inferise_storage_free; use inferise_storage_stream when the asset should never be
+ * zigstorage_free; use zigstorage_stream when the asset should never be
  * held whole. A range running past the end delivers what is there, and one starting
  * at or past it delivers no bytes rather than failing. Reports NOT_FOUND when
  * nothing is stored, which keeps absent distinguishable from empty. While a session
@@ -696,10 +696,10 @@ inferise_storage_error inferise_storage_node_attributes(inferise_storage_node *n
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_read(inferise_storage_node *node,
-                                             const inferise_storage_read_request *request,
+zigstorage_error zigstorage_read(zigstorage_node *node,
+                                             const zigstorage_read_request *request,
                                              void *context,
-                                             inferise_storage_completion completion);
+                                             zigstorage_completion completion);
 
 /*
  * Streams a read into `chunk` rather than materialising it.
@@ -719,20 +719,20 @@ inferise_storage_error inferise_storage_read(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the transfer finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
-                                               const inferise_storage_read_request *request,
-                                               inferise_storage_chunk chunk,
+zigstorage_error zigstorage_stream(zigstorage_node *node,
+                                               const zigstorage_read_request *request,
+                                               zigstorage_chunk chunk,
                                                void *context,
-                                               inferise_storage_completion completion);
+                                               zigstorage_completion completion);
 
 /*
- * Begins replacing a node's contents, staged until inferise_storage_save.
+ * Begins replacing a node's contents, staged until zigstorage_save.
  *
  * The staged contents start empty — this is a replacement rather than an edit of
- * what is there, and the asset need not exist. Build them with inferise_storage_write
- * and inferise_storage_append, then commit with inferise_storage_save, which swaps
+ * what is there, and the asset need not exist. Build them with zigstorage_write
+ * and zigstorage_append, then commit with zigstorage_save, which swaps
  * them in atomically so a reader sees the previous contents or the new ones and never
- * a partial asset. inferise_storage_close discards the session, as does freeing the
+ * a partial asset. zigstorage_close discards the session, as does freeing the
  * node. The three calls only mean what they say in sequence, so each must be
  * submitted from the previous one's completion. Opening a second session on one node
  * fails rather than discarding the first. Only the request's content_type and options
@@ -744,15 +744,15 @@ inferise_storage_error inferise_storage_stream(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_open(inferise_storage_node *node,
-                                             const inferise_storage_write_request *request,
+zigstorage_error zigstorage_open(zigstorage_node *node,
+                                             const zigstorage_write_request *request,
                                              void *context,
-                                             inferise_storage_completion completion);
+                                             zigstorage_completion completion);
 
 /*
  * Ends a write session without committing it, leaving the node untouched.
  *
- * The counterpart to inferise_storage_save, and not an error path: abandoning a
+ * The counterpart to zigstorage_save, and not an error path: abandoning a
  * replacement a caller decided not to keep is ordinary. Whatever was staged is
  * discarded, and nothing here can overwrite the asset. Synchronous, and safe to call
  * with no session open. Blocks until any operation still running on this node
@@ -763,7 +763,7 @@ inferise_storage_error inferise_storage_open(inferise_storage_node *node,
  * - Returns: OK, or INVALID_STATE when the library is not initialised or `node` is
  *   null.
  */
-inferise_storage_error inferise_storage_close(inferise_storage_node *node);
+zigstorage_error zigstorage_close(zigstorage_node *node);
 
 /*
  * Reports whether a replacement is staged and awaiting a commit.
@@ -775,14 +775,14 @@ inferise_storage_error inferise_storage_close(inferise_storage_node *node);
  * - Returns: Whether a session is open; false when `node` is null or the library is
  *   not initialised, which is indistinguishable from there being no session.
  */
-bool inferise_storage_is_open(inferise_storage_node *node);
+bool zigstorage_is_open(zigstorage_node *node);
 
 /*
  * Overwrites part of an asset that must already exist.
  *
  * Edits in place rather than staging a replacement, so it is neither atomic nor
  * durable on its own: another reader can observe it part-way, and
- * inferise_storage_save is what makes it survive a crash. Inside a session the same
+ * zigstorage_save is what makes it survive a crash. Inside a session the same
  * call builds the staged contents instead. Reports NOT_FOUND when the asset does not
  * exist, since a write never creates, and fails rather than leaving a sparse hole at
  * an offset past the end. The payload is copied, so it need only survive this call.
@@ -794,10 +794,10 @@ bool inferise_storage_is_open(inferise_storage_node *node);
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_write(inferise_storage_node *node,
-                                              const inferise_storage_write_request *request,
+zigstorage_error zigstorage_write(zigstorage_node *node,
+                                              const zigstorage_write_request *request,
                                               void *context,
-                                              inferise_storage_completion completion);
+                                              zigstorage_completion completion);
 
 /*
  * Appends to an asset that must already exist.
@@ -816,10 +816,10 @@ inferise_storage_error inferise_storage_write(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_append(inferise_storage_node *node,
-                                               const inferise_storage_write_request *request,
+zigstorage_error zigstorage_append(zigstorage_node *node,
+                                               const zigstorage_write_request *request,
                                                void *context,
-                                               inferise_storage_completion completion);
+                                               zigstorage_completion completion);
 
 /*
  * Shrinks an asset to at most `length` bytes.
@@ -837,11 +837,11 @@ inferise_storage_error inferise_storage_append(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
+zigstorage_error zigstorage_truncate(zigstorage_node *node,
                                                  uint64_t length,
-                                                 const inferise_storage_options *options,
+                                                 const zigstorage_options *options,
                                                  void *context,
-                                                 inferise_storage_completion completion);
+                                                 zigstorage_completion completion);
 
 /*
  * Commits a staged replacement, or flushes the asset when none is staged.
@@ -862,10 +862,10 @@ inferise_storage_error inferise_storage_truncate(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_save(inferise_storage_node *node,
-                                             const inferise_storage_options *options,
+zigstorage_error zigstorage_save(zigstorage_node *node,
+                                             const zigstorage_options *options,
                                              void *context,
-                                             inferise_storage_completion completion);
+                                             zigstorage_completion completion);
 
 /*
  * Deletes an asset, failing if it is not there.
@@ -881,10 +881,10 @@ inferise_storage_error inferise_storage_save(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
-                                               const inferise_storage_options *options,
+zigstorage_error zigstorage_remove(zigstorage_node *node,
+                                               const zigstorage_options *options,
                                                void *context,
-                                               inferise_storage_completion completion);
+                                               zigstorage_completion completion);
 
 /*
  * Moves an asset to another address, reporting where it landed.
@@ -895,8 +895,8 @@ inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
  * call, so two addresses alone do not determine it.
  *
  * The address it landed at arrives in the result's `bytes`/`length` and must be
- * released with inferise_storage_free. A caller wanting a handle for it passes that
- * text to inferise_storage_node_create.
+ * released with zigstorage_free. A caller wanting a handle for it passes that
+ * text to zigstorage_node_create.
  *
  * Both handles must stay valid until the completion fires, and both must name the
  * same scheme — moving between two of them is a copy the caller writes. `node` is
@@ -929,17 +929,17 @@ inferise_storage_error inferise_storage_remove(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_move(inferise_storage_node *node,
-                                             inferise_storage_node *destination,
-                                             const inferise_storage_options *options,
+zigstorage_error zigstorage_move(zigstorage_node *node,
+                                             zigstorage_node *destination,
+                                             const zigstorage_options *options,
                                              void *context,
-                                             inferise_storage_completion completion);
+                                             zigstorage_completion completion);
 
 /*
  * Resolves the address through every symbolic link.
  *
- * Reports the canonical address in the result's bytes, as inferise_storage_move
- * reports where an asset landed: the text to hand to inferise_storage_node_create
+ * Reports the canonical address in the result's bytes, as zigstorage_move
+ * reports where an asset landed: the text to hand to zigstorage_node_create
  * for a handle at it. The address keeps the node's scheme, so a container:// node
  * answers a container:// address, and one whose links lead out of the container
  * reports INVALID_URL. NOT_FOUND when nothing is there, a dangling link included;
@@ -951,16 +951,16 @@ inferise_storage_error inferise_storage_move(inferise_storage_node *node,
  * - `completion`: Invoked exactly once; `bytes`/`length` carry the address.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_resolve(inferise_storage_node *node,
-                                                const inferise_storage_options *options,
+zigstorage_error zigstorage_resolve(zigstorage_node *node,
+                                                const zigstorage_options *options,
                                                 void *context,
-                                                inferise_storage_completion completion);
+                                                zigstorage_completion completion);
 
 /*
  * Reports whether anything exists at the address.
  *
  * Answers presence without moving bytes. A zero-length asset exists, so a caller
- * deciding whether there is anything worth reading wants inferise_storage_is_empty
+ * deciding whether there is anything worth reading wants zigstorage_is_empty
  * instead. A directory address answers true on the local backends, which is what
  * makes it usable before a walk.
  *
@@ -970,10 +970,10 @@ inferise_storage_error inferise_storage_resolve(inferise_storage_node *node,
  * - `completion`: Invoked exactly once; `present` carries the answer.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
-                                               const inferise_storage_options *options,
+zigstorage_error zigstorage_exists(zigstorage_node *node,
+                                               const zigstorage_options *options,
                                                void *context,
-                                               inferise_storage_completion completion);
+                                               zigstorage_completion completion);
 
 /*
  * Reports the bytes free to this user on the volume holding the address.
@@ -990,10 +990,10 @@ inferise_storage_error inferise_storage_exists(inferise_storage_node *node,
  * - `completion`: Invoked exactly once; `value` carries the bytes when `present`.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_available_space(inferise_storage_node *node,
-                                                        const inferise_storage_options *options,
+zigstorage_error zigstorage_available_space(zigstorage_node *node,
+                                                        const zigstorage_options *options,
                                                         void *context,
-                                                        inferise_storage_completion completion);
+                                                        zigstorage_completion completion);
 
 /*
  * Reports whether the asset is present but holds no bytes.
@@ -1010,17 +1010,17 @@ inferise_storage_error inferise_storage_available_space(inferise_storage_node *n
  * - `completion`: Invoked exactly once; `present` carries the answer.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_is_empty(inferise_storage_node *node,
-                                                 const inferise_storage_options *options,
+zigstorage_error zigstorage_is_empty(zigstorage_node *node,
+                                                 const zigstorage_options *options,
                                                  void *context,
-                                                 inferise_storage_completion completion);
+                                                 zigstorage_completion completion);
 
 /*
  * Populates the node's attributes in place.
  *
  * Size, type, and timestamps without moving the body, which is the whole reason to
  * ask rather than read; the values are then read back with
- * inferise_storage_node_attributes. Reports NOT_FOUND when nothing is there, so
+ * zigstorage_node_attributes. Reports NOT_FOUND when nothing is there, so
  * absent attributes are never reported as zeroes. `created` is always absent for
  * file:// and http://, neither of which carries a creation time. Invalidates any
  * attribute string previously borrowed from the node.
@@ -1031,10 +1031,10 @@ inferise_storage_error inferise_storage_is_empty(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *node,
-                                                         const inferise_storage_options *options,
+zigstorage_error zigstorage_fetch_attributes(zigstorage_node *node,
+                                                         const zigstorage_options *options,
                                                          void *context,
-                                                         inferise_storage_completion completion);
+                                                         zigstorage_completion completion);
 
 /*
  * Creates the directory the node addresses, and every missing parent above it.
@@ -1056,17 +1056,17 @@ inferise_storage_error inferise_storage_fetch_attributes(inferise_storage_node *
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_create_directory(inferise_storage_node *node,
+zigstorage_error zigstorage_create_directory(zigstorage_node *node,
                                                          uint32_t mode,
                                                          bool has_mode,
-                                                         const inferise_storage_options *options,
+                                                         const zigstorage_options *options,
                                                          void *context,
-                                                         inferise_storage_completion completion);
+                                                         zigstorage_completion completion);
 
 /*
  * Removes the directory the node addresses and everything beneath it.
  *
- * The recursive counterpart to inferise_storage_remove, which stays asset-only.
+ * The recursive counterpart to zigstorage_remove, which stays asset-only.
  * Reports NOT_FOUND when nothing is there and NOT_A_DIRECTORY when the address names
  * an asset or a symbolic link, which is never followed; a link inside the tree is
  * unlinked rather than descended, so nothing outside the directory is touched. An
@@ -1081,10 +1081,10 @@ inferise_storage_error inferise_storage_create_directory(inferise_storage_node *
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_remove_tree(inferise_storage_node *node,
-                                                    const inferise_storage_options *options,
+zigstorage_error zigstorage_remove_tree(zigstorage_node *node,
+                                                    const zigstorage_options *options,
                                                     void *context,
-                                                    inferise_storage_completion completion);
+                                                    zigstorage_completion completion);
 
 /*
  * Sets the POSIX mode of the asset or directory the node addresses.
@@ -1100,11 +1100,11 @@ inferise_storage_error inferise_storage_remove_tree(inferise_storage_node *node,
  * - `completion`: Invoked exactly once when the operation finishes.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_set_permissions(inferise_storage_node *node,
+zigstorage_error zigstorage_set_permissions(zigstorage_node *node,
                                                         uint32_t mode,
-                                                        const inferise_storage_options *options,
+                                                        const zigstorage_options *options,
                                                         void *context,
-                                                        inferise_storage_completion completion);
+                                                        zigstorage_completion completion);
 
 /* -------------------------------------------------------------------------- */
 /* Enumeration                                                                 */
@@ -1119,7 +1119,7 @@ inferise_storage_error inferise_storage_set_permissions(inferise_storage_node *n
  * Pull-based rather than completion-based, because a disk walk recurses and one page
  * of results can be arbitrarily large: the consumer decides when to advance. The walk
  * is recursive, yields only assets and never the directories between them, and must be
- * released with inferise_storage_enumerate_close even when abandoned part-way. A
+ * released with zigstorage_enumerate_close even when abandoned part-way. A
  * memory:// walk reflects the store as it stood when it opened, while a disk walk is
  * live, so an entry created or removed mid-walk may or may not appear. http:// reports
  * UNSUPPORTED, having no listing verb at all.
@@ -1129,19 +1129,19 @@ inferise_storage_error inferise_storage_set_permissions(inferise_storage_node *n
  * - `out`: Where the open walk is written; untouched on failure.
  * - Returns: OK, or the code for why the walk could not be opened.
  */
-inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *node,
-                                                       const inferise_storage_options *options,
-                                                       inferise_storage_iterator **out);
+zigstorage_error zigstorage_enumerate_open(zigstorage_node *node,
+                                                       const zigstorage_options *options,
+                                                       zigstorage_iterator **out);
 
 /*
  * Lists the immediate children of the directory the node addresses, off the
  * caller's thread.
  *
- * inferise_storage_list_open with the work on the library's pool: the children
+ * zigstorage_list_open with the work on the library's pool: the children
  * arrive in the completion's `bytes` as their canonical addresses, one per line and
  * separated by '\n' — no canonical address can hold one — owned by the caller and
- * released with inferise_storage_free. An empty directory delivers no bytes. Fails as
- * inferise_storage_list_open does.
+ * released with zigstorage_free. An empty directory delivers no bytes. Fails as
+ * zigstorage_list_open does.
  *
  * - `node`: The directory whose children are listed.
  * - `options`: Per-call overrides, or null for the process defaults.
@@ -1149,21 +1149,21 @@ inferise_storage_error inferise_storage_enumerate_open(inferise_storage_node *no
  * - `completion`: Invoked exactly once; `bytes`/`length` carry the addresses.
  * - Returns: OK once the operation is submitted, or the code for why it was not.
  */
-inferise_storage_error inferise_storage_list(inferise_storage_node *node,
-                                             const inferise_storage_options *options,
+zigstorage_error zigstorage_list(zigstorage_node *node,
+                                             const zigstorage_options *options,
                                              void *context,
-                                             inferise_storage_completion completion);
+                                             zigstorage_completion completion);
 
 /*
  * Opens a listing of the immediate children of the directory the node addresses.
  *
- * One level, unlike inferise_storage_enumerate_open, and directories are included:
+ * One level, unlike zigstorage_enumerate_open, and directories are included:
  * a child directory's URL ends in a separator, so a handle built from it reports
- * inferise_storage_node_is_directory true. Each URL is built from the node's own
+ * zigstorage_node_is_directory true. Each URL is built from the node's own
  * address, so it stays in the node's scheme and beneath its root. The children are
  * collected here, in no guaranteed order, so advancing does no I/O. Read them with
- * inferise_storage_enumerate_next and release the listing with
- * inferise_storage_enumerate_close, exactly as a walk. Reports NOT_FOUND when the
+ * zigstorage_enumerate_next and release the listing with
+ * zigstorage_enumerate_close, exactly as a walk. Reports NOT_FOUND when the
  * directory does not exist — on memory://, when nothing is stored beneath it — and
  * NOT_A_DIRECTORY when an asset occupies the address. bundle:// and http:// report
  * UNSUPPORTED.
@@ -1173,9 +1173,9 @@ inferise_storage_error inferise_storage_list(inferise_storage_node *node,
  * - `out`: Where the open listing is written; untouched on failure.
  * - Returns: OK, or the code for why the listing could not be opened.
  */
-inferise_storage_error inferise_storage_list_open(inferise_storage_node *node,
-                                                  const inferise_storage_options *options,
-                                                  inferise_storage_iterator **out);
+zigstorage_error zigstorage_list_open(zigstorage_node *node,
+                                                  const zigstorage_options *options,
+                                                  zigstorage_iterator **out);
 
 /*
  * Opens the file behind the address as a raw handle, which the caller then owns.
@@ -1197,12 +1197,12 @@ inferise_storage_error inferise_storage_list_open(inferise_storage_node *node,
  *   on POSIX, CloseHandle on Windows.
  * - Returns: OK, or the code for why the file could not be opened.
  */
-inferise_storage_error inferise_storage_open_file(inferise_storage_node *node,
-                                                  inferise_storage_open_mode mode,
+zigstorage_error zigstorage_open_file(zigstorage_node *node,
+                                                  zigstorage_open_mode mode,
                                                   bool create,
                                                   bool truncate,
-                                                  const inferise_storage_options *options,
-                                                  inferise_storage_file *out);
+                                                  const zigstorage_options *options,
+                                                  zigstorage_file *out);
 
 /*
  * Advances the walk by one asset, or the listing by one child.
@@ -1217,7 +1217,7 @@ inferise_storage_error inferise_storage_open_file(inferise_storage_node *node,
  * - `length`: Where that URL's byte count is written, or 0 once exhausted.
  * - Returns: OK, or the code for why the walk could not advance.
  */
-inferise_storage_error inferise_storage_enumerate_next(inferise_storage_iterator *iterator,
+zigstorage_error zigstorage_enumerate_next(zigstorage_iterator *iterator,
                                                        const uint8_t **url,
                                                        size_t *length);
 
@@ -1227,14 +1227,14 @@ inferise_storage_error inferise_storage_enumerate_next(inferise_storage_iterator
  * Required even on a walk abandoned part-way, because a disk walk holds an open
  * directory handle that nothing else will close. Every URL previously yielded is
  * invalid afterwards. A null pointer is accepted and does nothing, and the call works
- * after inferise_storage_deinit.
+ * after zigstorage_deinit.
  *
  * - `iterator`: The walk to release, or null to do nothing.
  */
-void inferise_storage_enumerate_close(inferise_storage_iterator *iterator);
+void zigstorage_enumerate_close(zigstorage_iterator *iterator);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* INFERISE_STORAGE_H */
+#endif /* ZIGSTORAGE_H */

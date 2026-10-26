@@ -1,4 +1,4 @@
-import CInferiseStorage
+import CZigStorage
 import Foundation
 
 /// The `memory://` backend façade.
@@ -32,6 +32,6 @@ public struct StorageMemoryService: StorageServiceProtocol {
     /// commits — call this with no live nodes.
     public static func reset() {
         StorageRuntimeService.activate()
-        inferise_storage_memory_reset()
+        zigstorage_memory_reset()
     }
 }
