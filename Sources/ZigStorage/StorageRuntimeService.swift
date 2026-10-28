@@ -3,7 +3,7 @@ import Foundation
 import os
 
 /// Diagnostics from the Zig core, forwarded into the unified logging system.
-private let storageLog: Logger = Logger(subsystem: "com.marclavergne.storage", category: "ZigStorage")
+private let storageLog: Logger = Logger(subsystem: "com.example.zigstorage", category: "ZigStorage")
 
 /// Receives the Zig core's diagnostics and re-emits them through `os.Logger`,
 /// preserving the subsystem and category the package has always used.
