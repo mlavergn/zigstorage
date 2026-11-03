@@ -1252,7 +1252,7 @@ pub const FileBackend = struct {
     /// - `path`: The node's decoded path, relative to the root it is joined onto.
     /// - Returns: Whether the path stays inside.
     pub fn isConfined(path: []const u8) bool {
-        return Self.isConfinedOn(path, mod.is_windows);
+        return Self.isConfinedOn(path, mod.Platform.is_windows);
     }
 
     /// `isConfined` for a chosen platform, so the Windows rules are testable on any.
@@ -1993,7 +1993,7 @@ test "file backend passes the conformance suite" {
     const prefix = try temp.url("");
     defer allocator.free(prefix);
 
-    try mod.Conformance.runAll(mod.FileBackend, &backend, allocator, io, prefix);
+    try mod.BackendConformance.runAll(mod.FileBackend, &backend, allocator, io, prefix);
 }
 
 /// Reads the permission bits of `path` straight from the filesystem.
@@ -2010,7 +2010,7 @@ fn modeOf(io: std.Io, path: []const u8) !u32 {
 }
 
 test "file backend creates a directory tree with an exact leaf mode" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2071,7 +2071,7 @@ test "file backend refuses a directory where an asset stands" {
 }
 
 test "file backend sets the mode of an asset and a directory" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2197,7 +2197,7 @@ test "file backend lists one level, marking directories" {
 }
 
 test "file backend removes a tree without following a link out of it" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2689,7 +2689,7 @@ const HomeEnviron = struct {
     /// - `home`: The directory `HOME` names.
     /// - Returns: The initialised value; `SkipZigTest` on Windows.
     fn init(allocator: std.mem.Allocator, home: []const u8) !Self {
-        if (comptime mod.is_windows) return error.SkipZigTest;
+        if (comptime mod.Platform.is_windows) return error.SkipZigTest;
         const entry = try allocator.printSentinel("HOME={s}", .{home}, 0);
         errdefer allocator.free(entry);
 
@@ -2708,7 +2708,7 @@ const HomeEnviron = struct {
     ///
     /// - Returns: The stand-in environment.
     fn environ(self: *const Self) std.process.Environ {
-        return if (comptime mod.is_windows) .empty else .{ .block = .{ .slice = self.entries } };
+        return if (comptime mod.Platform.is_windows) .empty else .{ .block = .{ .slice = self.entries } };
     }
 };
 
@@ -2872,7 +2872,7 @@ test "a home address without a home in the environment is refused" {
 }
 
 test "available space is reported for a path and one not yet created" {
-    if (comptime !mod.is_darwin) return error.SkipZigTest;
+    if (comptime !mod.Platform.is_darwin) return error.SkipZigTest;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -2887,7 +2887,7 @@ test "available space is reported for a path and one not yet created" {
 }
 
 test "available space beneath an unreachable directory is refused, not measured above it" {
-    if (comptime !mod.is_darwin) return error.SkipZigTest;
+    if (comptime !mod.Platform.is_darwin) return error.SkipZigTest;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     try scratch.tmp.dir.createDir(std.testing.io, "sealed", .default_dir);
@@ -2932,7 +2932,7 @@ test "file backend refuses to remove a tree named by a dot leaf" {
 }
 
 test "a session commit keeps the mode of the asset it replaces" {
-    if (comptime mod.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -2956,7 +2956,7 @@ test "a session commit keeps the mode of the asset it replaces" {
 }
 
 test "a file the process cannot open still exists and can be removed" {
-    if (comptime mod.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -3011,7 +3011,7 @@ test "concurrent appends through one node all land" {
 }
 
 test "a rooted backend refuses to read or write through a link that leads out" {
-    if (comptime mod.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3081,7 +3081,7 @@ test "the confinement check reads a backslash as a separator on windows" {
 }
 
 test "file backend removes a dangling link and a link to a directory as links" {
-    if (comptime mod.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();

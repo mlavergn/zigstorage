@@ -523,7 +523,7 @@ fn fixtureBundle(allocator: std.mem.Allocator) ![]const u8 {
 }
 
 test "bundle backend resolves a root resource" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -544,7 +544,7 @@ test "bundle backend resolves a root resource" {
 }
 
 test "bundle backend resolves a subdirectory resource" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -565,7 +565,7 @@ test "bundle backend resolves a subdirectory resource" {
 }
 
 test "bundle backend falls back from a subdirectory to a flat lookup" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -588,7 +588,7 @@ test "bundle backend falls back from a subdirectory to a flat lookup" {
 }
 
 test "bundle backend resolves a resource with no extension" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -609,7 +609,7 @@ test "bundle backend resolves a resource with no extension" {
 }
 
 test "bundle backend reports a missing resource as not found" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -654,12 +654,12 @@ test "bundle backend refuses the directory operations" {
     var backend = mod.BundleBackend.init(allocator);
     defer backend.deinit();
 
-    try mod.Conformance.runDirectoryUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
-    try mod.Conformance.runFileUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
+    try mod.BackendConformance.runDirectoryUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
+    try mod.BackendConformance.runFileUnsupported(mod.BundleBackend, &backend, allocator, std.testing.io, "bundle://");
 }
 
 test "bundle backend rejects an unknown bundle identifier" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -675,7 +675,7 @@ test "bundle backend rejects an unknown bundle identifier" {
 }
 
 test "bundle backend populates attributes from the resolved resource" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -696,7 +696,7 @@ test "bundle backend populates attributes from the resolved resource" {
 }
 
 test "bundle backend reports an address that is not utf-8 as malformed" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

@@ -1245,8 +1245,8 @@ test "memory backend passes the conformance suite" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    try mod.Conformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
-    try mod.Conformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+    try mod.BackendConformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+    try mod.BackendConformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
 }
 
 test "memory backend has no temp files to remove" {

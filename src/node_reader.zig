@@ -131,7 +131,7 @@ test "node reader yields nothing from an empty asset and keeps the error behind 
 }
 
 test "node reader pulls a file asset through a decompressor" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     var scratch = try mod.Scratch.init();

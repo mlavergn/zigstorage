@@ -1680,8 +1680,8 @@ test "http refuses the directory operations" {
     defer backend.deinit();
 
     // Decided before any request would be built, so no server is needed.
-    try mod.Conformance.runDirectoryUnsupported(mod.HttpBackend, &backend, allocator, std.testing.io, "https://example.com");
-    try mod.Conformance.runFileUnsupported(mod.HttpBackend, &backend, allocator, std.testing.io, "https://example.com");
+    try mod.BackendConformance.runDirectoryUnsupported(mod.HttpBackend, &backend, allocator, std.testing.io, "https://example.com");
+    try mod.BackendConformance.runFileUnsupported(mod.HttpBackend, &backend, allocator, std.testing.io, "https://example.com");
 }
 
 test "http sends nothing while a session is being built" {
@@ -2138,7 +2138,7 @@ test "http asks for a range and a size of the bytes as stored" {
 }
 
 test "http downloads into a file through a node writer, counting as it goes" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2255,7 +2255,7 @@ test "http reports a sink that refuses the body as permanent" {
 }
 
 test "http leaves a file as it was when its download fails" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2385,7 +2385,7 @@ test "http treats a trailing slash as an ordinary address" {
     defer node.deinit();
 
     // The local backends refuse the byte operations on an address ending in `/`
-    // — `conformance.zig` binds them to it. HTTP has no directories, so refusing
+    // — `backend_conformance.zig` binds them to it. HTTP has no directories, so refusing
     // here would make a perfectly ordinary URL unaddressable.
     try std.testing.expect(node.isDirectory());
     try node.open();

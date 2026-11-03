@@ -195,7 +195,7 @@ Everything operating-system-specific sits behind one `Platform` interface with a
 implementation per folder, chosen at compile time; a test holds the three to identical
 declarations, so a platform cannot drift from the others unnoticed.
 
-`src/conformance.zig` is the executable specification, generic over the backend and run
+`src/backend_conformance.zig` is the executable specification, generic over the backend and run
 against each writable local one, so a behavioural change has to hold everywhere or the
 build fails.
 

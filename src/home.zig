@@ -32,7 +32,7 @@ pub const Home = struct {
     /// - Returns: The home directory, borrowed from `environ_map`, or null when it
     ///   names none.
     pub fn fromMap(environ_map: *const std.process.Environ.Map) ?[]const u8 {
-        return Self.lookup(environ_map, mod.is_windows);
+        return Self.lookup(environ_map, mod.Platform.is_windows);
     }
 
     /// Applies the rule with the platform as a parameter, so both branches are
@@ -92,7 +92,7 @@ test "home treats an empty value as absent" {
 
 test "home reads the process environment" {
     // Windows has no environment block to stand in for; see `fakeEnviron`.
-    if (comptime mod.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     const environ: std.process.Environ = .{ .block = .{ .slice = &.{"HOME=/home/tester"} } };

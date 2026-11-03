@@ -428,9 +428,9 @@ pub const Server = struct {
     ///
     /// - `url`: The address to open.
     fn openInBrowser(self: *const Self, url: []const u8) void {
-        const argv: []const []const u8 = if (mod.zigstorage.is_darwin)
+        const argv: []const []const u8 = if (mod.zigstorage.Platform.is_darwin)
             &.{ "open", url }
-        else if (mod.zigstorage.is_windows)
+        else if (mod.zigstorage.Platform.is_windows)
             // The empty argument is the window title `start` expects before a URL;
             // without it the url is consumed as the title and nothing opens.
             &.{ "cmd", "/c", "start", "", url }
@@ -579,7 +579,7 @@ test "every storage error maps onto a status" {
 
 test "a configured port outside the user range is ignored" {
     // A stand-in environment is a POSIX block; Windows can only name the real one.
-    if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const Case = struct {
         const Self = @This();

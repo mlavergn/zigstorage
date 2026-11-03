@@ -154,7 +154,7 @@ pub fn main(init: std.process.Init) !void {
 
     try out.print("\nbackends: memory, file, container, bundle\n", .{});
     try out.print("bundle:// resolves through CoreFoundation: {s}\n", .{
-        if (mod.is_darwin) "available on this platform" else "unavailable on this platform",
+        if (mod.Platform.is_darwin) "available on this platform" else "unavailable on this platform",
     });
     try out.flush();
 }

@@ -12,6 +12,15 @@ const mod = @import("module.zig");
 pub const Platform = struct {
     const Self = @This();
 
+    /// Whether this is the Darwin platform, where `bundle://` is served through
+    /// CoreFoundation. Elsewhere the bundle backend keeps its shape and reports
+    /// `Unsupported`.
+    pub const is_darwin: bool = false;
+
+    /// Whether this is the Windows platform, where path and rename semantics
+    /// diverge from POSIX.
+    pub const is_windows: bool = false;
+
     /// Hands back the process environment, as libc publishes it.
     ///
     /// **Hand-declared, because 0.17 leaves no other route.** `std.process.Environ`
@@ -158,7 +167,7 @@ pub const Platform = struct {
 
 test "linux platform puts a container under the xdg data directory" {
     // Windows has no environment block to stand in for.
-    if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     const xdg: std.process.Environ = .{ .block = .{ .slice = &.{ "HOME=/home/tester", "XDG_DATA_HOME=/data" } } };

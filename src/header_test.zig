@@ -446,7 +446,7 @@ test "c surface applies a call's options to that call alone" {
 }
 
 test "c surface drops a container override once a call stops carrying it" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -475,7 +475,7 @@ test "c surface drops a container override once a call stops carrying it" {
 }
 
 test "c surface confines file:// beneath a root and reports port and query" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -526,7 +526,7 @@ test "c surface refuses an enum value it does not name" {
 }
 
 test "c surface creates a directory, sets its mode, and lists it" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(null))));
     defer c.zigstorage_deinit();
 
@@ -638,7 +638,7 @@ test "c surface removes a tree and refuses an asset" {
 }
 
 test "c surface addresses a path, opens its file, and resolves a link to it" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(null))));
     defer c.zigstorage_deinit();
 
@@ -711,14 +711,14 @@ test "c surface reports available space, and unknown where there is no volume" {
     c.zigstorage_deinit();
 
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, measured.code);
-    try std.testing.expectEqual(mod.is_darwin, measured.present);
-    if (mod.is_darwin) try std.testing.expect(measured.value > 0);
+    try std.testing.expectEqual(mod.Platform.is_darwin, measured.present);
+    if (mod.Platform.is_darwin) try std.testing.expect(measured.value > 0);
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, unknown.code);
     try std.testing.expect(!unknown.present);
 }
 
 test "c surface keeps a node's container root through a deinit" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();

@@ -17,6 +17,15 @@ const mod = @import("module.zig");
 pub const Platform = struct {
     const Self = @This();
 
+    /// Whether this is the Darwin platform, where `bundle://` is served through
+    /// CoreFoundation. Elsewhere the bundle backend keeps its shape and reports
+    /// `Unsupported`.
+    pub const is_darwin: bool = false;
+
+    /// Whether this is the Windows platform, where path and rename semantics
+    /// diverge from POSIX.
+    pub const is_windows: bool = true;
+
     /// Hands back the process environment.
     ///
     /// Needs no declaration: the block reads the process environment through the
@@ -204,7 +213,7 @@ test "windows platform names an application without its extension" {
 
 test "windows platform puts a container under the roaming application data" {
     // Windows itself has no environment block to stand in for.
-    if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     const appdata: std.process.Environ = .{ .block = .{ .slice = &.{"APPDATA=C:\\Users\\me\\AppData\\Roaming"} } };

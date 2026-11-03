@@ -92,12 +92,12 @@ fn Context(comptime Backend: type) type {
         /// The round trip everything else depends on. If a backend cannot return what it
         /// was given, no other guarantee here means anything.
         fn createAndRead(self: *const Self) !void {
-            var asset = try self.seed("round-trip.bin", Conformance.payload);
+            var asset = try self.seed("round-trip.bin", BackendConformance.payload);
             defer asset.deinit();
 
             const bytes = try self.readAll(&asset);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that a session over an existing asset substitutes the new
@@ -125,11 +125,11 @@ fn Context(comptime Backend: type) type {
             var asset = try self.node("streamed.bin");
             defer asset.deinit();
 
-            try self.streamInto(&asset, Conformance.payload);
+            try self.streamInto(&asset, BackendConformance.payload);
 
             const bytes = try self.readAll(&asset);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that a streamed session replaces existing contents on the
@@ -169,7 +169,7 @@ fn Context(comptime Backend: type) type {
         /// caller reading at an offset indexes the result from zero rather than
         /// having to subtract the offset it asked for.
         fn readSliceIsRebased(self: *const Self) !void {
-            var asset = try self.seed("slice.bin", Conformance.payload);
+            var asset = try self.seed("slice.bin", BackendConformance.payload);
             defer asset.deinit();
 
             const bytes = try self.backend.read(self.io, &asset, .{
@@ -189,7 +189,7 @@ fn Context(comptime Backend: type) type {
         /// rather than a failure, so a caller walking an asset in slices stops naturally
         /// instead of having to predict the end.
         fn readPastEndIsEmpty(self: *const Self) !void {
-            var asset = try self.seed("past-end.bin", Conformance.payload);
+            var asset = try self.seed("past-end.bin", BackendConformance.payload);
             defer asset.deinit();
 
             const bytes = try self.backend.read(self.io, &asset, .{ .offset = 99 });
@@ -203,7 +203,7 @@ fn Context(comptime Backend: type) type {
         /// The two reads are one contract with two shapes. A caller choosing the streamed
         /// one to bound memory must not be choosing different bytes.
         fn streamMatchesRead(self: *const Self) !void {
-            var asset = try self.seed("stream.bin", Conformance.payload);
+            var asset = try self.seed("stream.bin", BackendConformance.payload);
             defer asset.deinit();
 
             var sink: std.Io.Writer.Allocating = .init(self.allocator);
@@ -237,7 +237,7 @@ fn Context(comptime Backend: type) type {
         /// Editing part of a large asset must not rewrite the rest, which is the whole
         /// reason the in-place mutations exist alongside sessions.
         fn writeOverwritesInPlace(self: *const Self) !void {
-            var asset = try self.seed("write-inplace.bin", Conformance.payload);
+            var asset = try self.seed("write-inplace.bin", BackendConformance.payload);
             defer asset.deinit();
 
             try self.backend.write(self.io, &asset, "AB", 4, mod.Range.unlimited);
@@ -283,7 +283,7 @@ fn Context(comptime Backend: type) type {
         /// The cap lets a caller lay down part of a buffer it already holds, without
         /// slicing it first — so the cap has to bound the write rather than being advice.
         fn writeHonoursLengthCap(self: *const Self) !void {
-            var asset = try self.seed("write-cap.bin", Conformance.payload);
+            var asset = try self.seed("write-cap.bin", BackendConformance.payload);
             defer asset.deinit();
 
             try self.backend.write(self.io, &asset, "ABCDEF", 0, 2);
@@ -479,14 +479,14 @@ fn Context(comptime Backend: type) type {
         /// on all four, so a caller iterating mixed schemes never special-cases
         /// the two that cannot hold a pending write.
         fn saveLeavesContentsUnchanged(self: *const Self) !void {
-            var asset = try self.seed("sync-barrier.bin", Conformance.payload);
+            var asset = try self.seed("sync-barrier.bin", BackendConformance.payload);
             defer asset.deinit();
 
             try self.backend.save(self.io, &asset);
 
             const bytes = try self.readAll(&asset);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
 
             // Still a barrier after unsynced mutations, which is the case it
             // exists for: batch the writes, pay one device round trip.
@@ -495,7 +495,7 @@ fn Context(comptime Backend: type) type {
 
             const after = try self.readAll(&asset);
             defer self.allocator.free(after);
-            try std.testing.expectEqualStrings(Conformance.payload ++ "xy", after);
+            try std.testing.expectEqualStrings(BackendConformance.payload ++ "xy", after);
         }
 
         /// Asserts that appending to an asset that does not exist fails with
@@ -534,7 +534,7 @@ fn Context(comptime Backend: type) type {
         /// The only way to make an asset smaller without rewriting it, which neither a
         /// session nor a write can express.
         fn truncateShrinks(self: *const Self) !void {
-            var asset = try self.seed("truncate.bin", Conformance.payload);
+            var asset = try self.seed("truncate.bin", BackendConformance.payload);
             defer asset.deinit();
 
             try self.backend.truncate(self.io, &asset, 4);
@@ -594,7 +594,7 @@ fn Context(comptime Backend: type) type {
         /// The contents arrive whole at the new address and nothing is left at the
         /// old one, which is the whole of what a move promises.
         fn moveRenamesWhenTheTargetIsAbsent(self: *const Self) !void {
-            var source = try self.seed("move-from.bin", Conformance.payload);
+            var source = try self.seed("move-from.bin", BackendConformance.payload);
             defer source.deinit();
             var target = try self.node("move-to.bin");
             defer target.deinit();
@@ -605,7 +605,7 @@ fn Context(comptime Backend: type) type {
 
             const bytes = try self.readAll(&landed);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
             try std.testing.expectError(
                 mod.StorageError.NotFound,
                 self.backend.read(self.io, &source, .all),
@@ -618,7 +618,7 @@ fn Context(comptime Backend: type) type {
         /// race-free anyway — the session design already rejected that guarantee
         /// as illusory, and the same reasoning holds here.
         fn moveReplacesAnExistingTarget(self: *const Self) !void {
-            var source = try self.seed("replace-from.bin", Conformance.payload);
+            var source = try self.seed("replace-from.bin", BackendConformance.payload);
             defer source.deinit();
             var target = try self.seed("replace-to.bin", "displaced");
             defer target.deinit();
@@ -628,7 +628,7 @@ fn Context(comptime Backend: type) type {
 
             const bytes = try self.readAll(&landed);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that a destination which is already a directory takes the asset
@@ -639,7 +639,7 @@ fn Context(comptime Backend: type) type {
         fn moveNestsIntoAnExistingDirectory(self: *const Self) !void {
             var occupant = try self.seed("nest-dir/keep.bin", "keep");
             defer occupant.deinit();
-            var source = try self.seed("nest-me.bin", Conformance.payload);
+            var source = try self.seed("nest-me.bin", BackendConformance.payload);
             defer source.deinit();
             var directory = try self.node("nest-dir/");
             defer directory.deinit();
@@ -653,7 +653,7 @@ fn Context(comptime Backend: type) type {
 
             const bytes = try self.readAll(&landed);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that moving an asset onto its own address leaves it alone.
@@ -662,7 +662,7 @@ fn Context(comptime Backend: type) type {
         /// that copy before deleting would otherwise delete exactly what they had
         /// just written.
         fn moveOntoItselfDoesNothing(self: *const Self) !void {
-            var source = try self.seed("move-self.bin", Conformance.payload);
+            var source = try self.seed("move-self.bin", BackendConformance.payload);
             defer source.deinit();
             var same = try self.node("move-self.bin");
             defer same.deinit();
@@ -672,7 +672,7 @@ fn Context(comptime Backend: type) type {
 
             const bytes = try self.readAll(&landed);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that a move will not create the directory above its target.
@@ -680,7 +680,7 @@ fn Context(comptime Backend: type) type {
         /// `mv` refuses rather than building the tree, and so does this — which
         /// makes `move` stricter than a session, the one place the two disagree.
         fn moveOntoAnAbsentParentIsNotFound(self: *const Self) !void {
-            var source = try self.seed("orphan.bin", Conformance.payload);
+            var source = try self.seed("orphan.bin", BackendConformance.payload);
             defer source.deinit();
             var target = try self.node("no-such-directory/orphan.bin");
             defer target.deinit();
@@ -701,7 +701,7 @@ fn Context(comptime Backend: type) type {
         /// and then unreachable, because every byte operation on such an address is
         /// refused.
         fn moveOntoAnAbsentDirectoryIsNotFound(self: *const Self) !void {
-            var source = try self.seed("into-nothing.bin", Conformance.payload);
+            var source = try self.seed("into-nothing.bin", BackendConformance.payload);
             defer source.deinit();
             var target = try self.node("no-such-directory/");
             defer target.deinit();
@@ -715,7 +715,7 @@ fn Context(comptime Backend: type) type {
             // nothing can read.
             const bytes = try self.readAll(&source);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that moving something that is not there fails.
@@ -736,7 +736,7 @@ fn Context(comptime Backend: type) type {
         /// One `rename(2)` on disk and one hold of the store lock in memory, so
         /// the subtree arrives whole rather than entry by entry.
         fn moveRelocatesADirectoryTree(self: *const Self) !void {
-            var leaf = try self.seed("tree-src/deep/leaf.bin", Conformance.payload);
+            var leaf = try self.seed("tree-src/deep/leaf.bin", BackendConformance.payload);
             defer leaf.deinit();
             var source = try self.node("tree-src/");
             defer source.deinit();
@@ -751,7 +751,7 @@ fn Context(comptime Backend: type) type {
             defer moved.deinit();
             const bytes = try self.readAll(&moved);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
 
             try std.testing.expectError(
                 mod.StorageError.NotFound,
@@ -772,7 +772,7 @@ fn Context(comptime Backend: type) type {
         /// The nested spelling has to come from the medium too, so the address it
         /// lands at is a directory address whichever way the source was written.
         fn moveRelocatesADirectoryAddressedWithoutASlash(self: *const Self) !void {
-            var leaf = try self.seed("bare-src/leaf.bin", Conformance.payload);
+            var leaf = try self.seed("bare-src/leaf.bin", BackendConformance.payload);
             defer leaf.deinit();
             var host = try self.seed("bare-dst/keep.bin", "keep");
             defer host.deinit();
@@ -795,7 +795,7 @@ fn Context(comptime Backend: type) type {
             defer moved.deinit();
             const bytes = try self.readAll(&moved);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
 
             try std.testing.expectError(
                 mod.StorageError.NotFound,
@@ -887,12 +887,12 @@ fn Context(comptime Backend: type) type {
         /// Size and timestamps without reading the body, which is the entire reason to ask
         /// rather than read.
         fn fetchAttributesPopulatesSize(self: *const Self) !void {
-            var asset = try self.seed("attrs.bin", Conformance.payload);
+            var asset = try self.seed("attrs.bin", BackendConformance.payload);
             defer asset.deinit();
 
             asset.clearAttributes();
             try self.backend.fetchAttributes(self.io, &asset);
-            try std.testing.expectEqual(@as(?u64, Conformance.payload.len), asset.size);
+            try std.testing.expectEqual(@as(?u64, BackendConformance.payload.len), asset.size);
             // Every backend records a modification time; only creation time
             // varies, so the suite asserts the one both can honour.
             try std.testing.expect(asset.modified != null);
@@ -1162,7 +1162,7 @@ fn Context(comptime Backend: type) type {
         /// A listing is only useful if what it yields can be addressed again, by
         /// this backend, without the caller rebuilding anything.
         fn listedAddressesRoundTrip(self: *const Self) !void {
-            var asset = try self.seed("ls-trip/asset.bin", Conformance.payload);
+            var asset = try self.seed("ls-trip/asset.bin", BackendConformance.payload);
             defer asset.deinit();
 
             const urls = try self.collectListing("ls-trip/");
@@ -1174,7 +1174,7 @@ fn Context(comptime Backend: type) type {
             try std.testing.expect(listed.eql(&asset));
             const bytes = try self.readAll(&listed);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that listing a directory that is not there fails with
@@ -1258,7 +1258,7 @@ fn Context(comptime Backend: type) type {
         /// `remove` is the asset operation; a recursive removal aimed at a file is a
         /// caller who meant something else, and deleting it anyway would hide that.
         fn removeTreeOnAnAssetIsNotADirectory(self: *const Self) !void {
-            var asset = try self.seed("rmtree-asset.bin", Conformance.payload);
+            var asset = try self.seed("rmtree-asset.bin", BackendConformance.payload);
             defer asset.deinit();
             try std.testing.expectError(
                 mod.StorageError.NotADirectory,
@@ -1267,7 +1267,7 @@ fn Context(comptime Backend: type) type {
 
             const bytes = try self.readAll(&asset);
             defer self.allocator.free(bytes);
-            try std.testing.expectEqualStrings(Conformance.payload, bytes);
+            try std.testing.expectEqualStrings(BackendConformance.payload, bytes);
         }
 
         /// Asserts that listing an asset fails with `NotADirectory`.
@@ -1306,7 +1306,7 @@ fn Context(comptime Backend: type) type {
 /// asserts that a write populates the node's attributes: memory does, disk
 /// deliberately does not, and attributes are therefore always checked through
 /// `fetchAttributes`.
-pub const Conformance = struct {
+pub const BackendConformance = struct {
     const Self = @This();
 
     /// Bytes used by the round-trip cases.

@@ -723,7 +723,7 @@ test "json format tells an absent asset from an unreadable one" {
 }
 
 test "json format setKey keeps siblings when the asset cannot be read" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

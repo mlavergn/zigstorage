@@ -1447,7 +1447,7 @@ fn writeThrough(file: std.Io.File, bytes: []const u8) !void {
 }
 
 test "openFile creates, refuses a missing file without create, and reads back what it wrote" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1479,7 +1479,7 @@ test "openFile creates, refuses a missing file without create, and reads back wh
 }
 
 test "openFile writes from the start, truncates on request, and appends from the end" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1517,7 +1517,7 @@ test "openFile writes from the start, truncates on request, and appends from the
 }
 
 test "openFile hands a child process a file to write its stderr into" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1547,7 +1547,7 @@ test "openFile hands a child process a file to write its stderr into" {
 }
 
 test "openFile refuses to write under a session, reads beside one, and refuses a directory" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1576,7 +1576,7 @@ test "openFile refuses to write under a session, reads beside one, and refuses a
 }
 
 test "resolve follows a link, a chain of them, and refuses a dangling one" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();

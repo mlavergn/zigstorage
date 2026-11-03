@@ -783,7 +783,7 @@ pub const ContainerBackend = struct {
 /// - `entries`: Environment entries, NUL-terminated.
 /// - Returns: A stand-in environment; `SkipZigTest` on Windows.
 fn fakeEnviron(comptime entries: [:null]const ?[*:0]const u8) !std.process.Environ {
-    return if (comptime mod.is_windows) error.SkipZigTest else .{ .block = .{ .slice = entries } };
+    return if (comptime mod.Platform.is_windows) error.SkipZigTest else .{ .block = .{ .slice = entries } };
 }
 
 test "a container refuses an address that climbs out of it" {
@@ -818,7 +818,7 @@ test "container backend passes the conformance suite" {
     var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
     defer backend.deinit();
 
-    try mod.Conformance.runAll(
+    try mod.BackendConformance.runAll(
         mod.ContainerBackend,
         &backend,
         allocator,
@@ -1041,7 +1041,7 @@ test "container backend confines the directory operations" {
 }
 
 test "container backend derives the container directory from the environment" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1054,7 +1054,7 @@ test "container backend derives the container directory from the environment" {
     const base = try backend.containerDirectory(io);
     defer allocator.free(base);
 
-    const prefix = if (mod.is_darwin)
+    const prefix = if (mod.Platform.is_darwin)
         "/home/tester/Library/Application Support/"
     else
         "/home/tester/.local/share/";
@@ -1066,7 +1066,7 @@ test "container backend derives the container directory from the environment" {
 }
 
 test "container backend resolves a sandboxed home without a separate branch" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1114,7 +1114,7 @@ test "container backend fails cleanly with no home in the environment" {
 }
 
 test "container backend opens files and resolves links inside the container, and refuses a way out" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1167,7 +1167,7 @@ test "container backend opens files and resolves links inside the container, and
 }
 
 test "container backend resolves safely while its root is being replaced" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1232,7 +1232,7 @@ test "container backend keeps an unchanged root rather than replacing it" {
 }
 
 test "container backend refuses a link out of the container and a move into another" {
-    if (mod.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

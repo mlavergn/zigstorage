@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const log = std.log.scoped(.zigstorage_macos_platform);
 const mod = @import("module.zig");
 
@@ -29,7 +30,7 @@ const DarwinStatfs = extern struct {
 
 /// Darwin's `statfs(2)`, by the symbol that carries the layout above.
 const darwinStatfs = @extern(*const fn (path: [*:0]const u8, buffer: *DarwinStatfs) callconv(.c) c_int, .{
-    .name = if (mod.zigstorage.is_x86_64) "statfs$INODE64" else "statfs",
+    .name = if (builtin.cpu.arch == .x86_64) "statfs$INODE64" else "statfs",
 });
 
 /// A bundle resource address split the way `CFBundleCopyResourceURL` wants it.
@@ -98,6 +99,15 @@ const SelectedBundle = struct {
 /// declarations. Serves every Darwin target, not only macOS.
 pub const Platform = struct {
     const Self = @This();
+
+    /// Whether this is the Darwin platform, where `bundle://` is served through
+    /// CoreFoundation. Elsewhere the bundle backend keeps its shape and reports
+    /// `Unsupported`.
+    pub const is_darwin: bool = true;
+
+    /// Whether this is the Windows platform, where path and rename semantics
+    /// diverge from POSIX.
+    pub const is_windows: bool = false;
 
     /// Upper bound on a bundle identifier, which is a reverse-DNS name.
     const identifier_max: usize = 512;
@@ -399,7 +409,7 @@ test "macos platform refuses a bundle path naming no resource" {
 
 test "macos platform puts a container under application support" {
     // Windows has no environment block to stand in for.
-    if (comptime mod.zigstorage.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
     const environ: std.process.Environ = .{ .block = .{ .slice = &.{"HOME=/Users/tester"} } };

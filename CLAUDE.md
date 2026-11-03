@@ -105,7 +105,7 @@ zig-out/      generated
 ```
 
 - `src/node.zig` is the entry point to everything; `src/ffi.zig` is the C surface.
-- `src/conformance.zig` is the executable specification — test-only, and exported from
+- `src/backend_conformance.zig` is the executable specification — test-only, and exported from
   the barrel only because that is a sibling test's sole route to it. `src/scratch.zig`
   (`Scratch`, a temporary directory by its real path) is test-only on the same terms;
   a test that touches disk uses it rather than its own `realPathFileAlloc` + `join`.
@@ -115,7 +115,7 @@ zig-out/      generated
   exception: the address grammar (`NodeUrl.initOn`, `isConfinedOn`, `Home.lookup`,
   `writeSegments`) takes the platform as a `windows: bool` parameter so every host tests
   every spelling. A new OS call is a method on all three `Platform`s, never an
-  `if (mod.is_windows)` in a backend; where an OS lacks the capability its method says so
+  `if (mod.Platform.is_windows)` in a backend; where an OS lacks the capability its method says so
   (`null`, a no-op, `Unsupported`).
 - **The three `Platform`s declare one interface, held by a test.** "every platform
   declares one interface" in `src/module.zig` compares their public declarations by
@@ -170,7 +170,7 @@ zig-out/      generated
   session open; `append` is end-at-open, not `O_APPEND` (`std.Io` has none). `Node.resolve`
   follows every link and returns a node in the same scheme and confinement; a
   `container://` link leading out is `InvalidUrl`. Both are `file://`/`container://` only;
-  the other schemes report `Unsupported` (`Conformance.runFileUnsupported`). In C they are
+  the other schemes report `Unsupported` (`BackendConformance.runFileUnsupported`). In C they are
   `zigstorage_node_create_path`, `zigstorage_open_file` (synchronous;
   `zigstorage_file` is an `int` on POSIX and a `HANDLE` on Windows) and
   `zigstorage_resolve` (the address as text, like `move`); in Swift
@@ -185,7 +185,7 @@ zig-out/      generated
   temp file outlives a process killed or `exec`-replaced between `open` and
   `save`/`close`, and `list`/`enumerate` hide it, so a caller can't find it otherwise.
   One level, `file://` and `container://` only (`memory://` has none and returns 0;
-  `bundle://`/`http://` are `Unsupported`, held by `Conformance.runDirectoryUnsupported`),
+  `bundle://`/`http://` are `Unsupported`, held by `BackendConformance.runDirectoryUnsupported`),
   names collected before any delete, and only regular files unmodified for longer than
   `older_than` go, so another process's open session is safe. The mtime comes from
   `Dir.statFile` without following links (libc `fstatat` where `statx` is missing).
@@ -508,7 +508,7 @@ disabled — fix the code.
   not an alias, and keeps its name.
 - **A struct nested in another may declare `Self` but never reference it** — Zig
   rejects the reference as ambiguous — so a supporting type with methods sits at file
-  level above the primary struct (ZIGSTYLE B.2.a). `Conformance`'s case type `Context` is there for that reason.
+  level above the primary struct (ZIGSTYLE B.2.a). `BackendConformance`'s case type `Context` is there for that reason.
 - **A URL path and a filesystem path take different splitters.** `node.path()` always
   uses `/`, so split it with `std.Io.Dir.path.basenamePosix`; a path from `absolutePath` takes
   the platform-aware `dirname`. Both appear within a few lines of each other in

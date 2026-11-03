@@ -7,17 +7,6 @@ const builtin = @import("builtin");
 /// Whether this is a debug build. Drives the default log level, among others.
 pub const is_debug: bool = builtin.mode == .debug;
 
-/// True where `bundle://` can be served through CoreFoundation. Elsewhere the
-/// bundle backend keeps its shape and reports `Unsupported`.
-pub const is_darwin: bool = builtin.os.tag.isDarwin();
-
-/// True on Windows, where path and rename semantics diverge from POSIX.
-pub const is_windows: bool = builtin.os.tag == .windows;
-
-/// True on x86_64, where Darwin publishes its 64-bit-inode `statfs` under a
-/// suffixed symbol.
-pub const is_x86_64: bool = builtin.cpu.arch == .x86_64;
-
 /// Constants supplied by `build.zig`, sourced from `build.zig.zon`.
 pub const build_options = @import("build_options");
 
@@ -38,15 +27,15 @@ pub const std_options: std.Options = .{
 // Library types
 
 pub const Backend = @import("backend.zig").Backend;
-pub const BundleBackend = @import("bundle_backend.zig").BundleBackend;
-pub const Completion = @import("node_async.zig").Completion;
 /// The behavioural specification, exercised from each backend's own tests.
 ///
 /// Exported because ZIGSTYLE routes every import through this barrel, so the tests
 /// cannot reach it any other way — not because a consumer should call it. `runAll`
 /// is generic over the backend, so nothing is instantiated outside a test build and
 /// none of it reaches the shipped library.
-pub const Conformance = @import("conformance.zig").Conformance;
+pub const BackendConformance = @import("backend_conformance.zig").BackendConformance;
+pub const BundleBackend = @import("bundle_backend.zig").BundleBackend;
+pub const Completion = @import("node_async.zig").Completion;
 pub const ContainerBackend = @import("container_backend.zig").ContainerBackend;
 /// The C-FFI surface. Referenced in a `comptime` block below so its `export fn`
 /// declarations are analysed and emitted into the static library — an imported
@@ -97,8 +86,14 @@ pub const windows = @import("windows/module.zig");
 /// other file branches on which one it is running on — only the address grammar,
 /// which takes the platform as a parameter so every host tests every spelling.
 /// All three are always importable: what does not touch the OS is tested on every
-/// host, and the rest is analysed only where it is selected.
-pub const Platform = if (is_windows) windows.Platform else if (is_darwin) macos.Platform else linux.Platform;
+/// host, and the rest is analysed only where it is selected. Which one was chosen
+/// is `Platform.is_darwin` / `Platform.is_windows`, each platform declaring its own.
+pub const Platform = if (builtin.os.tag == .windows)
+    windows.Platform
+else if (builtin.os.tag.isDarwin())
+    macos.Platform
+else
+    linux.Platform;
 
 // -----------------------------------------------------------------------------
 // Symbol emission

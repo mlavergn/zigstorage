@@ -207,7 +207,7 @@ test "node writer abandoned before finish leaves the asset as it was" {
 }
 
 test "node writer refuses a scheme that cannot be written" {
-    if (!mod.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Info.plist");
     defer node.deinit();

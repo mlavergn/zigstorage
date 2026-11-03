@@ -87,10 +87,10 @@ const DiskWalk = struct {
         // `\\` separates as it does there — escaped whole, `sub\\f.txt` decoded into a
         // name that no node built from the same file would carry. A UNC base names
         // its server in the authority, as `initPath` spells it.
-        const unc = if (mod.is_windows) mod.NodeUrl.uncPath(base) else null;
+        const unc = if (mod.Platform.is_windows) mod.NodeUrl.uncPath(base) else null;
         try writer.writeAll(if (unc) |found| found.server else mod.NodeUrl.default_host);
-        _ = try mod.NodeUrl.writeSegments(writer, if (unc) |found| found.rest else base, mod.is_windows);
-        _ = try mod.NodeUrl.writeSegments(writer, path, mod.is_windows);
+        _ = try mod.NodeUrl.writeSegments(writer, if (unc) |found| found.rest else base, mod.Platform.is_windows);
+        _ = try mod.NodeUrl.writeSegments(writer, path, mod.Platform.is_windows);
     }
 };
 

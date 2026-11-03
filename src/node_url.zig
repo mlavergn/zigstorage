@@ -161,7 +161,7 @@ pub const NodeUrl = struct {
     /// - `url_text`: The URL to address.
     /// - Returns: The canonical address, owning its own copies.
     pub fn init(allocator: std.mem.Allocator, url_text: []const u8) mod.StorageError!Self {
-        return Self.initOn(allocator, url_text, mod.is_windows);
+        return Self.initOn(allocator, url_text, mod.Platform.is_windows);
     }
 
     /// `init` for a chosen platform, so the Windows rules are testable on any.
@@ -424,7 +424,7 @@ pub const NodeUrl = struct {
     /// - `fs_path`: The path, absolute or relative to the scheme's root.
     /// - `is_directory`: Whether to end with the slash that marks a directory.
     pub fn writePathUrl(writer: *std.Io.Writer, scheme_name: []const u8, fs_path: []const u8, is_directory: bool) std.Io.Writer.Error!void {
-        return Self.writePathUrlOn(writer, scheme_name, fs_path, is_directory, mod.is_windows);
+        return Self.writePathUrlOn(writer, scheme_name, fs_path, is_directory, mod.Platform.is_windows);
     }
 
     /// `writePathUrl` for a chosen platform, so the Windows rules are testable on any.
