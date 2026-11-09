@@ -96,13 +96,14 @@ pub const Node = struct {
     ///
     /// Applies to every file the node creates: a session's commit (`open`,
     /// `openExclusive`, `streamFrom`, `writer`) of an asset that did not exist,
-    /// `openFile` with `create`, and the lock file of an exclusive session on an
-    /// asset that did not exist. The file is created with it, so a private one is
-    /// never readable by others, even while a session stages it. An asset that
-    /// already exists keeps its own mode, as a commit always does, and a lock file
-    /// made beside it takes that mode too; `setPermissions` changes it. Only the permission bits
-    /// (`0o7777`) count. Ignored on Windows, which has no POSIX mode, and by the
-    /// schemes with no files behind them.
+    /// and `openFile` with `create`. The file is created with it, so a private
+    /// one is never readable by others, even while a session stages it. An asset
+    /// that already exists keeps its own mode, as a commit always does;
+    /// `setPermissions` changes it. An exclusive session's lock file is read and
+    /// write for the owner and for whichever of group and others may write the
+    /// asset (by its own mode, else this one, else the umask's default), and
+    /// nothing for the rest. Only the permission bits (`0o7777`) count. Ignored on Windows, which has no POSIX
+    /// mode, and by the schemes with no files behind them.
     create_mode: ?u32 = null,
 
     /// Where a transfer through this node reports how far it has got, or null.

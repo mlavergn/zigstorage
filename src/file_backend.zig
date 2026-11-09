@@ -350,7 +350,7 @@ pub const FileBackend = struct {
         // `0600` file must not come back `0644`, nor be readable as `0644` while it
         // is staged. A new asset takes the node's `create_mode`, else the platform
         // default, as any create does.
-        const wanted = try Self.sidecarPermissions(io, node, path);
+        const wanted = try Self.tempPermissions(io, node, path);
 
         // Staged in a sibling temp file, so the destination is untouched for the
         // whole session and the rename that commits it never crosses a filesystem.
@@ -1920,15 +1920,15 @@ pub const FileBackend = struct {
         return mod.Platform.filePermissions(mode);
     }
 
-    /// Gives the permissions a sidecar of the asset at `path` (a session's temp
-    /// file, a lock file) is made with: the asset's own where it exists, so the
-    /// sidecar is never wider than the asset, else the node's `create_mode`.
+    /// Gives the permissions a session's temp file for the asset at `path` is
+    /// made with: the asset's own where it exists, so the staged copy is never
+    /// wider than the asset, else the node's `create_mode`.
     ///
     /// - `io`: I/O implementation the operation runs under.
-    /// - `node`: The node making the sidecar.
+    /// - `node`: The node staging the replacement.
     /// - `path`: The asset's filesystem path.
     /// - Returns: The permissions, or null for the platform default.
-    fn sidecarPermissions(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?std.Io.File.Permissions {
+    fn tempPermissions(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?std.Io.File.Permissions {
         if (try Self.statPath(io, path)) |stat| {
             if (stat.kind == .file) return stat.permissions;
         }
@@ -1939,10 +1939,10 @@ pub const FileBackend = struct {
     /// for `openExclusive`.
     ///
     /// The asset need not exist, and is not created. Its lock file is, with any
-    /// missing parent, and with the mode a staged replacement would take: the
-    /// asset's own where it exists, else the node's `create_mode`. A lock file
-    /// already there keeps the mode it was made with. One that is a link, or not
-    /// a regular file, is refused with `Permission`.
+    /// missing parent, open only to those who may write the asset (`lockMode`).
+    /// A lock file already there is set to that mode when its owner takes it,
+    /// and keeps its own when another user does. One that is a link, or not a
+    /// regular file, is refused with `Permission`.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to lock.
@@ -1953,31 +1953,91 @@ pub const FileBackend = struct {
         try Self.ensureParent(io, path);
         const lock_path = try self.lockPath(path);
         defer self.allocator.free(lock_path);
-        // So that whoever cannot open the asset cannot open its lock to hold it.
-        const permissions = try Self.sidecarPermissions(io, node, path);
+        // So that whoever may not write the asset cannot open its lock to hold it.
+        const basis = try Self.lockBasis(io, node, path);
+        // Unknown, the classes that may write are those the umask leaves a write
+        // bit, which the create reports: write-only for them meanwhile, never read.
+        const made_mode = if (basis) |mode| Self.lockMode(mode) else 0o622;
 
         // The name is predictable, so a link may already be planted there: a
         // create that followed one would make and lock a file wherever it led,
         // outside a root included, since the root check sees only the asset.
         var attempts: u8 = 0;
         while (attempts < Self.temp_attempts) : (attempts += 1) {
-            // Made exclusively, which never follows a link, and given its exact
-            // mode before it is opened to be locked; `umask` can only narrow the
-            // create. Already there is the usual case.
+            // Made exclusively, which never follows a link; `umask` can only
+            // narrow the create, and `fitLock` sets the exact mode once it is
+            // held. Already there is the usual case.
             if (std.Io.Dir.createFileAbsolute(io, lock_path, .{
                 .exclusive = true,
                 .truncate = false,
-                .permissions = permissions orelse .default_file,
+                .permissions = mod.Platform.filePermissions(made_mode),
             })) |made| {
-                defer made.close(io);
-                if (permissions) |exact| made.setPermissions(io, exact) catch |err| return Self.mapError(err);
+                made.close(io);
             } else |err| if (err != error.PathAlreadyExists) return Self.mapError(err);
 
             // Gone again since the create (a `removeTree`) leaves null: made again.
-            if (try Self.openLock(io, lock_path)) |held| return held;
+            if (try Self.openLock(io, lock_path)) |held| {
+                Self.fitLock(io, held, basis, lock_path);
+                return held;
+            }
         }
         // Removed as often as it was made: the directory is being torn down.
         return mod.StorageError.Transient;
+    }
+
+    /// Gives the POSIX mode a lock file's mode is derived from: the asset's own
+    /// where it exists, else the node's `create_mode`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The node taking the lock.
+    /// - `path`: The asset's filesystem path.
+    /// - Returns: The mode, or null when neither is known: the platform default
+    ///   decides, or the platform has no POSIX mode.
+    fn lockBasis(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?u32 {
+        if (try Self.statPath(io, path)) |stat| {
+            if (stat.kind == .file) return mod.Platform.permissionMode(stat.permissions);
+        }
+        return node.create_mode;
+    }
+
+    /// Gives the mode of a lock file for an asset of mode `asset`: read and write
+    /// for its owner, and for each other class of user (group, others) that may
+    /// write the asset, and nothing for the rest. A lock opened only for reading
+    /// can still be held, so a reader who may not write the asset must not be
+    /// able to open its lock and stop every writer.
+    ///
+    /// - `asset`: The asset's POSIX mode.
+    /// - Returns: The lock file's POSIX mode.
+    fn lockMode(asset: u32) u32 {
+        var mode: u32 = 0o600;
+        // The write bit of the group, then of others.
+        for ([_]u5{ 3, 0 }) |shift| {
+            if (asset & (@as(u32, 0o2) << shift) != 0) mode |= @as(u32, 0o6) << shift;
+        }
+        return mode;
+    }
+
+    /// Sets a held lock file to the mode `lockMode` gives for `basis`, or for
+    /// its own mode when `basis` is null, which the umask decided when it was
+    /// made. A lock file that is another user's, or on a platform with no POSIX
+    /// mode, is left as it is: the lock is held either way.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `lock`: The held lock file.
+    /// - `basis`: The mode to derive from, from `lockBasis`.
+    /// - `lock_path`: The lock file's path, for the log.
+    fn fitLock(io: std.Io, lock: std.Io.File, basis: ?u32, lock_path: []const u8) void {
+        // Through the handle, never the path, so a link swapped in is not set.
+        const stat = lock.stat(io) catch |err| {
+            log.debug("{s}:{d} :: lock mode unread [{s}] [{t}]", .{ @src().file, @src().line, lock_path, err });
+            return;
+        };
+        const current = mod.Platform.permissionMode(stat.permissions) orelse return;
+        const wanted = Self.lockMode(basis orelse current);
+        if (current == wanted) return;
+        lock.setPermissions(io, mod.Platform.filePermissions(wanted)) catch |err| {
+            log.debug("{s}:{d} :: lock mode kept [{s}] [{t}]", .{ @src().file, @src().line, lock_path, err });
+        };
     }
 
     /// Opens a lock file that is there and takes its lock, waiting while another
@@ -1999,8 +2059,8 @@ pub const FileBackend = struct {
             log.debug("{s}:{d} :: lock is not a regular file [{s}] [{t}]", .{ @src().file, @src().line, lock_path, stat.kind });
             return mod.StorageError.Permission;
         }
-        // Read-only: a lock needs no more, and a lock file mirroring a read-only
-        // asset could be opened no other way.
+        // Read-only: a lock needs no more, and a lock file 2.5.0 made for a
+        // read-only asset (`0o400`) could be opened no other way.
         return std.Io.Dir.openFileAbsolute(io, lock_path, .{
             .mode = .read_only,
             .allow_directory = false,
@@ -3195,6 +3255,97 @@ test "a session commit keeps the mode of the asset it replaces" {
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 }
 
+/// Takes and lets go the exclusive lock of `name` in `scratch` through `node`,
+/// then reads the lock file's mode.
+///
+/// - `io`: I/O implementation the operation runs under.
+/// - `scratch`: The directory holding the asset.
+/// - `node`: The node addressing the asset.
+/// - `name`: The asset's name within `scratch`.
+/// - Returns: The lock file's permission bits.
+fn lockModeAfterTaking(io: std.Io, scratch: *const mod.Scratch, node: *mod.Node, name: []const u8) !u32 {
+    try node.openExclusive();
+    node.close();
+    const path = try scratch.path(name);
+    defer std.testing.allocator.free(path);
+    const lock = try node.backend.file.lockPath(path);
+    defer std.testing.allocator.free(lock);
+    return modeOf(io, lock);
+}
+
+/// Makes the lock file of `name` in `scratch` ahead of any session, with `mode`,
+/// as an earlier release would have left it.
+///
+/// - `io`: I/O implementation the operation runs under.
+/// - `scratch`: The directory holding the asset.
+/// - `node`: The node addressing the asset.
+/// - `name`: The asset's name within `scratch`.
+/// - `mode`: The lock file's POSIX mode.
+fn plantLock(io: std.Io, scratch: *const mod.Scratch, node: *mod.Node, name: []const u8, mode: u32) !void {
+    const path = try scratch.path(name);
+    defer std.testing.allocator.free(path);
+    const lock = try node.backend.file.lockPath(path);
+    defer std.testing.allocator.free(lock);
+    const file = try std.Io.Dir.createFileAbsolute(io, lock, .{});
+    file.close(io);
+    try mod.Platform.setMode(io, lock, mode);
+}
+
+test "a lock file opens only to those who may write its asset" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // By the asset's own mode: readers who may not write get nothing, since
+    // they could hold it otherwise.
+    for ([_][2]u32{ .{ 0o644, 0o600 }, .{ 0o664, 0o660 }, .{ 0o646, 0o606 }, .{ 0o666, 0o666 } }) |case| {
+        var scratch = try mod.Scratch.init();
+        defer scratch.deinit();
+        var node = try scratch.node("asset.txt");
+        defer node.deinit();
+        var seed: std.Io.Reader = .fixed("seed");
+        try node.streamFrom(&seed);
+        try node.setPermissions(case[0]);
+        try std.testing.expectEqual(case[1], try lockModeAfterTaking(io, &scratch, &node, "asset.txt"));
+    }
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    // No asset yet: by the node's `create_mode`.
+    var planned = try scratch.node("planned.txt");
+    defer planned.deinit();
+    planned.create_mode = 0o664;
+    try std.testing.expectEqual(@as(u32, 0o660), try lockModeAfterTaking(io, &scratch, &planned, "planned.txt"));
+
+    // Neither: by the mode the umask gives a new file, as the asset will get.
+    const probe_path = try scratch.path("probe.txt");
+    defer std.testing.allocator.free(probe_path);
+    const probe = try std.Io.Dir.createFileAbsolute(io, probe_path, .{});
+    probe.close(io);
+    var fresh = try scratch.node("fresh.txt");
+    defer fresh.deinit();
+    const expected = mod.FileBackend.lockMode(try modeOf(io, probe_path));
+    try std.testing.expectEqual(expected, try lockModeAfterTaking(io, &scratch, &fresh, "fresh.txt"));
+
+    // A lock left wider by 2.5.0, which copied the asset's mode, is set by its
+    // owner the next time it is taken: by the asset's mode where it exists...
+    var shared = try scratch.node("shared.txt");
+    defer shared.deinit();
+    var seed: std.Io.Reader = .fixed("seed");
+    try shared.streamFrom(&seed);
+    try shared.setPermissions(0o644);
+    try plantLock(io, &scratch, &shared, "shared.txt", 0o644);
+    try std.testing.expectEqual(@as(u32, 0o600), try lockModeAfterTaking(io, &scratch, &shared, "shared.txt"));
+
+    // ...else by its own, which the umask decided as it did an asset's.
+    for ([_][2]u32{ .{ 0o644, 0o600 }, .{ 0o664, 0o660 } }) |case| {
+        var orphan = try scratch.node("orphan.txt");
+        defer orphan.deinit();
+        try plantLock(io, &scratch, &orphan, "orphan.txt", case[0]);
+        try std.testing.expectEqual(case[1], try lockModeAfterTaking(io, &scratch, &orphan, "orphan.txt"));
+    }
+}
+
 test "a node's create mode makes new files private and leaves existing ones be" {
     if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -3473,7 +3624,7 @@ test "an exclusive session never opens its lock through a link" {
     try std.testing.expect(!node.isOpen());
 }
 
-test "a lock file takes the mode of the asset it guards" {
+test "a lock file is no wider than its asset, and its owner can always take it" {
     if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -3494,7 +3645,7 @@ test "a lock file takes the mode of the asset it guards" {
     defer allocator.free(private_lock);
     try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, private_lock));
 
-    // A read-only asset's lock is read-only too, and still taken.
+    // A read-only asset's lock still opens to its owner, who may replace it.
     var frozen = try scratch.node("frozen.zon");
     defer frozen.deinit();
     var second: std.Io.Reader = .fixed("second");
@@ -3506,7 +3657,7 @@ test "a lock file takes the mode of the asset it guards" {
     defer allocator.free(frozen_path);
     const frozen_lock = try frozen.backend.file.lockPath(frozen_path);
     defer allocator.free(frozen_lock);
-    try std.testing.expectEqual(@as(u32, 0o400), try modeOf(io, frozen_lock));
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, frozen_lock));
 }
 
 test "openFile with create re-modes nothing and creates nothing through a dangling link" {

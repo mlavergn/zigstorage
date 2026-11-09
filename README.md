@@ -198,9 +198,10 @@ commits atomically — while the same mutators outside a session edit in place.
 `openExclusive` opens an exclusive session: one that first takes the asset's lock (an OS
 file lock on a hidden lock file beside it, let go when the session ends or its holder
 exits), so writers that each read, edit and commit queue instead of losing each other's
-changes (`file://` and `container://`, Zig-only for now). `create_mode` sets the POSIX
-mode of every file a node creates (a new asset, a raw file, a lock file), from the moment
-it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
+changes (`file://` and `container://`, Zig-only for now). The lock file opens only to
+those who may write the asset, so a reader cannot hold every writer off. `create_mode`
+sets the POSIX mode of every file a node creates (a new asset, a raw file), from the
+moment it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
 node a `std.Io` shape without adding an operation, and so stay Zig-only: `reader` (a pull
 reader built on ranged reads) and `writer` (a push writer built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer

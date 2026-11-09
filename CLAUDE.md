@@ -201,9 +201,10 @@ zig-out/      generated
   writer. The lock is an exclusive OS lock (std's `.lock = .exclusive`: `flock`/`O_EXLOCK`,
   `LockFileEx`) on a lock file beside the asset, `.zigstorage-<16 hex of SHA-256 of the
   name>.lock` (`isLockName` matches exactly that shape, so an asset merely sharing the
-  prefix and suffix still lists) — **never on the asset itself**, since a commit renames a new file onto the
-  address and a lock on the old one would no longer stand for it. `flock` locks belong to
-  an open file, not a process, so two nodes in one process exclude each other too.
+  prefix and suffix still lists) — **never on the asset itself**, since a commit renames a
+  new file onto the address and a lock on the old one would no longer stand for it.
+  `flock` locks belong to an open file, not a process, so two nodes in one process exclude
+  each other too.
   Advisory: a plain session or in-place write is not held off. The OS lets it go when its
   holder dies, so nothing stale is left (unlike an editor's swap file). Lock files, like
   temp files, are sidecars (`isSidecarName`): never listed or enumerated, and **never
@@ -214,12 +215,20 @@ zig-out/      generated
   (which follows none), examined without following links, then opened read-only with
   `follow_symlinks = false`; a link or anything but a regular file there is `Permission`.
   A create that followed a planted link once made and locked a file outside the root,
-  which checks only the asset's path. It takes the asset's own mode where the asset exists
-  (`sidecarPermissions`, the temp file's rule), else `create_mode`, set exactly, so no one
-  who cannot read the asset can open the lock to hold it; a lock file already there keeps
-  its mode. `openExclusive` resolves the path once and hands it to both the lock and
-  `stage`, so a link swapped in between cannot set them on two files. The wait blocks,
-  but ends with `Cancelled` when cancelled where the `Io` interrupts a blocked call
+  which checks only the asset's path. Its mode is read and write for the owner and for
+  each other class (group, others) that may *write* the asset, nothing for the rest
+  (`lockMode`), set exactly once held (`fitLock`, through the handle): `flock` holds
+  through a read-only descriptor, so a lock anyone could read let any reader stop every
+  writer (2.5.0 gave it the asset's mode, often `0644`). Who may write is read from the
+  asset's own mode where it exists, else `create_mode` (`lockBasis`), else the lock file's
+  own mode: it is made `0622`, which the umask narrows exactly as it will the asset's
+  default, and no class can read it meanwhile — a fixed owner-only fallback locked group
+  writers out under a `002` umask. A lock file already there is set to that mode by its
+  owner; another user's keeps its own. **Setting a mode revokes nothing**: whoever opened
+  a 2.5.0 lock keeps that descriptor and can lock through it, so such a lock file must be
+  deleted, while no session holds it, to be safe. `openExclusive` resolves the path once and hands it to both the
+  lock and `stage`, so a link swapped in between cannot set them on two files. The wait
+  blocks, but ends with `Cancelled` when cancelled where the `Io` interrupts a blocked call
   (`std.Io.Threaded` on POSIX; Windows untested). Two spellings of one name on a
   case-insensitive volume take two locks. `file://` and `container://` only
   (`BackendConformance.runExclusive`); `memory://`, `bundle://` and `http://` report
@@ -227,12 +236,12 @@ zig-out/      generated
   (`FileLocksUnsupported`, some NFS and FUSE mounts).
 - **`Node.create_mode` (2.5.0) is the POSIX mode of every file a node creates**, a
   field set like `progress`, null for the platform default: a session's commit of an asset
-  that did not exist (`open`, `openExclusive`, `streamFrom`, `writer`), `openFile` with
-  `create`, and the lock file of an exclusive session on an asset that did not exist. The
-  file is *created* with it (`Platform.filePermissions`, the default on Windows, which has
-  no POSIX mode), then set exactly on the handle, since the umask can only narrow; a staged
-  temp file is never wider for a moment. An existing asset keeps its own mode, as a commit
-  always did, and so does a file `openFile` finds there: its create is exclusive, so a file
+  that did not exist (`open`, `openExclusive`, `streamFrom`, `writer`) and `openFile` with
+  `create`; an exclusive session's lock file derives its narrower mode from it where the
+  asset does not exist (`lockMode`, above). The file is *created* with it
+  (`Platform.filePermissions`, the default on Windows, which has no POSIX mode), then set
+  exactly on the handle, since the umask can only narrow; a staged temp file is never
+  wider for a moment. An existing asset keeps its own mode, as a commit always did, and so does a file `openFile` finds there: its create is exclusive, so a file
   another process made meanwhile is not re-moded, and a dangling link is `NotFound` rather
   than created through. `container://`'s carrier node copies it. Ignored by the schemes
   with no files.

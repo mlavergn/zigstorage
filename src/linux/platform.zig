@@ -125,6 +125,15 @@ pub const Platform = struct {
         };
     }
 
+    /// Converts permissions, as a stat reports them, into their POSIX mode: the
+    /// permission bits (`0o7777`).
+    ///
+    /// - `permissions`: The permissions.
+    /// - Returns: The mode.
+    pub fn permissionMode(permissions: std.Io.File.Permissions) ?u32 {
+        return @as(u32, permissions.toMode()) & 0o7777;
+    }
+
     /// Converts a POSIX mode into the permissions to create a file with.
     ///
     /// Only the permission bits (`0o7777`) count, as in `setMode`.
