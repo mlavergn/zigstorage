@@ -554,6 +554,17 @@ pub const ContainerBackend = struct {
         return self.file.openFile(io, &resolved, options);
     }
 
+    /// Begins an exclusive session on the resolved asset, confined to the
+    /// container, as `FileBackend.openExclusive` does.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to replace.
+    pub fn openExclusive(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        var resolved = try self.fileNode(io, node);
+        defer resolved.deinit();
+        return self.file.openExclusive(io, &resolved);
+    }
+
     /// Resolves the address through every symbolic link, as a `container://` address.
     ///
     /// The real path must still sit inside the container's own real directory: an
@@ -618,7 +629,10 @@ pub const ContainerBackend = struct {
         mod.NodeUrl.writeFileUrl(&url.writer, resolved, std.mem.endsWith(u8, resolved, "/")) catch return mod.StorageError.OutOfMemory;
         // The resolved node is an address carrier for `self.file`, which does the
         // work; the backend it builds for itself is an empty struct and unused.
-        return mod.Node.init(self.allocator, io, .{ .block = .empty }, url.written());
+        // It carries the mode new files get, too.
+        var carrier = try mod.Node.init(self.allocator, io, .{ .block = .empty }, url.written());
+        carrier.create_mode = node.create_mode;
+        return carrier;
     }
 
     /// Maps a container address to a real filesystem path.
@@ -825,6 +839,9 @@ test "container backend passes the conformance suite" {
         io,
         "container://",
     );
+    var other = mod.ContainerBackend.initRooted(allocator, temp.base);
+    defer other.deinit();
+    try mod.BackendConformance.runExclusive(mod.ContainerBackend, &backend, &other, allocator, io, "container://");
 }
 
 test "container backend accepts an empty host and localhost" {
@@ -1267,4 +1284,27 @@ test "container backend refuses a link out of the container and a move into anot
     const still = try scratch.tmp.dir.readFileAlloc(io, "one/asset.txt", allocator, .limited(64));
     defer allocator.free(still);
     try std.testing.expectEqualStrings("in", still);
+}
+
+test "container backend creates a new asset with the node's create mode" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try mod.Scratch.init();
+    defer temp.deinit();
+    var backend = mod.ContainerBackend.initRooted(allocator, temp.base);
+    defer backend.deinit();
+
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///secret.zon");
+    defer node.deinit();
+    node.create_mode = 0o600;
+    try backend.openExclusive(io, &node);
+    try backend.append(io, &node, "secret");
+    try backend.save(io, &node);
+
+    const path = try temp.path("secret.zon");
+    defer allocator.free(path);
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, stat.permissions.toMode()) & 0o7777);
 }

@@ -189,6 +189,53 @@ zig-out/      generated
   names collected before any delete, and only regular files unmodified for longer than
   `older_than` go, so another process's open session is safe. The mtime comes from
   `Dir.statFile` without following links (libc `fstatat` where `statx` is missing).
+- **`openExclusive` is the exclusive session (2.5.0)**, for a read-modify-write of an
+  asset several writers change (a settings file, an index): `open`, once the asset's lock
+  is taken. `read` inside it returns the contents as they stand (a session never changes
+  what `read` sees), `save` commits and `close` discards, and either one lets the lock go;
+  so does discarding on `deinit`. The lock is the session's own state
+  (`StagedWrite.exclusive`), taken before staging and outside the backend's `lock`, which
+  the node's other operations need while it waits; a node with a session already open is
+  refused (`Permanent`) *before* the wait, or it would wait on its own lock for ever. A
+  backend holds one session, so `runExclusive` takes a second backend for the second
+  writer. The lock is an exclusive OS lock (std's `.lock = .exclusive`: `flock`/`O_EXLOCK`,
+  `LockFileEx`) on a lock file beside the asset, `.zigstorage-<16 hex of SHA-256 of the
+  name>.lock` (`isLockName` matches exactly that shape, so an asset merely sharing the
+  prefix and suffix still lists) — **never on the asset itself**, since a commit renames a new file onto the
+  address and a lock on the old one would no longer stand for it. `flock` locks belong to
+  an open file, not a process, so two nodes in one process exclude each other too.
+  Advisory: a plain session or in-place write is not held off. The OS lets it go when its
+  holder dies, so nothing stale is left (unlike an editor's swap file). Lock files, like
+  temp files, are sidecars (`isSidecarName`): never listed or enumerated, and **never
+  removed on their own** — not by `remove`, not by `removeTemps` (`removeTree` takes them
+  with their directory): unlinking one while another process waits on it lets a third
+  lock a fresh file, and two would hold the lock at once. **The lock file's name is
+  predictable, so it is never opened through a link**: made with an exclusive create
+  (which follows none), examined without following links, then opened read-only with
+  `follow_symlinks = false`; a link or anything but a regular file there is `Permission`.
+  A create that followed a planted link once made and locked a file outside the root,
+  which checks only the asset's path. It takes the asset's own mode where the asset exists
+  (`sidecarPermissions`, the temp file's rule), else `create_mode`, set exactly, so no one
+  who cannot read the asset can open the lock to hold it; a lock file already there keeps
+  its mode. `openExclusive` resolves the path once and hands it to both the lock and
+  `stage`, so a link swapped in between cannot set them on two files. The wait blocks,
+  but ends with `Cancelled` when cancelled where the `Io` interrupts a blocked call
+  (`std.Io.Threaded` on POSIX; Windows untested). Two spellings of one name on a
+  case-insensitive volume take two locks. `file://` and `container://` only
+  (`BackendConformance.runExclusive`); `memory://`, `bundle://` and `http://` report
+  `Unsupported` (`runFileUnsupported`), as does a filesystem that keeps no file locks
+  (`FileLocksUnsupported`, some NFS and FUSE mounts).
+- **`Node.create_mode` (2.5.0) is the POSIX mode of every file a node creates**, a
+  field set like `progress`, null for the platform default: a session's commit of an asset
+  that did not exist (`open`, `openExclusive`, `streamFrom`, `writer`), `openFile` with
+  `create`, and the lock file of an exclusive session on an asset that did not exist. The
+  file is *created* with it (`Platform.filePermissions`, the default on Windows, which has
+  no POSIX mode), then set exactly on the handle, since the umask can only narrow; a staged
+  temp file is never wider for a moment. An existing asset keeps its own mode, as a commit
+  always did, and so does a file `openFile` finds there: its create is exclusive, so a file
+  another process made meanwhile is not re-moded, and a dangling link is `NotFound` rather
+  than created through. `container://`'s carrier node copies it. Ignored by the schemes
+  with no files.
 - **`removeTree` is the recursive removal; `remove` stays asset-only.** `NotFound` when
   absent, `NotADirectory` on an asset — or on a symlink, since the leaf is examined
   without following links — and `InvalidUrl` on an empty path, which names a root (the
@@ -259,7 +306,7 @@ canonical address is rebuilt from.
   pre-created as a symlink and written through) with the mode of the file it replaces, so
   a commit never widens a `0600` asset. The temp name is fixed-length
   (`.zigstorage-<hex>-<n>.tmp`, not the destination's name plus a suffix, which pushed a
-  long name past `NAME_MAX`) and `isTempName` keeps it out of `list` and `enumerate`. **A `~` *authority* names the home
+  long name past `NAME_MAX`) and `isSidecarName` keeps it out of `list` and `enumerate`. **A `~` *authority* names the home
   directory**, resolved from the node's `Environ`: `file://~/notes.txt` is the home,
   `file:///~/notes.txt` is the absolute path `/~/notes.txt`. A schemeless text beginning
   `~` is spelled into the first form when the address is built — that split is the whole
@@ -577,6 +624,12 @@ disabled — fix the code.
 
 ## Not yet implemented
 
+- **`create_mode` across C and Swift**: a `create_mode`/`has_create_mode` pair in
+  `zigstorage_options`, applied by `applyOptions` like `timeout_ms`; header,
+  `header_test.zig` and the wrapper move together.
+- **`openExclusive` across C and Swift**, and on `memory://` (a per-key lock in the
+  store) and `http://` (a conditional `PUT` with `If-Match`). Zig-only and on-disk only so
+  far; across C it is the session already exported, opened with an `exclusive` flag.
 - **`removeTemps` across C and Swift.** Zig-only so far; it needs an
   `zigstorage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
 - **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two
@@ -590,7 +643,7 @@ disabled — fix the code.
   allocator. Supporting them means threading the environment into the client. Until then,
   **on a network requiring a proxy every `http://` operation fails at connect**, mapping to
   `Transient` and inviting a retry that cannot succeed.
-- Compare-and-swap, an S3 backend, and every serialization
+- Compare-and-swap (beyond `openExclusive`'s lock), an S3 backend, and every serialization
   format except JSON — deferred in the Swift package and deferred here.
 - **Nothing is installed or distributed.** No committed `.a`, no `.binaryTarget`; every
   artifact stays under the build directory, `CZigStorage.xcframework` included — it is

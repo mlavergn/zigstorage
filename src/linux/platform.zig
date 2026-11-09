@@ -125,6 +125,17 @@ pub const Platform = struct {
         };
     }
 
+    /// Converts a POSIX mode into the permissions to create a file with.
+    ///
+    /// Only the permission bits (`0o7777`) count, as in `setMode`.
+    ///
+    /// - `mode`: The POSIX mode.
+    /// - Returns: The permissions to create the file with.
+    pub fn filePermissions(mode: u32) std.Io.File.Permissions {
+        const bits: std.posix.mode_t = @intCast(mode & 0o7777);
+        return .fromMode(bits);
+    }
+
     /// Sets a path's POSIX mode.
     ///
     /// Only the permission bits (`0o7777`) are applied, so a caller passing a full

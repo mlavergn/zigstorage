@@ -149,6 +149,16 @@ pub const Platform = struct {
         };
     }
 
+    /// Converts a POSIX mode into the permissions to create a file with: the
+    /// default, since Windows has no POSIX mode.
+    ///
+    /// - `mode`: The POSIX mode, unused.
+    /// - Returns: The default file permissions.
+    pub fn filePermissions(mode: u32) std.Io.File.Permissions {
+        _ = mode;
+        return .default_file;
+    }
+
     /// Sets a path's POSIX mode, which Windows does not have, so does nothing.
     ///
     /// - `io`: I/O implementation, unused.

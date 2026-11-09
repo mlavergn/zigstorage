@@ -1,5 +1,41 @@
 const std = @import("std");
+const log = std.log.scoped(.zigstorage_backend_conformance);
 const mod = @import("module.zig");
+
+/// A second writer that opens an exclusive session on a backend and a task of
+/// its own, so a case can watch it wait.
+///
+/// - `Backend`: The backend type under test.
+/// - Returns: The writer type bound to that backend.
+fn ExclusiveWriter(comptime Backend: type) type {
+    return struct {
+        const Self = @This();
+
+        backend: *Backend,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        node: *mod.Node,
+        /// Set once the session is open.
+        opened: std.atomic.Value(bool) = .init(false),
+        /// What the asset held when it opened, cut to the buffer.
+        seen: [16]u8 = undefined,
+        /// How much of `seen` is filled.
+        seen_length: usize = 0,
+
+        /// Opens the session, reads the asset, and ends it unsaved.
+        ///
+        /// - Returns: Nothing; the session's failure.
+        fn run(self: *Self) mod.StorageError!void {
+            try self.backend.openExclusive(self.io, self.node);
+            defer self.backend.close(self.io);
+            self.opened.store(true, .release);
+            const bytes = try self.backend.read(self.io, self.node, .all);
+            defer self.allocator.free(bytes);
+            self.seen_length = @min(bytes.len, self.seen.len);
+            @memcpy(self.seen[0..self.seen_length], bytes[0..self.seen_length]);
+        }
+    };
+}
 
 /// Binds the whole case set to one backend under test.
 ///
@@ -939,6 +975,109 @@ fn Context(comptime Backend: type) type {
             try std.testing.expectEqual(2, seen);
         }
 
+        /// Asserts that an exclusive session holds off another until it commits,
+        /// and that the other then reads the commit.
+        ///
+        /// - `other`: A second backend of the same kind, for the second session.
+        fn anExclusiveSessionHoldsOffAnotherUntilSaved(self: *const Self, other: *Backend) !void {
+            var asset = try self.seed("excl/held.bin", "before");
+            defer asset.deinit();
+            var second = try self.node("excl/held.bin");
+            defer second.deinit();
+
+            try self.backend.openExclusive(self.io, &asset);
+            defer self.backend.close(self.io);
+            var writer: ExclusiveWriter(Backend) = .{ .backend = other, .allocator = self.allocator, .io = self.io, .node = &second };
+            var task = try self.io.concurrent(ExclusiveWriter(Backend).run, .{&writer});
+            // On a failure, the lock goes and the writer is waited out, so it never
+            // outlives `writer` and `second`.
+            errdefer {
+                self.backend.close(self.io);
+                task.await(self.io) catch |err| log.warn("second writer failed while unwinding [{any}]", .{err});
+            }
+            try self.backend.append(self.io, &asset, "after");
+            try std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(100), .clock = .awake }, self.io);
+            try std.testing.expect(!writer.opened.load(.acquire));
+
+            try self.backend.save(self.io, &asset);
+            try task.await(self.io);
+            try std.testing.expectEqualStrings("after", writer.seen[0..writer.seen_length]);
+        }
+
+        /// Asserts that closing an exclusive session lets the next one open, the
+        /// asset untouched.
+        ///
+        /// - `other`: A second backend of the same kind, for the second session.
+        fn closingAnExclusiveSessionLetsTheNextOpen(self: *const Self, other: *Backend) !void {
+            var asset = try self.seed("excl/closed.bin", "kept");
+            defer asset.deinit();
+            var second = try self.node("excl/closed.bin");
+            defer second.deinit();
+
+            try self.backend.openExclusive(self.io, &asset);
+            errdefer self.backend.close(self.io);
+            var writer: ExclusiveWriter(Backend) = .{ .backend = other, .allocator = self.allocator, .io = self.io, .node = &second };
+            var task = try self.io.concurrent(ExclusiveWriter(Backend).run, .{&writer});
+            // On a failure, the lock goes and the writer is waited out, so it never
+            // outlives `writer` and `second`.
+            errdefer {
+                self.backend.close(self.io);
+                task.await(self.io) catch |err| log.warn("second writer failed while unwinding [{any}]", .{err});
+            }
+            try self.backend.append(self.io, &asset, "dropped");
+            try std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(100), .clock = .awake }, self.io);
+            try std.testing.expect(!writer.opened.load(.acquire));
+
+            self.backend.close(self.io);
+            try task.await(self.io);
+            try std.testing.expectEqualStrings("kept", writer.seen[0..writer.seen_length]);
+        }
+
+        /// Asserts that a node refuses a second session before waiting on its
+        /// own lock, and that a directory has none.
+        fn anExclusiveSessionIsRefusedWhereNoneCanOpen(self: *const Self) !void {
+            var asset = try self.node("excl/twice.bin");
+            defer asset.deinit();
+            try self.backend.openExclusive(self.io, &asset);
+            defer self.backend.close(self.io);
+            try std.testing.expectError(mod.StorageError.Permanent, self.backend.openExclusive(self.io, &asset));
+
+            var directory = try self.node("excl/");
+            defer directory.deinit();
+            try std.testing.expectError(mod.StorageError.NotADirectory, self.backend.openExclusive(self.io, &directory));
+        }
+
+        /// Asserts that an exclusive session's lock file is never an asset: an
+        /// absent asset stays absent, and nothing extra lists or enumerates.
+        fn aLockFileIsNotAnAsset(self: *const Self) !void {
+            var kept = try self.seed("exls/kept.bin", "k");
+            defer kept.deinit();
+            var absent = try self.node("exls/absent.bin");
+            defer absent.deinit();
+
+            try self.backend.openExclusive(self.io, &absent);
+            self.backend.close(self.io);
+            try self.backend.openExclusive(self.io, &kept);
+            self.backend.close(self.io);
+            try std.testing.expect(!try self.backend.exists(self.io, &absent));
+
+            const urls = try self.collectListing("exls/");
+            defer self.freeListing(urls);
+            try std.testing.expectEqual(1, urls.len);
+            try std.testing.expect(std.mem.endsWith(u8, urls[0], "/exls/kept.bin"));
+
+            var directory = try self.node("exls/");
+            defer directory.deinit();
+            var iterator = try self.backend.enumerate(self.io, &directory);
+            defer iterator.close();
+            var seen: usize = 0;
+            while (try iterator.next()) |url| {
+                try std.testing.expect(std.mem.endsWith(u8, url, "kept.bin"));
+                seen += 1;
+            }
+            try std.testing.expectEqual(1, seen);
+        }
+
         /// Asserts that enumeration matches on the path separator.
         ///
         /// A sibling sharing a name prefix with the directory — `pre.bin`
@@ -1396,6 +1535,31 @@ pub const BackendConformance = struct {
         try context.removeTreeOnAnAssetIsNotADirectory();
     }
 
+    /// Runs the exclusive-session cases against `backend`: for the backends that
+    /// keep a lock file beside an asset (`file://`, `container://`), on the same
+    /// terms as `runAll`.
+    ///
+    /// - `Backend`: The backend type under test.
+    /// - `backend`: The backend under test.
+    /// - `other`: A second backend like it, for a second session at once (a
+    ///   backend holds one session).
+    /// - `allocator`: Allocator to draw from.
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `prefix`: URL prefix such that `prefix ++ "/name"` addresses a writable asset.
+    pub fn runExclusive(comptime Backend: type, backend: *Backend, other: *Backend, allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) !void {
+        const context: Context(Backend) = .{
+            .backend = backend,
+            .allocator = allocator,
+            .io = io,
+            .prefix = prefix,
+        };
+
+        try context.anExclusiveSessionHoldsOffAnotherUntilSaved(other);
+        try context.closingAnExclusiveSessionLetsTheNextOpen(other);
+        try context.anExclusiveSessionIsRefusedWhereNoneCanOpen();
+        try context.aLockFileIsNotAnAsset();
+    }
+
     /// Asserts that a backend with no directories refuses every directory operation
     /// with `Unsupported`.
     ///
@@ -1428,8 +1592,8 @@ pub const BackendConformance = struct {
     }
 
     /// Asserts that a backend with no files behind its addresses refuses a raw file
-    /// handle and link resolution with `Unsupported`, and answers free space with
-    /// null.
+    /// handle, link resolution and an exclusive session with `Unsupported`, and
+    /// answers free space with null.
     ///
     /// For `memory://`, `bundle://` and `http://`. Every mode is tried, created or
     /// not, on a directory address and an asset one, so no argument can slip a
@@ -1453,6 +1617,7 @@ pub const BackendConformance = struct {
                 }
             }
             try std.testing.expectError(mod.StorageError.Unsupported, backend.resolveLinks(io, &node));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.openExclusive(io, &node));
             // Nor a volume: the free-space question has no answer here, which is
             // null rather than a refusal.
             try std.testing.expectEqual(@as(?u64, null), try backend.availableSpace(io, &node));

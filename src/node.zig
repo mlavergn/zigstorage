@@ -91,6 +91,20 @@ pub const Node = struct {
     /// a caller holding it across one.
     attributes_lock: std.Io.Mutex = .init,
 
+    /// The POSIX mode an asset gets when an operation on this node creates it,
+    /// or null for the platform's default (`0o666` less the umask).
+    ///
+    /// Applies to every file the node creates: a session's commit (`open`,
+    /// `openExclusive`, `streamFrom`, `writer`) of an asset that did not exist,
+    /// `openFile` with `create`, and the lock file of an exclusive session on an
+    /// asset that did not exist. The file is created with it, so a private one is
+    /// never readable by others, even while a session stages it. An asset that
+    /// already exists keeps its own mode, as a commit always does, and a lock file
+    /// made beside it takes that mode too; `setPermissions` changes it. Only the permission bits
+    /// (`0o7777`) count. Ignored on Windows, which has no POSIX mode, and by the
+    /// schemes with no files behind them.
+    create_mode: ?u32 = null,
+
     /// Where a transfer through this node reports how far it has got, or null.
     ///
     /// Borrowed, and must outlive every operation started while it is set. Only
@@ -483,6 +497,35 @@ pub const Node = struct {
     pub fn open(self: *Self) mod.StorageError!void {
         return switch (self.backend) {
             inline else => |*backend| backend.open(self.io, self),
+        };
+    }
+
+    /// Begins an exclusive session: `open`, once no other exclusive session on
+    /// this asset is open, in this process or any other.
+    ///
+    /// For a read-modify-write that loses nothing when several writers run at
+    /// once (a settings file, an index):
+    ///
+    ///     try node.openExclusive(); // waits for the asset's lock
+    ///     defer node.close();       // discards, and lets the lock go, unless saved
+    ///     const current = try node.read(.all); // no other exclusive writer changes it now
+    ///     try node.append(try edit(current));
+    ///     try node.save();          // commits atomically and lets the lock go
+    ///
+    /// A plain session is atomic too, but two that each read, edit and commit
+    /// lose the first commit; an exclusive one waits for the other's to end. The
+    /// lock is an OS lock on a hidden lock file beside the asset, so it holds
+    /// between processes and between nodes in one, and a holder that dies lets it
+    /// go — like an editor's swap file, but never stale. Advisory: a plain session
+    /// or an in-place write is not held off. A cancelled wait ends with
+    /// `Cancelled` where the `Io` interrupts a blocked call, as `std.Io.Threaded`
+    /// does on POSIX. A lock file that is a link is refused with `Permission`.
+    /// `file://` and `container://` only; the other schemes report `Unsupported`.
+    /// A node with a session already open fails with `Permanent` before waiting.
+    /// Zig-only so far.
+    pub fn openExclusive(self: *Self) mod.StorageError!void {
+        return switch (self.backend) {
+            inline else => |*backend| backend.openExclusive(self.io, self),
         };
     }
 
@@ -1656,4 +1699,73 @@ test "a content type carrying a control character is refused" {
     try std.testing.expectError(mod.StorageError.Permanent, node.setContentType("text/plain\r\nX-Injected: yes"));
     try std.testing.expectEqual(@as(?[:0]const u8, null), node.content_type);
     try node.setContentType("text/plain; charset=utf-8");
+}
+
+/// Adds one to a decimal counter in an asset, `rounds` times, each in an
+/// exclusive session on a node of its own: the work of one of several processes.
+const ExclusiveCounter = struct {
+    const Self = @This();
+
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    /// The counter's filesystem path.
+    path: []const u8,
+    /// How many times to add one.
+    rounds: usize,
+
+    /// Adds one to the counter `rounds` times, each in an exclusive session.
+    ///
+    /// - Returns: Nothing; the first failure.
+    fn run(self: *const Self) (mod.StorageError || std.fmt.ParseIntError || std.fmt.BufPrintError)!void {
+        for (0..self.rounds) |_| {
+            var node = try mod.Node.initPath(self.allocator, self.io, .{ .block = .empty }, self.path);
+            defer node.deinit();
+            try node.openExclusive();
+            defer node.close();
+            const count = if (node.read(.all)) |text| blk: {
+                defer self.allocator.free(text);
+                break :blk try std.fmt.parseInt(u32, text, 10);
+            } else |err| switch (err) {
+                mod.StorageError.NotFound => 0,
+                else => return err,
+            };
+            var buffer: [16]u8 = undefined;
+            try node.append(try std.fmt.bufPrint(&buffer, "{d}", .{count + 1}));
+            try node.save();
+        }
+    }
+};
+
+test "exclusive sessions running at once lose nothing" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    const path = try scratch.path("count.txt");
+    defer allocator.free(path);
+
+    const workers = 6;
+    const rounds = 20;
+    const counter: ExclusiveCounter = .{ .allocator = allocator, .io = io, .path = path, .rounds = rounds };
+    var tasks: [workers]std.Io.Future((mod.StorageError || std.fmt.ParseIntError || std.fmt.BufPrintError)!void) = undefined;
+    var started: usize = 0;
+    // Every task started is finished before `counter` goes out of scope, on a
+    // failure too; after `await` this is a no-op.
+    defer for (tasks[0..started]) |*task| task.cancel(io) catch {};
+    while (started < workers) : (started += 1) tasks[started] = try io.concurrent(ExclusiveCounter.run, .{&counter});
+    for (&tasks) |*task| try task.await(io);
+
+    var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
+    defer node.deinit();
+    const stored = try node.read(.all);
+    defer allocator.free(stored);
+    try std.testing.expectEqual(@as(u32, workers * rounds), try std.fmt.parseInt(u32, stored, 10));
+}
+
+test "an exclusive session needs a scheme that keeps a lock" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory://exclusive/settings.zon");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Unsupported, node.openExclusive());
 }

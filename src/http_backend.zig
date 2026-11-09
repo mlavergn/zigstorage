@@ -829,6 +829,17 @@ pub const HttpBackend = struct {
         return mod.StorageError.Unsupported;
     }
 
+    /// Refuses an exclusive session: http:// keeps no lock.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: `Unsupported`, always.
+    pub fn openExclusive(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: http has no exclusive session [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Refuses link resolution: http:// has no symbolic links.
     ///
     /// - `io`: I/O implementation the operation runs under.

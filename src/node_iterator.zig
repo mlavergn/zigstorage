@@ -44,8 +44,8 @@ const DiskWalk = struct {
             // Directories are structure, not assets — only regular files are
             // enumerated, matching the Swift package.
             if (entry.kind != .file) continue;
-            // A session's staging, not an asset.
-            if (mod.FileBackend.isTempName(entry.basename)) continue;
+            // A session's staging or a lock file, not an asset.
+            if (mod.FileBackend.isSidecarName(entry.basename)) continue;
 
             self.current.clearRetainingCapacity();
             Self.writeUrl(&self.current.writer, self.base, entry.path) catch {

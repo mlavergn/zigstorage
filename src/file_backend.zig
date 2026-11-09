@@ -52,6 +52,9 @@ const StagedWrite = struct {
     io: std.Io,
     /// Bytes staged so far, which is where `append` writes next.
     length: u64 = 0,
+    /// The asset's lock, for an exclusive session (`openExclusive`): let go
+    /// when the session ends, committed or not.
+    exclusive: ?std.Io.File = null,
 };
 
 /// Where a move resolved to: the address it lands at and the path behind it.
@@ -98,10 +101,22 @@ pub const FileBackend = struct {
     /// How a session's temp file is named, before and after its random part.
     ///
     /// Hidden on POSIX by the leading dot, and filtered out of `list` and
-    /// `enumerate` everywhere by `isTempName`, so a session in progress never shows
-    /// as an asset.
+    /// `enumerate` everywhere by `isSidecarName`, so a session in progress never
+    /// shows as an asset.
     pub const temp_prefix: []const u8 = ".zigstorage-";
     pub const temp_suffix: []const u8 = ".tmp";
+
+    /// How an asset's lock file (`openExclusive`) ends: `temp_prefix`, a hash of
+    /// the asset's name, then this. Fixed-length for the same reason a temp name
+    /// is, and hidden the same way. Never removed on its own, by `remove` or
+    /// `removeTemps`: a process that unlinked one while another waited on it would
+    /// let a third lock a new file beside the waiter, and the two would hold "the"
+    /// lock at once.
+    pub const lock_suffix: []const u8 = ".lock";
+
+    /// How many bytes of the name's SHA-256 a lock file's name carries, spelled
+    /// as twice as many hex digits between `temp_prefix` and `lock_suffix`.
+    const lock_hash_bytes: usize = 8;
 
     /// How many temp names to try before giving up. A collision needs a 64-bit
     /// random draw to repeat, so more than one attempt already means something is
@@ -262,6 +277,63 @@ pub const FileBackend = struct {
     /// - `node`: The asset to replace.
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        const path = try self.absolutePath(io, node);
+        return self.stage(io, node, path, null);
+    }
+
+    /// Begins an exclusive session: waits for the asset's lock, then stages a
+    /// replacement as `open` does.
+    ///
+    /// No other exclusive session on the asset, on any node in this process or
+    /// another, opens until this one ends — `save` or `close` lets the lock go —
+    /// so what `read` returns meanwhile is what the commit replaces, and a
+    /// read-modify-write loses nothing. The lock is an exclusive OS lock
+    /// (`flock`, `LockFileEx`) on a lock file beside the asset, never on the
+    /// asset itself: the commit renames a new file onto the address, so a lock on
+    /// the old one would no longer stand for it. Advisory, so a plain session or
+    /// an in-place write is not held off. The OS lets it go when its holder
+    /// exits, so a crash leaves nothing stale. A cancelled wait ends with
+    /// `Cancelled` where the `Io` interrupts a blocked call, as `std.Io.Threaded`
+    /// does on POSIX. A lock file that is a link, or not a regular file, is refused
+    /// with `Permission`. Two spellings of one name on a case-insensitive volume
+    /// take two locks.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to replace.
+    pub fn openExclusive(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        {
+            // Refused before the wait: a second lock from this node would wait
+            // on its own first one for ever.
+            try self.lockExclusive(io);
+            defer self.lock.unlock(io);
+            if (self.staged != null) {
+                log.debug("{s}:{d} :: already open [{s}]", .{ @src().file, @src().line, node.urlString() });
+                return mod.StorageError.Permanent;
+            }
+        }
+        // Resolved once, for the lock and the session both: resolved twice, a link
+        // swapped in between could set them on two different files.
+        const path = try self.absolutePath(io, node);
+        // Waited for outside `self.lock`, which this node's other operations need.
+        const held = self.lockAsset(io, node, path) catch |err| {
+            self.allocator.free(path);
+            return err;
+        };
+        errdefer held.close(io);
+        return self.stage(io, node, path, held);
+    }
+
+    /// Stages a replacement of the asset at `path`, for `open` and `openExclusive`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to replace.
+    /// - `path`: The asset's resolved filesystem path, which the session takes
+    ///   over; freed here on a failure.
+    /// - `exclusive`: The asset's lock, which the session takes over once it is
+    ///   staged; the caller's to let go on a failure.
+    fn stage(self: *Self, io: std.Io, node: *mod.Node, path: []const u8, exclusive: ?std.Io.File) mod.StorageError!void {
+        errdefer self.allocator.free(path);
 
         try self.lockExclusive(io);
         defer self.lock.unlock(io);
@@ -271,18 +343,14 @@ pub const FileBackend = struct {
             return mod.StorageError.Permanent;
         }
 
-        const path = try self.absolutePath(io, node);
-        errdefer self.allocator.free(path);
         try Self.ensureParent(io, path);
 
         // The rename that commits replaces the destination's inode, and its mode
         // with it, so a replacement takes the permissions of what it replaces — a
         // `0600` file must not come back `0644`, nor be readable as `0644` while it
-        // is staged. A new asset takes the platform default, as any create does.
-        const existing: ?std.Io.File.Permissions = if (try Self.statPath(io, path)) |stat|
-            (if (stat.kind == .file) stat.permissions else null)
-        else
-            null;
+        // is staged. A new asset takes the node's `create_mode`, else the platform
+        // default, as any create does.
+        const wanted = try Self.sidecarPermissions(io, node, path);
 
         // Staged in a sibling temp file, so the destination is untouched for the
         // whole session and the rename that commits it never crosses a filesystem.
@@ -298,7 +366,7 @@ pub const FileBackend = struct {
             const temp = try self.temporaryPath(io, path);
             const file = std.Io.Dir.createFileAbsolute(io, temp, .{
                 .exclusive = true,
-                .permissions = existing orelse .default_file,
+                .permissions = wanted orelse .default_file,
             }) catch |err| {
                 self.allocator.free(temp);
                 attempts += 1;
@@ -306,13 +374,13 @@ pub const FileBackend = struct {
                 return Self.mapError(err);
             };
             // `umask` can only narrow the create, so the exact mode is set as well.
-            if (existing) |permissions| file.setPermissions(io, permissions) catch |err| {
+            if (wanted) |permissions| file.setPermissions(io, permissions) catch |err| {
                 file.close(io);
                 Self.discardTemp(io, temp);
                 self.allocator.free(temp);
                 return Self.mapError(err);
             };
-            self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io };
+            self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io, .exclusive = exclusive };
             return;
         }
     }
@@ -595,6 +663,8 @@ pub const FileBackend = struct {
                 // once, including the failures.
                 self.staged = null;
                 defer {
+                    // After the commit, or its failure: the lock outlasts the write.
+                    if (staged.exclusive) |held| held.close(io);
                     self.allocator.free(staged.temp_path);
                     self.allocator.free(staged.dest_path);
                 }
@@ -930,8 +1000,11 @@ pub const FileBackend = struct {
     /// `read` opens it read-only; `write` write-only from the start, emptied first
     /// with `truncate`; `append` write-only from the end it has now — placed once,
     /// since `std.Io` has no `O_APPEND`. With `create` a missing file, and any
-    /// missing parent, is made; without it a missing file is `NotFound`. The
-    /// session check is `Node.openFile`'s, before this is reached.
+    /// missing parent, is made, with the node's `create_mode`; a file already
+    /// there, made by another process meanwhile included, keeps its own mode, and
+    /// a dangling link is `NotFound` rather than created through. Without
+    /// `create` a missing file is `NotFound`. The session check is
+    /// `Node.openFile`'s, before this is reached.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The file to open.
@@ -945,10 +1018,20 @@ pub const FileBackend = struct {
         if (options.create) {
             try Self.ensureParent(io, path);
             // Made, never emptied, here: `truncate` belongs to the write mode alone.
-            if (try Self.statPath(io, path) == null) {
-                const made = std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false }) catch |err| return Self.mapError(err);
-                made.close(io);
-            }
+            // Exclusively, so a file another process made since nothing was there
+            // is opened as it stands rather than re-moded, and a link is never
+            // created through.
+            const permissions = Self.createPermissions(node);
+            if (std.Io.Dir.createFileAbsolute(io, path, .{
+                .exclusive = true,
+                .truncate = false,
+                .permissions = permissions orelse .default_file,
+            })) |made| {
+                defer made.close(io);
+                // `umask` can only narrow the create, so the exact mode is set as
+                // well, on the handle rather than by a path that could be swapped.
+                if (permissions) |exact| made.setPermissions(io, exact) catch |err| return Self.mapError(err);
+            } else |err| if (err != error.PathAlreadyExists) return Self.mapError(err);
         }
 
         const file = std.Io.Dir.openFileAbsolute(io, path, .{
@@ -1109,6 +1192,35 @@ pub const FileBackend = struct {
         return std.mem.startsWith(u8, name, Self.temp_prefix) and std.mem.endsWith(u8, name, Self.temp_suffix);
     }
 
+    /// Reports whether a directory entry is a lock file (`openExclusive`).
+    ///
+    /// Exactly the shape `lockPath` writes, so an asset of the caller's that
+    /// merely shares the prefix and suffix (`.zigstorage-backup.lock`) still
+    /// lists as one.
+    ///
+    /// - `name`: The entry's name, without its directory.
+    /// - Returns: Whether it is named as a lock file.
+    pub fn isLockName(name: []const u8) bool {
+        const hex_length = 2 * Self.lock_hash_bytes;
+        if (name.len != Self.temp_prefix.len + hex_length + Self.lock_suffix.len) return false;
+        if (!std.mem.startsWith(u8, name, Self.temp_prefix) or !std.mem.endsWith(u8, name, Self.lock_suffix)) return false;
+        for (name[Self.temp_prefix.len..][0..hex_length]) |digit| {
+            if (!std.ascii.isHex(digit)) return false;
+        }
+        return true;
+    }
+
+    /// Reports whether a directory entry is a sidecar: a file the library keeps
+    /// beside an asset, for it — a session's temp file (`isTempName`) or an
+    /// exclusive session's lock file (`isLockName`). Never an asset, so `list`
+    /// and `enumerate` skip it.
+    ///
+    /// - `name`: The entry's name, without its directory.
+    /// - Returns: Whether it is named as a sidecar.
+    pub fn isSidecarName(name: []const u8) bool {
+        return Self.isTempName(name) or Self.isLockName(name);
+    }
+
     /// Reports whether a path names a directory, following links.
     ///
     /// - `io`: I/O implementation the operation runs under.
@@ -1215,7 +1327,7 @@ pub const FileBackend = struct {
         var entries = dir.iterate();
         while (true) {
             const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
-            if (Self.isTempName(entry.name)) continue;
+            if (Self.isSidecarName(entry.name)) continue;
             const is_directory = switch (entry.kind) {
                 .directory => true,
                 // Resolved through, so a link to a directory lists as the directory
@@ -1319,6 +1431,9 @@ pub const FileBackend = struct {
             // it here keeps it from reading as an unclassified failure if another
             // path ever reaches it.
             error.CrossDevice => mod.StorageError.Unsupported,
+            // A filesystem that keeps no file locks (some NFS and FUSE mounts) has
+            // no exclusive session, as a scheme without one does not.
+            error.FileLocksUnsupported => mod.StorageError.Unsupported,
             error.OutOfMemory => mod.StorageError.OutOfMemory,
             error.Canceled => mod.StorageError.Cancelled,
             // Retryable: contention, exhaustion, and interruption.
@@ -1763,6 +1878,7 @@ pub const FileBackend = struct {
         // is still open. `save` orders its failure path the same way.
         staged.file.close(staged.io);
         Self.discardTemp(staged.io, staged.temp_path);
+        if (staged.exclusive) |held| held.close(staged.io);
         self.allocator.free(staged.temp_path);
         self.allocator.free(staged.dest_path);
     }
@@ -1791,6 +1907,127 @@ pub const FileBackend = struct {
         const directory = std.Io.Dir.path.dirname(path) orelse ".";
         return self.allocator.print("{s}{c}{s}{x}-{d}{s}", .{
             directory, std.Io.Dir.path.sep, Self.temp_prefix, std.mem.readInt(u64, &seed, .little), ticket, Self.temp_suffix,
+        });
+    }
+
+    /// Gives the permissions a file `node` creates is made with, from its
+    /// `create_mode`.
+    ///
+    /// - `node`: The node creating the file.
+    /// - Returns: The permissions, or null for the platform default.
+    fn createPermissions(node: *const mod.Node) ?std.Io.File.Permissions {
+        const mode = node.create_mode orelse return null;
+        return mod.Platform.filePermissions(mode);
+    }
+
+    /// Gives the permissions a sidecar of the asset at `path` (a session's temp
+    /// file, a lock file) is made with: the asset's own where it exists, so the
+    /// sidecar is never wider than the asset, else the node's `create_mode`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The node making the sidecar.
+    /// - `path`: The asset's filesystem path.
+    /// - Returns: The permissions, or null for the platform default.
+    fn sidecarPermissions(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?std.Io.File.Permissions {
+        if (try Self.statPath(io, path)) |stat| {
+            if (stat.kind == .file) return stat.permissions;
+        }
+        return Self.createPermissions(node);
+    }
+
+    /// Takes the lock of the asset at `path`, waiting while another holder has it,
+    /// for `openExclusive`.
+    ///
+    /// The asset need not exist, and is not created. Its lock file is, with any
+    /// missing parent, and with the mode a staged replacement would take: the
+    /// asset's own where it exists, else the node's `create_mode`. A lock file
+    /// already there keeps the mode it was made with. One that is a link, or not
+    /// a regular file, is refused with `Permission`.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The asset to lock.
+    /// - `path`: The asset's resolved filesystem path.
+    /// - Returns: The lock, held until the file is closed.
+    fn lockAsset(self: *Self, io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!std.Io.File {
+        log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
+        try Self.ensureParent(io, path);
+        const lock_path = try self.lockPath(path);
+        defer self.allocator.free(lock_path);
+        // So that whoever cannot open the asset cannot open its lock to hold it.
+        const permissions = try Self.sidecarPermissions(io, node, path);
+
+        // The name is predictable, so a link may already be planted there: a
+        // create that followed one would make and lock a file wherever it led,
+        // outside a root included, since the root check sees only the asset.
+        var attempts: u8 = 0;
+        while (attempts < Self.temp_attempts) : (attempts += 1) {
+            // Made exclusively, which never follows a link, and given its exact
+            // mode before it is opened to be locked; `umask` can only narrow the
+            // create. Already there is the usual case.
+            if (std.Io.Dir.createFileAbsolute(io, lock_path, .{
+                .exclusive = true,
+                .truncate = false,
+                .permissions = permissions orelse .default_file,
+            })) |made| {
+                defer made.close(io);
+                if (permissions) |exact| made.setPermissions(io, exact) catch |err| return Self.mapError(err);
+            } else |err| if (err != error.PathAlreadyExists) return Self.mapError(err);
+
+            // Gone again since the create (a `removeTree`) leaves null: made again.
+            if (try Self.openLock(io, lock_path)) |held| return held;
+        }
+        // Removed as often as it was made: the directory is being torn down.
+        return mod.StorageError.Transient;
+    }
+
+    /// Opens a lock file that is there and takes its lock, waiting while another
+    /// holder has it, without following a link.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `lock_path`: The lock file's path.
+    /// - Returns: The lock, held until the file is closed, or null when nothing
+    ///   is there any more.
+    fn openLock(io: std.Io, lock_path: []const u8) mod.StorageError!?std.Io.File {
+        // Examined without following a link before the open: opening a FIFO would
+        // block until a reader appeared, and the open refuses only a link and a
+        // directory.
+        const stat = std.Io.Dir.cwd().statFile(io, lock_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return Self.mapError(err),
+        };
+        if (stat.kind != .file) {
+            log.debug("{s}:{d} :: lock is not a regular file [{s}] [{t}]", .{ @src().file, @src().line, lock_path, stat.kind });
+            return mod.StorageError.Permission;
+        }
+        // Read-only: a lock needs no more, and a lock file mirroring a read-only
+        // asset could be opened no other way.
+        return std.Io.Dir.openFileAbsolute(io, lock_path, .{
+            .mode = .read_only,
+            .allow_directory = false,
+            .follow_symlinks = false,
+            .lock = .exclusive,
+        }) catch |err| switch (err) {
+            // A link swapped in after the examination.
+            error.SymLinkLoop => {
+                log.debug("{s}:{d} :: lock is a link [{s}]", .{ @src().file, @src().line, lock_path });
+                return mod.StorageError.Permission;
+            },
+            error.FileNotFound => null,
+            else => Self.mapError(err),
+        };
+    }
+
+    /// Names the lock file for the asset at `path`: beside it, named by a hash
+    /// of its name, which every process derives alike.
+    ///
+    /// - `path`: The asset's filesystem path.
+    /// - Returns: The lock file's path, owned by the caller.
+    fn lockPath(self: *Self, path: []const u8) mod.StorageError![]const u8 {
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.Io.Dir.path.basename(path), &digest, .{});
+        const directory = std.Io.Dir.path.dirname(path) orelse ".";
+        return self.allocator.print("{s}{c}{s}{x}{s}", .{
+            directory, std.Io.Dir.path.sep, Self.temp_prefix, digest[0..Self.lock_hash_bytes], Self.lock_suffix,
         });
     }
 
@@ -1994,6 +2231,9 @@ test "file backend passes the conformance suite" {
     defer allocator.free(prefix);
 
     try mod.BackendConformance.runAll(mod.FileBackend, &backend, allocator, io, prefix);
+    var other = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer other.deinit();
+    try mod.BackendConformance.runExclusive(mod.FileBackend, &backend, &other, allocator, io, prefix);
 }
 
 /// Reads the permission bits of `path` straight from the filesystem.
@@ -2955,6 +3195,63 @@ test "a session commit keeps the mode of the asset it replaces" {
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 }
 
+test "a node's create mode makes new files private and leaves existing ones be" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    // A session's new asset: private while staged, and once committed.
+    var node = try scratch.node("secret.zon");
+    defer node.deinit();
+    node.create_mode = 0o600;
+    try node.openExclusive();
+    try node.append("secret");
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, node.backend.file.staged.?.temp_path));
+    try node.save();
+    const path = try scratch.path("secret.zon");
+    defer allocator.free(path);
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, path));
+
+    // The exclusive session's lock file too, so nobody else can hold it.
+    var listing = try std.Io.Dir.openDirAbsolute(io, scratch.base, .{ .iterate = true });
+    defer listing.close(io);
+    var entries = listing.iterate();
+    var locks: usize = 0;
+    while (try entries.next(io)) |entry| {
+        if (!mod.FileBackend.isLockName(entry.name)) continue;
+        const lock_path = try scratch.path(entry.name);
+        defer allocator.free(lock_path);
+        try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, lock_path));
+        locks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), locks);
+
+    // A raw file it creates.
+    var log_node = try scratch.node("run.log");
+    defer log_node.deinit();
+    log_node.create_mode = 0o600;
+    const log_file = try log_node.openFile(.{ .mode = .append, .create = true });
+    log_file.close(io);
+    const log_path = try scratch.path("run.log");
+    defer allocator.free(log_path);
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, log_path));
+
+    // An asset that exists keeps its own mode.
+    var shared = try scratch.node("shared.txt");
+    defer shared.deinit();
+    var first: std.Io.Reader = .fixed("first");
+    try shared.streamFrom(&first);
+    try shared.setPermissions(0o644);
+    shared.create_mode = 0o600;
+    var second: std.Io.Reader = .fixed("second");
+    try shared.streamFrom(&second);
+    const shared_path = try scratch.path("shared.txt");
+    defer allocator.free(shared_path);
+    try std.testing.expectEqual(@as(u32, 0o644), try modeOf(io, shared_path));
+}
+
 test "a file the process cannot open still exists and can be removed" {
     if (comptime mod.Platform.is_windows) return error.SkipZigTest;
     var scratch = try mod.Scratch.init();
@@ -3142,4 +3439,140 @@ test "a session works on a long name and stays out of listings while open" {
     const bytes = try node.read(.all);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("staged", bytes);
+}
+
+test "an exclusive session never opens its lock through a link" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var node = try scratch.node("guarded.zon");
+    defer node.deinit();
+    const path = try scratch.path("guarded.zon");
+    defer allocator.free(path);
+    const lock_path = try node.backend.file.lockPath(path);
+    defer allocator.free(lock_path);
+    const planted = try scratch.path("planted");
+    defer allocator.free(planted);
+
+    // A dangling link at the predictable name: followed, the create would make
+    // the file it points at, wherever that is, and lock it.
+    try std.Io.Dir.symLinkAbsolute(io, planted, lock_path, .{});
+    try std.testing.expectError(mod.StorageError.Permission, node.openExclusive());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, planted, .{}));
+    try std.testing.expect(!node.isOpen());
+
+    // A live one is refused as well, the file it leads to untouched.
+    var target = try scratch.node("planted");
+    defer target.deinit();
+    var bytes: std.Io.Reader = .fixed("victim");
+    try target.streamFrom(&bytes);
+    try std.testing.expectError(mod.StorageError.Permission, node.openExclusive());
+    try std.testing.expect(!node.isOpen());
+}
+
+test "a lock file takes the mode of the asset it guards" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    // No `create_mode`: the lock is still no wider than the private asset.
+    var private = try scratch.node("private.zon");
+    defer private.deinit();
+    var first: std.Io.Reader = .fixed("first");
+    try private.streamFrom(&first);
+    try private.setPermissions(0o600);
+    try private.openExclusive();
+    private.close();
+    const private_path = try scratch.path("private.zon");
+    defer allocator.free(private_path);
+    const private_lock = try private.backend.file.lockPath(private_path);
+    defer allocator.free(private_lock);
+    try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, private_lock));
+
+    // A read-only asset's lock is read-only too, and still taken.
+    var frozen = try scratch.node("frozen.zon");
+    defer frozen.deinit();
+    var second: std.Io.Reader = .fixed("second");
+    try frozen.streamFrom(&second);
+    try frozen.setPermissions(0o400);
+    try frozen.openExclusive();
+    frozen.close();
+    const frozen_path = try scratch.path("frozen.zon");
+    defer allocator.free(frozen_path);
+    const frozen_lock = try frozen.backend.file.lockPath(frozen_path);
+    defer allocator.free(frozen_lock);
+    try std.testing.expectEqual(@as(u32, 0o400), try modeOf(io, frozen_lock));
+}
+
+test "openFile with create re-modes nothing and creates nothing through a dangling link" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    // A file already there keeps its mode, whatever the node would create with.
+    var shared = try scratch.node("shared.log");
+    defer shared.deinit();
+    var first: std.Io.Reader = .fixed("first");
+    try shared.streamFrom(&first);
+    try shared.setPermissions(0o644);
+    shared.create_mode = 0o600;
+    const opened = try shared.openFile(.{ .mode = .append, .create = true });
+    opened.close(io);
+    const shared_path = try scratch.path("shared.log");
+    defer allocator.free(shared_path);
+    try std.testing.expectEqual(@as(u32, 0o644), try modeOf(io, shared_path));
+
+    // A dangling link is not created through.
+    const nowhere = try scratch.path("nowhere.log");
+    defer allocator.free(nowhere);
+    const link_path = try scratch.path("link.log");
+    defer allocator.free(link_path);
+    try std.Io.Dir.symLinkAbsolute(io, nowhere, link_path, .{});
+    var link = try scratch.node("link.log");
+    defer link.deinit();
+    try std.testing.expectError(mod.StorageError.NotFound, link.openFile(.{ .mode = .append, .create = true }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, nowhere, .{}));
+}
+
+test "a cancelled wait for an asset's lock ends with Cancelled" {
+    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+
+    var holder = try scratch.node("contended.zon");
+    defer holder.deinit();
+    try holder.openExclusive();
+    defer holder.close();
+
+    var waiter = try scratch.node("contended.zon");
+    defer waiter.deinit();
+    var task = try io.concurrent(mod.Node.openExclusive, .{&waiter});
+    try std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(100), .clock = .awake }, io);
+    try std.testing.expectError(mod.StorageError.Cancelled, task.cancel(io));
+    try std.testing.expect(!waiter.isOpen());
+}
+
+test "a lock name is exactly the shape lockPath writes" {
+    const allocator = std.testing.allocator;
+    var backend = mod.FileBackend.init(allocator, .{ .block = .empty });
+    defer backend.deinit();
+
+    const written = try backend.lockPath("/data/settings.zon");
+    defer allocator.free(written);
+    try std.testing.expect(mod.FileBackend.isLockName(std.Io.Dir.path.basename(written)));
+    try std.testing.expect(mod.FileBackend.isSidecarName(std.Io.Dir.path.basename(written)));
+
+    // A caller's own asset sharing the prefix and suffix is still an asset.
+    try std.testing.expect(!mod.FileBackend.isLockName(".zigstorage-backup.lock"));
+    try std.testing.expect(!mod.FileBackend.isLockName(".zigstorage-0123456789abcdeg.lock"));
+    try std.testing.expect(!mod.FileBackend.isLockName(".zigstorage-0123456789abcdef0.lock"));
+    try std.testing.expect(!mod.FileBackend.isSidecarName(".zigstorage-backup.lock"));
 }

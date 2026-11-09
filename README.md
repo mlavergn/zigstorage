@@ -116,6 +116,16 @@ try node.save();          // commit, atomically
 const bytes = try node.read(.all);
 defer allocator.free(bytes);
 
+// An exclusive session: waits until no other exclusive session on the asset,
+// in this process or another, is open, so a read-modify-write loses nothing
+// (file:// and container://).
+node.create_mode = 0o600;               // files this node creates are private
+try node.openExclusive();
+defer node.close();                     // discards and lets go, unless saved
+const current = try node.read(.all);    // nobody else's exclusive commit lands now
+try node.append(try edit(current));
+try node.save();                        // commits atomically and lets go
+
 // A raw file for a child's stderr, written in place, outside sessions.
 const log_file = try node.openFile(.{ .mode = .append, .create = true });
 defer log_file.close(io);
@@ -184,9 +194,15 @@ everything beneath it without following links; `remove` stays asset-only.
 `removeTemps(older_than)` sweeps a directory of the hidden session temp files a killed
 process left behind, only those unmodified for longer than `older_than` (Zig-only for
 now). Replacing an asset is a session — `open` stages, `write`/`append` build, `save`
-commits atomically — while the same mutators outside a session edit in place. Two adapters give a node a `std.Io` shape without adding an operation, and so stay
-Zig-only: `reader` (a pull reader built on ranged reads) and `writer` (a push writer
-built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
+commits atomically — while the same mutators outside a session edit in place.
+`openExclusive` opens an exclusive session: one that first takes the asset's lock (an OS
+file lock on a hidden lock file beside it, let go when the session ends or its holder
+exits), so writers that each read, edit and commit queue instead of losing each other's
+changes (`file://` and `container://`, Zig-only for now). `create_mode` sets the POSIX
+mode of every file a node creates (a new asset, a raw file, a lock file), from the moment
+it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
+node a `std.Io` shape without adding an operation, and so stay Zig-only: `reader` (a pull
+reader built on ranged reads) and `writer` (a push writer built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer
 and hands out the bytes as stored. `JsonFormat` sits on top and works unchanged over
 every backend.
