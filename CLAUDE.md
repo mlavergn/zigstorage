@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Zig Storage is a Zig 0.17.0 port of the Swift `ZigStorage` SPM: byte storage over
+Zig Storage is a Zig 0.17.1 port of the Swift `ZigStorage` SPM: byte storage over
 scheme-routed backends (`memory`, `file`, `container`, `bundle`, `http`/`https`) behind
-one interface, with a JSON format layer on top. Three stacked layers — the Zig library,
+one interface, with a JSON (and, Zig-only, ZON) format layer on top. Three stacked layers — the Zig library,
 a C-FFI, and a Swift wrapper restoring the SPM's `async` API.
 
 Targets macOS (Apple Silicon), Linux and Windows; the Swift wrapper and `bundle://` are
@@ -62,23 +62,29 @@ make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig1
 - **The static library is installed with plain `b.installArtifact`.** Zig 0.17
   8-byte-aligns archive members, so Apple's linker takes the archive as built; the
   `zigbuildx.Archive` re-lay that 0.16 needed is gone.
-- **The pkg-config file locates the library through `${pcfiledir}`.** The install prefix
-  exists only once a step runs, so `build.zig` cannot write it; the include directory is
-  the absolute source root, resolved when `build.zig` runs.
+- **The pkg-config file names both directories absolute and escaped**: the library at
+  `<source root>/zig-out/lib`, the headers at `<source root>/include`, spaces and
+  backslashes escaped. The install prefix exists only once a step runs, so `build.zig`
+  cannot write it; `zig-out` is the default, and the Makefile's `PKG_CONFIG_PATH` assumes
+  it too. It once located the library through `${pcfiledir}`, which SwiftPM substitutes
+  unescaped: under `/Volumes/Macintosh HD` the `-L` split at the space and nothing linked.
 - **Every compile step goes through `zigbuildx.Xcode`**: one `initFor(b, target)` handle,
   `linkFramework` for CoreFoundation (it adds the SDK paths a floored, non-native target
   loses, and does nothing off Apple), and `configure` on each library, executable and
   test, which gives iOS, tvOS, visionOS and watchOS the SDK's C library. Those platforms
-  are not supported targets: on stock 0.17.0 the library cannot compile for them, since
-  every `std.Io.Threaded` user trips `../zig17` fix 1. With `../zig17`'s `0.17.0+1`
-  toolchain, `-Dtarget=aarch64-ios` and `aarch64-ios-simulator` build everything.
+  are not supported targets. Stock 0.17.1 compiles for them — `../zig17` fix 1, a
+  `std.Io.Threaded` compile error, went upstream; `-Dtarget=aarch64-ios` and
+  `aarch64-ios-simulator` build the library, `cli-exe`, `web-exe` and `test-exe` — but
+  its std finds no trusted roots there (`../zig17` fix 4), so every `https://` request
+  fails at runtime. `../zig17`'s `0.17.1+1` toolchain carries that fix.
 - **`zig build xcframework` assembles `zig-out/CZigStorage.xcframework`** through
   `Xcode.addXcframework`: arm64 slices for macOS (at the build's macOS floor), iOS and
   the iOS simulator, each its own module and `initFor` handle, with `include/` as the
   headers, so it imports as `CZigStorage` like the `systemLibrary` target. It is off the
   default install and out of `validate`. The step reports a failure rather than declaring
   slices off a macOS host, on a stock toolchain (`builtin.zig_version.build == null`;
-  `../zig17` reports `0.17.0+1`), and when `xcrun` has no SDK for a slice. That last one is
+  `../zig17` reports `0.17.1+1`), whose iOS slices would fail every `https://` request,
+  and when `xcrun` has no SDK for a slice. That last one is
   probed with `darwin.getSdk` first, since `initFor` would fail the whole configure, and it
   poisons the configure cache. A stock `make validate` therefore never runs `xcrun` for
   iOS. `make xcframework` runs it with `ZIG17` (`../zig17/stage/zig/zig`). Checked by
@@ -488,9 +494,10 @@ chooses concurrency via `io.async`/`io.concurrent`.
 - **Every Zig capability is exported**, even where C cannot express its shape: the format
   layer crosses as JSON documents rather than typed values, best-effort as in Zig. The
   wrapper is a passthrough or it is a second implementation; there is no third option.
-  **Two exceptions: `NodeReader`** (`Node.reader`) **and `NodeWriter`** (`Node.writer`),
-  which add no operation, only a Zig shape — their C and Swift equivalents are the ranged
-  read and the session already exported. **`Progress` (`Node.progress`) is not yet
+  **The exceptions add no operation, only a Zig shape: `NodeReader`** (`Node.reader`),
+  **`NodeWriter`** (`Node.writer`), and the session compositions `streamFrom` and
+  `replaceWith` — their C and Swift equivalents are the ranged read and the session
+  already exported. **`Progress` (`Node.progress`) is not yet
   exported** (see "Not yet implemented"); it is meant to be, not an exception.
 - `include/zigstorage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
@@ -520,6 +527,9 @@ chooses concurrency via `io.async`/`io.concurrent`.
   would hold `memory://`'s process-wide lock for the whole transfer. Writing across C is
   the session in full, and **the three calls must be chained**, each submitted from the
   previous completion, since submissions run concurrently.
+- `replaceWith(parts)` is the whole-body write both format layers make, a session over
+  the concatenated parts (so a terminator costs no copy), composed like `streamFrom` and
+  not exported for the same reason: across C it is the session in full.
 - **`NodeWriter` is the push half `streamFrom` is not**: a session behind `std.Io.Writer`
   (`init` opens, each drain `append`s, `finish` saves, `deinit` without `finish` closes),
   so one node streams into another as `source.streamTo(&into.interface, .all)` — one
@@ -545,12 +555,26 @@ chooses concurrency via `io.async`/`io.concurrent`.
   Swift. A typed read ignores fields it does not know, as `JSONDecoder` does, so a value
   a newer build wrote is not read as absent and overwritten with defaults. Swift's `StorageJSONFormat` is a translator over the C entries, not a second
   implementation.
+- `ZonFormat` is this port's own addition (`Format.zon`), Zig-only (no C entry, no Swift
+  counterpart): `JsonFormat`'s eight entries and rules over ZON (`std.zon`), returning
+  `ZonFormat.Parsed(T)` in place of `std.json.Parsed(T)`. A typed read fills missing
+  fields from their defaults. ZON has no dynamic tree, so `setKey` carries each sibling
+  field's text over verbatim and sorts the top-level fields by name; a typed `save` keeps
+  declaration order; the `*Data` entries validate ZON text rather than normalising it.
+  Output is Zig's style (four spaces, final newline). A partial write drops comments.
+  **A partial write must never leave a document the next one would reset**, since that
+  drops every sibling: each value is spliced first token to last (a trailing `//` once
+  swallowed the comma after it), a multiline string's comma goes on its own line (it
+  once became string content), a key ZON cannot spell (empty, or holding NUL) is refused,
+  and the merged document is parsed back before it is written. Every entry validates
+  through one parse (`ZonDocument`, escapes included); a duplicated field is invalid ZON,
+  so it resets rather than reading last-wins as JSON does.
 
 ### Documentation and style
 
 Follow `../styleguide/ZIGSTYLE.md` (the shared sibling checkout at `../styleguide`, its own repo —
 never edit it from here); read `ZIGMIGRATE.md` before using any `std` API not
-verified against 0.17.0, and never leave a deprecation warning behind. Swift follows
+verified against 0.17.1, and never leave a deprecation warning behind. Swift follows
 `SWIFTSTYLE.md`; SwiftLint runs `--strict` with zero violations and its rules are never
 disabled — fix the code.
 
@@ -653,7 +677,7 @@ disabled — fix the code.
   **on a network requiring a proxy every `http://` operation fails at connect**, mapping to
   `Transient` and inviting a retry that cannot succeed.
 - Compare-and-swap (beyond `openExclusive`'s lock), an S3 backend, and every serialization
-  format except JSON — deferred in the Swift package and deferred here.
+  format except JSON (and this port's own ZON) — deferred in the Swift package and deferred here.
 - **Nothing is installed or distributed.** No committed `.a`, no `.binaryTarget`; every
   artifact stays under the build directory, `CZigStorage.xcframework` included — it is
   built for a consumer to take, not published. Revisit when an external consumer exists.

@@ -1,10 +1,10 @@
 # Zig Storage
 
-> Byte storage over scheme-routed backends, with a JSON format layer, vending a C-FFI and a drop-in Swift API.
+> Byte storage over scheme-routed backends, with JSON and ZON format layers, vending a C-FFI and a drop-in Swift API.
 
 ## Overview
 
-Zig Storage is a Zig 0.17.0 port of the Swift `ZigStorage` SPM. **A `Node` is the
+Zig Storage is a Zig 0.17.1 port of the Swift `ZigStorage` SPM. **A `Node` is the
 whole API**: a URL you operate on directly. Every operation is a method on it, the scheme
 in the URL selects the backend, and a caller never dispatches by hand. Five backends sit
 behind that one interface — an in-memory store, the real filesystem, the local application
@@ -17,7 +17,7 @@ the SPM's `async` API so existing callers need no changes.
 
 ## Requirements
 
-- Zig 0.17.0, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
+- Zig 0.17.1, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
   SwiftLint. All are found on `PATH`.
 - macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only.
 - `python3` on PATH: the `http://` tests talk to a fixture the Makefile starts and stops.
@@ -49,9 +49,10 @@ make xcframework # zig-out/CZigStorage.xcframework, for macOS and iOS (needs ../
 iOS simulator, with the C header and module map, as `zig-out/CZigStorage.xcframework`.
 A Swift package or Xcode project can use it as `.binaryTarget(name: "CZigStorage", ...)`
 and import `CZigStorage` exactly as the in-tree `systemLibrary` target does. The consumer
-links CoreFoundation itself, which any Foundation app already does. Stock Zig 0.17.0
-cannot compile the library for iOS, so the target builds with the patched `0.17.0+1`
-toolchain from `../zig17` (`make xcframework ZIG17=/path/to/zig` to point elsewhere);
+links CoreFoundation itself, which any Foundation app already does. Stock Zig 0.17.1
+compiles the library for iOS, but its standard library finds no trusted root
+certificates there, so every `https://` request would fail; the target builds with the
+patched `0.17.1+1` toolchain from `../zig17` instead (`make xcframework ZIG17=/path/to/zig` to point elsewhere);
 `zig build xcframework` on a stock toolchain fails saying so. The slices are arm64 only,
 so an Xcode build for "Any iOS Simulator Device" needs `ARCHS=arm64`. The bundle is built
 under `zig-out/` like everything else; nothing publishes it.
@@ -203,10 +204,13 @@ those who may write the asset, so a reader cannot hold every writer off. `create
 sets the POSIX mode of every file a node creates (a new asset, a raw file), from the
 moment it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
 node a `std.Io` shape without adding an operation, and so stay Zig-only: `reader` (a pull
-reader built on ranged reads) and `writer` (a push writer built on a session). `Progress` counts an `http://` transfer for a watcher that polls;
+reader built on ranged reads) and `writer` (a push writer built on a session). So do
+`streamFrom`, which drains a `std.Io.Reader` into a session, and `replaceWith`, which
+replaces an asset's whole body with a list of parts atomically. `Progress` counts an `http://` transfer for a watcher that polls;
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer
 and hands out the bytes as stored. `JsonFormat` sits on top and works unchanged over
-every backend.
+every backend; `ZonFormat` (Zig-only) does the same in ZON, with the same entries and
+rules, for a Zig program's configuration.
 
 Everything operating-system-specific sits behind one `Platform` interface with an
 implementation per folder, chosen at compile time; a test holds the three to identical

@@ -32,8 +32,9 @@ HTTP_FIXTURE_ENV := ZIGSTORAGE_HTTP_FIXTURE_PORT
 # Port the local documentation server binds to.
 DOCS_PORT := 8080
 
-# The patched toolchain `make xcframework` builds with: stock 0.17.0 cannot compile
-# the library for iOS. `../zig17` builds it into stage/zig and reports `0.17.0+1`.
+# The patched toolchain `make xcframework` builds with: stock 0.17.1 compiles the
+# library for iOS but finds no trusted roots there, so `https://` fails (../zig17
+# fix 4). `../zig17` builds it into stage/zig and reports `0.17.1+1`.
 ZIG17 ?= ../zig17/stage/zig/zig
 
 # In-tree pkg-config, so `swift build` finds the static library without any

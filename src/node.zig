@@ -484,6 +484,21 @@ pub const Node = struct {
         try into.finish();
     }
 
+    /// Replaces this asset's contents with `parts`, concatenated, atomically.
+    ///
+    /// The whole-body write the format layer makes: either the new contents land,
+    /// fsynced, or the previous ones survive. Taking the body in parts lets a caller
+    /// add a terminator without copying the body to do it.
+    ///
+    /// - `parts`: The new contents, in order.
+    pub fn replaceWith(self: *Self, parts: []const []const u8) mod.StorageError!void {
+        // A session, as `streamFrom` is, so across C it is the session in full.
+        try self.open();
+        errdefer self.close();
+        for (parts) |part| try self.append(part);
+        try self.save();
+    }
+
     /// Begins replacing this asset's contents, staged until `save`.
     ///
     /// The staged contents start empty: this is a replacement, not an edit of what
@@ -1336,6 +1351,33 @@ test "node streams an empty source in" {
     // distinct from never having been written.
     try std.testing.expect(try node.exists());
     try std.testing.expect(try node.isEmpty());
+}
+
+test "node replaces an asset with its parts concatenated" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///replace/parts.txt");
+    defer node.deinit();
+
+    try node.replaceWith(&.{"the original contents"});
+    try node.replaceWith(&.{ "short", "er", "\n" });
+
+    // Replaced outright, not extended, and no session is left open.
+    try std.testing.expect(!node.isOpen());
+    const stored = try node.read(.all);
+    defer allocator.free(stored);
+    try std.testing.expectEqualStrings("shorter\n", stored);
+}
+
+test "node replace leaves the asset untouched when it cannot commit" {
+    const allocator = std.testing.allocator;
+
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Reference.json");
+    defer node.deinit();
+
+    // `bundle://` is read-only, so the session never opens and nothing is left open.
+    try std.testing.expectError(mod.StorageError.Unsupported, node.replaceWith(&.{"new"}));
+    try std.testing.expect(!node.isOpen());
 }
 
 test "node moves an asset and hands back the address it landed at" {

@@ -71,13 +71,17 @@ pub fn build(b: *std.Build) !void {
     // Generated in-tree rather than installed anywhere: the Makefile points
     // PKG_CONFIG_PATH at it so `swift build` can find the static library without
     // touching system state. The install prefix exists only once a step runs, so
-    // `prefix` is found from the file's own location (it sits in
-    // `<prefix>/lib/pkgconfig`); the headers stay in the source tree.
+    // the library is named at the default prefix, `zig-out`, where the Makefile
+    // looks for this file too; the headers stay in the source tree. Both are
+    // absolute and escaped: pkg-config splits a flag at whitespace, and SwiftPM
+    // substitutes `${pcfiledir}` unescaped, so a checkout under a path with a
+    // space (`/Volumes/Macintosh HD`) once split `-L` in two.
 
+    const backslashes_escaped = try std.mem.replaceOwned(u8, b.allocator, source_root, "\\", "\\\\");
+    const escaped_root = try std.mem.replaceOwned(u8, b.allocator, backslashes_escaped, " ", "\\ ");
     const frameworks = if (target.result.os.tag.isDarwin()) " -framework CoreFoundation" else "";
     const pkg_config = b.fmt(
-        \\prefix=${{pcfiledir}}/../..
-        \\libdir=${{prefix}}/lib
+        \\libdir={s}/zig-out/lib
         \\includedir={s}/include
         \\
         \\Name: zigstorage_c
@@ -87,7 +91,8 @@ pub fn build(b: *std.Build) !void {
         \\Cflags: -I${{includedir}}
         \\
     , .{
-        source_root,
+        escaped_root,
+        escaped_root,
         package_version,
         frameworks,
     });
@@ -105,10 +110,11 @@ pub fn build(b: *std.Build) !void {
     //
     // The static library for macOS, iOS and the iOS simulator, with the header and
     // module map, as `zig-out/CZigStorage.xcframework`. Kept off the default
-    // install: stock 0.17.0 cannot compile the library for iOS, so the step reports
-    // that and `make xcframework` runs it through `../zig17`'s patched toolchain.
+    // install: stock 0.17.1 compiles the library for iOS but finds no trusted roots
+    // there, so the step refuses it and `make xcframework` runs it through
+    // `../zig17`'s patched toolchain.
 
-    const xcframework_step = b.step("xcframework", "Build CZigStorage.xcframework for macOS and iOS (needs ../zig17's 0.17.0+1)");
+    const xcframework_step = b.step("xcframework", "Build CZigStorage.xcframework for macOS and iOS (needs ../zig17's 0.17.1+1)");
     try addXcframework(b, xcframework_step, target, optimize, options);
 
     // -------------------------------------------------------------------------
@@ -291,12 +297,12 @@ fn addXcframework(b: *std.Build, step: *std.Build.Step, target: std.Build.Resolv
         step.dependOn(&b.addFail("an xcframework is assembled by xcodebuild, which only macOS has").step);
         return;
     }
-    // `../zig17` reports `0.17.0+1`. Stock 0.17.0 analyses `std.Io.Threaded`'s process
-    // replacement for iOS, where its null file has no descriptor (`../zig17` fix 1),
-    // and the FFI's runtime is a `Threaded`. Checked first, so a stock build never asks
-    // `xcrun` for an SDK it cannot use.
+    // `../zig17` reports `0.17.1+1`. Stock 0.17.1 compiles for iOS (it took up
+    // `../zig17` fix 1), but its `Certificate.Bundle.rescan` finds no roots there
+    // (fix 4, still patched), so an iOS slice it built would fail every `https://`
+    // request at runtime. Checked first, so a stock build never asks `xcrun` for an SDK.
     if (builtin.zig_version.build == null) {
-        step.dependOn(&b.addFail("stock Zig 0.17.0 cannot compile the library for iOS (../zig17 fix 1); run `make xcframework`, which builds with ../zig17's 0.17.0+1").step);
+        step.dependOn(&b.addFail("stock Zig 0.17.1 finds no trusted roots on iOS, so the slice's https:// requests would all fail (../zig17 fix 4); run `make xcframework`, which builds with ../zig17's 0.17.1+1").step);
         return;
     }
 

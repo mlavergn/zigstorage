@@ -7,10 +7,14 @@ const std = @import("std");
 ///
 /// The Swift package declares six cases and implements one; the unimplemented
 /// five are promises the package does not keep, so only `.json` is carried over.
+/// `.zon` is this port's own addition, for Zig programs' configuration.
 /// Adding a format is a case here plus a new type, exactly as before.
 pub const Format = enum {
     /// JSON — implemented by `JsonFormat`.
     json,
+
+    /// ZON, Zig Object Notation — implemented by `ZonFormat`.
+    zon,
 
     /// Names the file extension this format conventionally uses.
     ///
@@ -45,11 +49,13 @@ pub const Format = enum {
 test "format names its extension" {
     const mod = @import("module.zig");
     try std.testing.expectEqualStrings("json", mod.Format.json.extension());
+    try std.testing.expectEqualStrings("zon", mod.Format.zon.extension());
 }
 
 test "format reads an extension off a path" {
     const mod = @import("module.zig");
     try std.testing.expectEqual(mod.Format.json, mod.Format.fromPath("a/b/c.json").?);
+    try std.testing.expectEqual(mod.Format.zon, mod.Format.fromPath("zgit/settings.zon").?);
     try std.testing.expectEqual(@as(?mod.Format, null), mod.Format.fromPath("a/b/c.txt"));
     try std.testing.expectEqual(@as(?mod.Format, null), mod.Format.fromPath("plain"));
     try std.testing.expectEqual(@as(?mod.Format, null), mod.Format.fromPath(".json"));

@@ -84,7 +84,7 @@ pub const JsonFormat = struct {
         };
         defer node.allocator.free(data);
 
-        Self.replace(node, data) catch |err| {
+        node.replaceWith(&.{data}) catch |err| {
             log.debug("{s}:{d} :: save write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -189,7 +189,7 @@ pub const JsonFormat = struct {
         };
         defer allocator.free(document);
 
-        Self.replace(node, document) catch |err| {
+        node.replaceWith(&.{document}) catch |err| {
             log.debug("{s}:{d} :: setKey write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -265,7 +265,7 @@ pub const JsonFormat = struct {
         };
         defer node.allocator.free(normalised);
 
-        Self.replace(node, normalised) catch |err| {
+        node.replaceWith(&.{normalised}) catch |err| {
             log.debug("{s}:{d} :: saveData write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
@@ -351,28 +351,13 @@ pub const JsonFormat = struct {
         };
         defer allocator.free(document);
 
-        Self.replace(node, document) catch |err| {
+        node.replaceWith(&.{document}) catch |err| {
             log.debug("{s}:{d} :: setKeyData write [{s}] [{t}]", .{
                 @src().file, @src().line, node.path(), err,
             });
             return false;
         };
         return true;
-    }
-
-    /// Replaces the asset's whole body with `data`, atomically.
-    ///
-    /// A reader sees the previous document or the new one and never a partial —
-    /// a half-written configuration file is the failure this layer exists to
-    /// prevent. A failure part-way through leaves the asset untouched.
-    ///
-    /// - `node`: The asset to replace.
-    /// - `data`: The contents to store.
-    fn replace(node: *mod.Node, data: []const u8) mod.StorageError!void {
-        try node.open();
-        errdefer node.close();
-        try node.append(data);
-        try node.save();
     }
 
     /// Reads the asset as a JSON object.

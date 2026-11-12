@@ -69,6 +69,7 @@ pub const Scheme = @import("scheme.zig").Scheme;
 pub const Scratch = @import("scratch.zig").Scratch;
 pub const StorageError = @import("error.zig").StorageError;
 pub const Version = @import("version.zig").Version;
+pub const ZonFormat = @import("zon_format.zig").ZonFormat;
 
 // -----------------------------------------------------------------------------
 // Platforms
