@@ -8,8 +8,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zigbuildx = .{
-            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v6.2.0#4849ce6be07c439a7dce181919c5711bfd1f190c",
-            .hash = "zigbuildx-6.2.0-9koPhE82BgCfEy9fM388rjj20gsPbiTo1_-G86vYBKjm",
+            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v6.6.0#d1a4ac7497c85fa7cae97b654aa32b1cc72a565c",
+            .hash = "zigbuildx-6.6.0-9koPhGvgBgD_tKJcGnDiCa6chCrGTrHMI1EyfvdBE-2a",
         },
     },
     .paths = .{

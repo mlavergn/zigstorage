@@ -175,7 +175,7 @@ fn ZonParsed(comptime T: type) type {
         /// Releases the value.
         ///
         /// - `self`: The result.
-        pub fn deinit(self: Self) void {
+        pub fn deinit(self: *const Self) void {
             const child = self.arena.child_allocator;
             self.arena.deinit();
             child.destroy(self.arena);
@@ -240,10 +240,16 @@ pub const ZonFormat = struct {
         };
         defer node.allocator.free(data);
         // Scratch only: the decoder copies every string it hands back into the arena.
-        const source = node.allocator.dupeSentinel(u8, data, 0) catch return null;
+        const source = node.allocator.dupeSentinel(u8, data, 0) catch |err| {
+            log.debug("{s}:{d} :: load copy [{s}] [{t}]", .{ @src().file, @src().line, node.path(), err });
+            return null;
+        };
         defer node.allocator.free(source);
 
-        const result = Self.newResult(T, node.allocator) catch return null;
+        const result = Self.newResult(T, node.allocator) catch |err| {
+            log.debug("{s}:{d} :: load arena [{s}] [{t}]", .{ @src().file, @src().line, node.path(), err });
+            return null;
+        };
         var diagnostics: std.zon.parse.Diagnostics = undefined;
         const value = std.zon.parse.fromSlice(T, .{
             .gpa = node.allocator,
@@ -303,11 +309,17 @@ pub const ZonFormat = struct {
     pub fn getKey(node: *mod.Node, key: []const u8, comptime T: type) ?Parsed(T) {
         // A read failure is indistinguishable from a miss to this caller: nothing
         // is written either way, so both resolve to null.
-        var document = (Self.readDocument(node) catch null) orelse return null;
+        var document = (Self.readDocument(node) catch |err| {
+            log.debug("{s}:{d} :: getKey read [{s}] [{t}]", .{ @src().file, @src().line, node.path(), err });
+            return null;
+        }) orelse return null;
         defer document.deinit();
         const found = document.find(key) orelse return null;
 
-        const result = Self.newResult(T, node.allocator) catch return null;
+        const result = Self.newResult(T, node.allocator) catch |err| {
+            log.debug("{s}:{d} :: getKey arena [{s}] [{t}]", .{ @src().file, @src().line, node.path(), err });
+            return null;
+        };
         var diagnostics: std.zon.parse.Diagnostics = undefined;
         const value = std.zon.parse.fromZoir(T, .{
             .arena = result.arena.allocator(),
@@ -407,10 +419,16 @@ pub const ZonFormat = struct {
     /// - `key`: The top-level field to read.
     /// - Returns: The field's value, owned by the caller, or null.
     pub fn getKeyData(node: *mod.Node, key: []const u8) ?[]u8 {
-        var document = (Self.readDocument(node) catch return null) orelse return null;
+        var document = (Self.readDocument(node) catch |err| {
+            log.debug("{s}:{d} :: getKeyData read [{s}] [{t}]", .{ @src().file, @src().line, node.path(), err });
+            return null;
+        }) orelse return null;
         defer document.deinit();
         const found = document.find(key) orelse return null;
-        return node.allocator.dupe(u8, found.text) catch null;
+        return node.allocator.dupe(u8, found.text) catch |err| {
+            log.debug("{s}:{d} :: getKeyData copy [{s}] [{t}]", .{ @src().file, @src().line, key, err });
+            return null;
+        };
     }
 
     /// Merges `data` in under `key`, leaving every sibling field untouched.
@@ -476,7 +494,10 @@ pub const ZonFormat = struct {
         const kept: []const ZonField = if (document) |held| held.fields orelse &.{} else &.{};
         var fields: std.ArrayList(ZonField) = .empty;
         defer fields.deinit(allocator);
-        fields.ensureTotalCapacity(allocator, kept.len + 1) catch return false;
+        fields.ensureTotalCapacity(allocator, kept.len + 1) catch |err| {
+            log.debug("{s}:{d} :: " ++ entry ++ " fields [{s}] [{t}]", .{ @src().file, @src().line, field.name, err });
+            return false;
+        };
         for (kept) |each| {
             if (!std.mem.eql(u8, each.name, field.name)) fields.appendAssumeCapacity(each);
         }
