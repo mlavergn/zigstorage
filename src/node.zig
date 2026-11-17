@@ -918,6 +918,35 @@ pub const Node = struct {
         };
     }
 
+    /// Reads the target of the symbolic link at this address, without following it.
+    ///
+    /// `file://` only, rooted or not; the other schemes report `Unsupported`.
+    /// A directory address is `NotADirectory`, nothing there `NotFound`.
+    ///
+    /// - Returns: The target as stored, owned by the caller; null when the entry
+    ///   is not a link.
+    pub fn readLink(self: *Self) mod.StorageError!?[]u8 {
+        return switch (self.backend) {
+            inline else => |*backend| backend.readLink(self.io, self),
+        };
+    }
+
+    /// Makes this address a symbolic link to `target`, atomically replacing
+    /// a link or asset already there (a directory is `NotADirectory`).
+    ///
+    /// `target` is stored as given and need not exist. Unrooted `file://`
+    /// only: a rooted one and the other schemes report `Unsupported`, since a
+    /// link's target is not confined. `Busy` while this node has a session
+    /// open, whose commit would rename its staged asset over the link.
+    ///
+    /// - `target`: What the link points at, relative or absolute; empty is `InvalidUrl`.
+    pub fn createLink(self: *Self, target: []const u8) mod.StorageError!void {
+        if (self.isOpen()) return mod.StorageError.Busy;
+        return switch (self.backend) {
+            inline else => |*backend| backend.createLink(self.io, self, target),
+        };
+    }
+
     /// Returns a node at this address's canonical form, every symbolic link followed.
     ///
     /// The address the asset is really at, which a caller running a file it found
@@ -1692,6 +1721,81 @@ test "resolve follows a link, a chain of them, and refuses a dangling one" {
     var dangling = try mod.Node.initPath(allocator, io, .{ .block = .empty }, dangling_path);
     defer dangling.deinit();
     try std.testing.expectError(mod.StorageError.NotFound, dangling.resolve());
+}
+
+test "createLink makes and replaces a link, readLink reads one without following it" {
+    if (mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "real file.txt", .data = "x" });
+    try scratch.tmp.dir.createDirPath(io, "a dir");
+
+    const link_path = try scratch.path("the link");
+    defer allocator.free(link_path);
+    var link = try mod.Node.initPath(allocator, io, .{ .block = .empty }, link_path);
+    defer link.deinit();
+    try std.testing.expectError(mod.StorageError.NotFound, link.readLink());
+    try std.testing.expectError(mod.StorageError.InvalidUrl, link.createLink(""));
+
+    // Made, read back as stored, and followed by a read.
+    try link.createLink("real file.txt");
+    const target = (try link.readLink()).?;
+    defer allocator.free(target);
+    try std.testing.expectEqualStrings("real file.txt", target);
+    const through = try link.read(.all);
+    defer allocator.free(through);
+    try std.testing.expectEqualStrings("x", through);
+
+    // Replaced in one step, dangling or not.
+    try link.createLink("/nowhere/at/all");
+    const dangling = (try link.readLink()).?;
+    defer allocator.free(dangling);
+    try std.testing.expectEqualStrings("/nowhere/at/all", dangling);
+
+    // A plain file is no link. A session open on it refuses a link, whose commit
+    // would rename the staged asset over it; with none open, a link replaces it.
+    const file_path = try scratch.path("real file.txt");
+    defer allocator.free(file_path);
+    var file = try mod.Node.initPath(allocator, io, .{ .block = .empty }, file_path);
+    defer file.deinit();
+    try std.testing.expectEqual(@as(?[]u8, null), try file.readLink());
+    try file.open();
+    try std.testing.expectError(mod.StorageError.Busy, file.createLink("a dir"));
+    file.close();
+    try file.createLink("a dir");
+    const replaced = (try file.readLink()).?;
+    defer allocator.free(replaced);
+    try std.testing.expectEqualStrings("a dir", replaced);
+
+    // A directory is refused.
+    const dir_path = try scratch.path("a dir");
+    defer allocator.free(dir_path);
+    var dir = try mod.Node.initPath(allocator, io, .{ .block = .empty }, dir_path);
+    defer dir.deinit();
+    try std.testing.expectError(mod.StorageError.NotADirectory, dir.createLink("real file.txt"));
+
+    // Nothing left beside it: the temp name went with the rename.
+    var listing = try scratch.tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer listing.close(io);
+    var entries = listing.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 3), count);
+
+    // A rooted backend makes none: a link's target is not confined. It still reads
+    // one, as stored, even a target outside the root.
+    var rooted = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///rooted-link");
+    defer rooted.deinit();
+    try rooted.backend.file.setRoot(io, scratch.base);
+    try std.testing.expectError(mod.StorageError.Unsupported, rooted.createLink("real file.txt"));
+    var rooted_link = try mod.Node.init(allocator, io, .{ .block = .empty }, "file:///the%20link");
+    defer rooted_link.deinit();
+    try rooted_link.backend.file.setRoot(io, scratch.base);
+    const rooted_target = (try rooted_link.readLink()).?;
+    defer allocator.free(rooted_target);
+    try std.testing.expectEqualStrings("/nowhere/at/all", rooted_target);
 }
 
 test "concurrent attribute fetches on one node never free a value twice" {

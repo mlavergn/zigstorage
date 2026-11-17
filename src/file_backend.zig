@@ -123,6 +123,16 @@ pub const FileBackend = struct {
     /// badly wrong rather than unlucky.
     const temp_attempts: u8 = 4;
 
+    /// The longest link target `readLink` reads: Linux's `PATH_MAX`, on every
+    /// platform, deliberately.
+    ///
+    /// std's `max_path_bytes` is 1024 on Darwin and 4096 on Linux, but on Windows
+    /// it is a 32767-unit NT path at three WTF-8 bytes a unit, near 98 KiB of
+    /// stack on every call for targets that do not occur in practice. Linux caps a
+    /// target at 4095 bytes and Darwin at 1023, so on POSIX this cuts nothing; a
+    /// longer Windows target is refused (`Permanent`) rather than read.
+    const link_target_bytes: usize = 4096;
+
     /// Distinguishes concurrent temp files during atomic creates.
     ///
     /// Process-wide rather than per-instance: a node owns its own backend, so an
@@ -1084,6 +1094,84 @@ pub const FileBackend = struct {
         return text.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 
+    /// Reads the target of the symbolic link at the address, without following it.
+    ///
+    /// The leaf is examined as the entry it is, so a dangling link answers its
+    /// target as well as a live one does.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address of the link.
+    /// - Returns: The target as the link stores it (relative or absolute), owned
+    ///   by the caller; null when the entry is not a link. `NotFound` when
+    ///   nothing is there, `Permanent` for a target of `link_target_bytes` or more.
+    pub fn readLink(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?[]u8 {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        const path = try self.absoluteLinkPath(io, node);
+        defer self.allocator.free(path);
+        // One call answers both questions: an entry that is no link is `NotLink`,
+        // where a stat first could see a link that is gone by the read.
+        var buffer: [Self.link_target_bytes]u8 = undefined;
+        const length = std.Io.Dir.readLinkAbsolute(io, path, &buffer) catch |err| switch (err) {
+            error.NotLink => return null,
+            else => return Self.mapError(err),
+        };
+        // `readlink(2)` truncates silently rather than failing, so a full buffer
+        // may hold only the start of a target; Windows says `NameTooLong` itself.
+        if (length == buffer.len) {
+            log.debug("{s}:{d} :: link target past {d} bytes [{s}]", .{ @src().file, @src().line, buffer.len, path });
+            return mod.StorageError.Permanent;
+        }
+        return self.allocator.dupe(u8, buffer[0..length]) catch mod.StorageError.OutOfMemory;
+    }
+
+    /// Makes the address a symbolic link to `target`, atomically.
+    ///
+    /// The link is made beside the address under a session's temp name and
+    /// renamed over it, so whatever entry was there (a link or an asset) is
+    /// replaced in one step and a reader never finds the address missing. A
+    /// directory there is `NotADirectory`. `target` is stored as given, relative
+    /// or absolute, and need not exist. A rooted backend refuses with
+    /// `Unsupported`: a link's target is not confined to the root.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address the link takes.
+    /// - `target`: What the link points at; empty is `InvalidUrl`.
+    pub fn createLink(self: *Self, io: std.Io, node: *mod.Node, target: []const u8) mod.StorageError!void {
+        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (target.len == 0) return mod.StorageError.InvalidUrl;
+        if (try self.rootCopy(io)) |root| {
+            defer self.allocator.free(root);
+            log.debug("{s}:{d} :: no links inside a root [{s}] [{s}]", .{ @src().file, @src().line, root, node.urlString() });
+            return mod.StorageError.Unsupported;
+        }
+        const path = try self.absoluteLinkPath(io, node);
+        defer self.allocator.free(path);
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .directory) return mod.StorageError.NotADirectory;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return Self.mapError(err),
+        }
+        // A taken name is retried as a session's temp file is: only a collision,
+        // and only `temp_attempts` times, since a repeat means more than bad luck.
+        var attempts: u8 = 0;
+        const temporary = while (true) {
+            const candidate = try self.temporaryPath(io, path);
+            std.Io.Dir.cwd().symLink(io, target, candidate, .{}) catch |err| {
+                self.allocator.free(candidate);
+                attempts += 1;
+                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) continue;
+                return Self.mapError(err);
+            };
+            break candidate;
+        };
+        defer self.allocator.free(temporary);
+        mod.Platform.replace(io, temporary, path) catch |err| {
+            Self.discardTemp(io, temporary);
+            return Self.mapError(err);
+        };
+    }
+
     /// Resolves the addressed path through every symbolic link.
     ///
     /// Public because `container://` resolves its addresses through this backend and
@@ -1246,9 +1334,11 @@ pub const FileBackend = struct {
 
     /// Removes the directory's temp files unmodified for more than `older_than`.
     ///
-    /// Names are collected first and deleted after, so the directory isn't
-    /// changed under its own iteration. A temp file that goes before it is
-    /// reached is skipped, not an error.
+    /// A temp is a session's staged file or a link `createLink` left before
+    /// renaming it; a link goes as the entry it is, never followed. Names are
+    /// collected first and deleted after, so the directory isn't changed under
+    /// its own iteration. A temp file that goes before it is reached is
+    /// skipped, not an error.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The directory to sweep.
@@ -1273,7 +1363,7 @@ pub const FileBackend = struct {
         while (true) {
             const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
             // A filesystem that reports no kind is stat'd below, like any other entry.
-            if (entry.kind != .file and entry.kind != .unknown) continue;
+            if (!Self.isTempKind(entry.kind) and entry.kind != .unknown) continue;
             if (!Self.isTempName(entry.name)) continue;
             const name = try self.allocator.dupe(u8, entry.name);
             errdefer self.allocator.free(name);
@@ -1285,7 +1375,7 @@ pub const FileBackend = struct {
         for (names.items) |name| {
             // `Dir.statFile` goes through libc's `fstatat` where `statx` is missing.
             const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
-            if (stat.kind != .file) continue;
+            if (!Self.isTempKind(stat.kind)) continue;
             if (stat.mtime.durationTo(now).nanoseconds < older_than.nanoseconds) continue;
             dir.deleteFile(io, name) catch |err| switch (err) {
                 error.FileNotFound => continue,
@@ -1848,7 +1938,7 @@ pub const FileBackend = struct {
         };
     }
 
-    /// Removes a temp file that will never be committed.
+    /// Removes a temp file, or `createLink`'s temp link, that will never be committed.
     ///
     /// The staged file must already be closed, because Windows refuses to delete a
     /// file that is still open. Cannot fail: a temp file that will not go away is
@@ -1881,6 +1971,15 @@ pub const FileBackend = struct {
         if (staged.exclusive) |held| held.close(staged.io);
         self.allocator.free(staged.temp_path);
         self.allocator.free(staged.dest_path);
+    }
+
+    /// Reports whether an entry of this kind can be a temp left behind: a
+    /// session's staged file, or the link `createLink` makes before renaming it.
+    ///
+    /// - `kind`: The entry's kind, not following links.
+    /// - Returns: Whether `removeTemps` may sweep it.
+    fn isTempKind(kind: std.Io.File.Kind) bool {
+        return kind == .file or kind == .sym_link;
     }
 
     /// Builds a sibling path for a session's temp file.
@@ -2444,6 +2543,32 @@ test "file backend removes only stale temp files, one level deep" {
     // Zero age takes the fresh one too.
     try std.testing.expectEqual(@as(usize, 1), try dir.removeTemps(.fromSeconds(0)));
     try std.testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, fresh, .{}));
+}
+
+test "file backend removes a stale temp link without following it" {
+    if (mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try mod.Scratch.init();
+    defer temp.deinit();
+
+    // What `createLink` leaves when its process dies before the rename: a link
+    // under a temp name, here to a file that must survive the sweep.
+    const orphan = ".zigstorage-00000000000000cc-3.tmp";
+    try temp.tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "x" });
+    try temp.tmp.dir.symLink(io, "target.txt", orphan, .{});
+
+    const dir_url = try temp.url("");
+    defer allocator.free(dir_url);
+    var dir = try mod.Node.init(allocator, io, .{ .block = .empty }, dir_url);
+    defer dir.deinit();
+
+    // Fresh, it stays; once old enough it goes, and only the link does.
+    try std.testing.expectEqual(@as(usize, 0), try dir.removeTemps(.fromSeconds(3600)));
+    try std.testing.expectEqual(@as(usize, 1), try dir.removeTemps(.fromSeconds(0)));
+    try std.testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, orphan, .{ .follow_symlinks = false }));
+    _ = try temp.tmp.dir.statFile(io, "target.txt", .{});
 }
 
 test "file backend lists one level, marking directories" {

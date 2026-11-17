@@ -38,7 +38,7 @@ make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig1
   milestone; they are the only Linux/Windows coverage there is. Both compile the test
   binaries too (`test-exe`), since test-only code is otherwise never type-checked off
   the host — the first run found two fake-environment helpers that had never compiled
-  for Windows. `make linux` also builds `arm-linux-gnueabihf`, a 32-bit target with no
+  for Windows. `make linux` also builds `arm-linux-musleabihf`, a 32-bit target with no
   64-bit atomic read-modify-write, the class of break v1.9.1 fixed.
 - **A test that fakes the environment skips on Windows**: `std.process.Environ` there
   can only name the real process environment, so there is no block to stand in for.
@@ -181,6 +181,21 @@ zig-out/      generated
   `zigstorage_file` is an `int` on POSIX and a `HANDLE` on Windows) and
   `zigstorage_resolve` (the address as text, like `move`); in Swift
   `StorageNode(path:)`, `openFile(mode:create:truncate:)` → `FileHandle`, and `resolved()`.
+- **`createLink(target)` and `readLink` make and read a symbolic link (2.7.0)**; ziggit
+  reads its `zg` command's link with `readLink`. `createLink` stores `target` as given
+  (relative or absolute, need not exist), made under a session's temp name beside the
+  address and moved over it with `Platform.replace`, so a link or asset there is replaced
+  in one step; a directory there is `NotADirectory`, an empty target `InvalidUrl`.
+  `readLink` examines the leaf without following it: the target as stored, `null` for an
+  entry that is no link, `NotFound` for nothing. **It reads into a 4096-byte stack
+  buffer on every platform** (`link_target_bytes`, Linux's `PATH_MAX`), not std's
+  `max_path_bytes`, which is near 98 KiB on Windows; a target that fills it is
+  `Permanent`, since `readlink(2)` truncates silently. Linux and Darwin cap a target
+  below that, so only a Windows target past it is refused. Unrooted `file://` makes links
+  (a rooted one refuses with `Unsupported`, since a target is not confined); any
+  `file://` reads them; `container://`, `memory://`, `bundle://` and `http://` report
+  `Unsupported` (`BackendConformance.runFileUnsupported` holds the last three). Zig-only
+  so far.
 - **`remove` unlinks a link as the entry it is**, examining the leaf without following
   it, so a dangling link — which a following stat calls absent — and a link to a
   directory are both removable, as with `rm`.
@@ -192,7 +207,8 @@ zig-out/      generated
   `save`/`close`, and `list`/`enumerate` hide it, so a caller can't find it otherwise.
   One level, `file://` and `container://` only (`memory://` has none and returns 0;
   `bundle://`/`http://` are `Unsupported`, held by `BackendConformance.runDirectoryUnsupported`),
-  names collected before any delete, and only regular files unmodified for longer than
+  names collected before any delete, and only regular files — and the links `createLink`
+  stages under the same name, unlinked rather than followed — unmodified for longer than
   `older_than` go, so another process's open session is safe. The mtime comes from
   `Dir.statFile` without following links (libc `fstatat` where `statx` is missing).
 - **`openExclusive` is the exclusive session (2.5.0)**, for a read-modify-write of an
@@ -663,6 +679,8 @@ disabled — fix the code.
 - **`openExclusive` across C and Swift**, and on `memory://` (a per-key lock in the
   store) and `http://` (a conditional `PUT` with `If-Match`). Zig-only and on-disk only so
   far; across C it is the session already exported, opened with an `exclusive` flag.
+- **`createLink`/`readLink` across C and Swift, and in `container://`** (where a target
+  would have to stay confined). Zig-only and `file://`-only so far.
 - **`removeTemps` across C and Swift.** Zig-only so far; it needs an
   `zigstorage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
 - **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two

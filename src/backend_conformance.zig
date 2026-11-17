@@ -1618,6 +1618,8 @@ pub const BackendConformance = struct {
             }
             try std.testing.expectError(mod.StorageError.Unsupported, backend.resolveLinks(io, &node));
             try std.testing.expectError(mod.StorageError.Unsupported, backend.openExclusive(io, &node));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.readLink(io, &node));
+            try std.testing.expectError(mod.StorageError.Unsupported, backend.createLink(io, &node, "elsewhere"));
             // Nor a volume: the free-space question has no answer here, which is
             // null rather than a refusal.
             try std.testing.expectEqual(@as(?u64, null), try backend.availableSpace(io, &node));

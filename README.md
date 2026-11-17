@@ -135,6 +135,11 @@ defer log_file.close(io);
 var real = try node.resolve();
 defer real.deinit();
 
+// A link itself: made (atomically replacing what is there) and read, never followed.
+try node.createLink("/Applications/Tool.app/Contents/MacOS/Tool");
+const target = try node.readLink(); // null for an entry that is no link
+defer if (target) |text| allocator.free(text);
+
 // The asset as a pull reader, for a decompressor or parser.
 var buffer: [4096]u8 = undefined;
 var reader = node.reader(0, &buffer);
@@ -192,10 +197,14 @@ Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isO
 and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` and
 `http://`; they cross C and Swift like the rest. `removeTree` removes a directory and
 everything beneath it without following links; `remove` stays asset-only.
-`removeTemps(older_than)` sweeps a directory of the hidden session temp files a killed
-process left behind, only those unmodified for longer than `older_than` (Zig-only for
-now). Replacing an asset is a session — `open` stages, `write`/`append` build, `save`
-commits atomically — while the same mutators outside a session edit in place.
+`removeTemps(older_than)` sweeps a directory of the hidden session temp files (and
+`createLink`'s temp links) a killed process left behind, only those unmodified for longer
+than `older_than` (Zig-only for now). `createLink(target)` makes the address a symbolic
+link, atomically replacing a link or asset there, and `readLink` reads one without
+following it (unrooted `file://` makes links, any `file://` reads them; Zig-only for
+now). Replacing an asset is a session —
+`open` stages, `write`/`append` build, `save` commits atomically — while the same
+mutators outside a session edit in place.
 `openExclusive` opens an exclusive session: one that first takes the asset's lock (an OS
 file lock on a hidden lock file beside it, let go when the session ends or its holder
 exits), so writers that each read, edit and commit queue instead of losing each other's

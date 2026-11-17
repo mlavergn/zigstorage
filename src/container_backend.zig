@@ -565,6 +565,31 @@ pub const ContainerBackend = struct {
         return self.file.openExclusive(io, &resolved);
     }
 
+    /// Refuses reading a link: not yet in a container, where a target
+    /// would have to stay confined.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - Returns: `Unsupported`, always.
+    pub fn readLink(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?[]u8 {
+        _ = .{ self, io };
+        log.debug("{s}:{d} :: container has no links [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
+    /// Refuses making a link: not yet in a container, where a target
+    /// would have to stay confined.
+    ///
+    /// - `io`: I/O implementation the operation runs under.
+    /// - `node`: The address asked about.
+    /// - `target`: The target asked for.
+    /// - Returns: `Unsupported`, always.
+    pub fn createLink(self: *Self, io: std.Io, node: *mod.Node, target: []const u8) mod.StorageError!void {
+        _ = .{ self, io, target };
+        log.debug("{s}:{d} :: container has no links [{s}]", .{ @src().file, @src().line, node.urlString() });
+        return mod.StorageError.Unsupported;
+    }
+
     /// Resolves the address through every symbolic link, as a `container://` address.
     ///
     /// The real path must still sit inside the container's own real directory: an
@@ -1055,6 +1080,20 @@ test "container backend confines the directory operations" {
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.setPermissions(io, &node, 0o700));
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.list(io, &node));
     try std.testing.expectError(mod.StorageError.InvalidUrl, backend.removeTemps(io, &node, .fromSeconds(0)));
+}
+
+test "container backend refuses to make or read a link" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var backend = mod.ContainerBackend.initRooted(allocator, "/tmp/zigstorage-pinned");
+    defer backend.deinit();
+
+    // Refused before the container is resolved or anything is touched on disk.
+    var node = try mod.Node.init(allocator, io, .{ .block = .empty }, "container:///alias");
+    defer node.deinit();
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.readLink(io, &node));
+    try std.testing.expectError(mod.StorageError.Unsupported, backend.createLink(io, &node, "elsewhere"));
 }
 
 test "container backend derives the container directory from the environment" {
