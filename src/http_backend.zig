@@ -232,6 +232,16 @@ const SharedClient = struct {
     next: ?*Self,
 };
 
+/// Which idle connections `HttpBackend.dropIdle` closes.
+const IdleDrop = enum {
+    const Self = @This();
+
+    /// Every idle connection.
+    all,
+    /// Only those whose server has hung up.
+    hungUp,
+};
+
 /// The `http://` and `https://` backend: the byte API over HTTP verbs.
 ///
 /// An HTTP endpoint is **not a filesystem**. It is closest to an object store —
@@ -928,6 +938,25 @@ pub const HttpBackend = struct {
         return if (status.class() == .success) null else Self.mapFailure(status);
     }
 
+    /// Closes every idle connection the process-wide client for `io` keeps.
+    ///
+    /// Each request already closes the ones whose server has hung up, but only
+    /// as it ends, so one dropped after the last request waits in CLOSE_WAIT
+    /// until the next. A host that is done with the network for a while (an
+    /// import or a download finished) calls this instead of leaving them.
+    /// Connections in use are never touched; the client stays, and opens
+    /// fresh ones on its next request.
+    ///
+    /// - `io`: I/O implementation the client runs under.
+    pub fn closeIdle(io: std.Io) void {
+        const entry = found: {
+            Self.client_lock.lockShared(io) catch return;
+            defer Self.client_lock.unlockShared(io);
+            break :found Self.findClient(io) orelse return;
+        };
+        Self.dropIdle(io, &entry.client, .all);
+    }
+
     /// Maps a status that is not a success onto the storage error set.
     ///
     /// - `status`: A status outside 2xx.
@@ -1000,6 +1029,53 @@ pub const HttpBackend = struct {
             if (entry.io.userdata == io.userdata and entry.io.vtable == io.vtable) return entry;
         }
         return null;
+    }
+
+    /// Closes idle connections in a client's pool: every one, or only those
+    /// whose server has hung up. Connections in use are never touched.
+    ///
+    /// - `io`: I/O implementation the client runs under.
+    /// - `client`: The client.
+    /// - `which`: Which idle connections close.
+    fn dropIdle(io: std.Io, client: *std.http.Client, which: IdleDrop) void {
+        const pool = &client.connection_pool;
+        var closing: std.DoublyLinkedList = .{};
+        {
+            pool.mutex.lockUncancelable(io);
+            defer pool.mutex.unlock(io);
+            var next = pool.free.first;
+            while (next) |node| {
+                next = node.next;
+                const connection: *std.http.Client.Connection = @fieldParentPtr("pool_node", node);
+                if (which == .hungUp and !Self.hungUp(connection)) continue;
+                pool.free.remove(node);
+                pool.free_len -= 1;
+                closing.append(node);
+            }
+        }
+        // Outside the pool's lock: closing is I/O.
+        while (closing.popFirst()) |node| {
+            const connection: *std.http.Client.Connection = @fieldParentPtr("pool_node", node);
+            log.debug("{s}:{d} :: closing an idle connection to {s}", .{ @src().file, @src().line, connection.host().bytes });
+            connection.destroy(io);
+        }
+    }
+
+    /// Whether an idle pooled connection's server has hung up.
+    ///
+    /// An idle HTTP/1.1 connection has nothing to read, so a readable one holds
+    /// the server's FIN (or bytes no request asked for) and can never be
+    /// reused. A zero-timeout `std.posix.poll`, since `std.Io` has no readiness
+    /// check; Windows, which has no `std.posix.poll`, never says so (`closeIdle`
+    /// still closes them there).
+    ///
+    /// - `connection`: A connection in the pool's free list.
+    /// - Returns: True when it cannot be reused.
+    fn hungUp(connection: *std.http.Client.Connection) bool {
+        if (mod.Platform.is_windows) return false;
+        var fds = [_]std.posix.pollfd{.{ .fd = connection.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 0) catch return false;
+        return ready > 0;
     }
 
     /// Reduces a timestamp to whole seconds since the epoch, saturating.
@@ -1136,6 +1212,9 @@ pub const HttpBackend = struct {
     /// - Returns: The status and content length the server answered with.
     fn transact(io: std.Io, node: *mod.Node, spec: RequestSpec, sink: ?*std.Io.Writer) mod.StorageError!Exchange {
         const shared = try Self.sharedClient(io);
+        // Once every hop's request has gone back to the pool: no connection a
+        // server has hung up on is kept, to wait in CLOSE_WAIT for the process's life.
+        defer Self.dropIdle(io, shared, .hungUp);
         var uri = std.Uri.parse(node.urlString()) catch |err| {
             log.debug("{s}:{d} :: canonical address is not a uri [{s}] [{t}]", .{
                 @src().file, @src().line, node.urlString(), err,
@@ -2655,4 +2734,24 @@ test "http reports a deletion cut off by its deadline as of unknown effect" {
     defer node.deinit();
     node.backend.http.timeout_ms = 50;
     try std.testing.expectError(mod.StorageError.NotDurable, node.remove());
+}
+
+test "http closes the idle connections a host is done with" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try Fixture.connect(allocator, io);
+    defer fixture.deinit();
+
+    var node = try fixture.node("store/idle.json");
+    defer node.deinit();
+    try node.open();
+    try node.append("{}");
+    try node.save();
+    const stored = try node.read(.all);
+    allocator.free(stored);
+
+    HttpBackend.closeIdle(io);
+    const shared = try HttpBackend.sharedClient(io);
+    try std.testing.expectEqual(@as(usize, 0), shared.connection_pool.free_len);
 }
