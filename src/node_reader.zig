@@ -8,7 +8,10 @@ const mod = @import("module.zig");
 /// written against `std.Io.Reader` pulls instead. This is the adapter between the
 /// two: each fill is one ranged `read`, starting where the last one stopped, so
 /// the asset is never held whole and reading can start in the middle of it — one
-/// entry of an archive, say.
+/// entry of an archive, say. A fill reads what the caller asked for and the
+/// buffer's room together, as `std.Io.File.Reader` does: std's default `readVec`
+/// never moves a full buffer back, so after the first fill every small read
+/// (a parser's header, a field) would otherwise be a ranged read of its own.
 ///
 /// Zig-only. It adds no operation, only a shape: across C and Swift the same
 /// thing is the ranged read already exported.
@@ -43,8 +46,50 @@ pub const NodeReader = struct {
         return .{
             .node = node,
             .offset = offset,
-            .interface = .{ .vtable = &.{ .stream = Self.stream }, .buffer = buffer, .seek = 0, .end = 0 },
+            .interface = .{ .vtable = &.{ .stream = Self.stream, .readVec = Self.readVec }, .buffer = buffer, .seek = 0, .end = 0 },
         };
+    }
+
+    /// Fills `data`, then the buffer's room, from one ranged read at the running offset.
+    ///
+    /// - `r`: The interface, inside a `NodeReader`.
+    /// - `data`: Where the bytes go first; what does not fit them lands in the buffer.
+    /// - Returns: How many bytes went to `data`; `EndOfStream` past the end, `ReadFailed` with `err` set on a storage failure.
+    fn readVec(r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self: *Self = @alignCast(@fieldParentPtr("interface", r));
+        // SAFETY: `writableVector` fills the prefix it reports.
+        var vectors: [8][]u8 = undefined;
+        // `data`, then the whole buffer once it is drained (moved back), else its room.
+        const count, const data_size = try r.writableVector(&vectors, data);
+        const destinations = vectors[0..count];
+        var room: usize = 0;
+        for (destinations) |destination| room += destination.len;
+        if (room == 0) return 0;
+        const bytes = self.node.read(.{ .offset = self.offset, .length = room }) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        defer self.node.allocator.free(bytes);
+        if (bytes.len == 0) return error.EndOfStream;
+        // As in `stream`: a backend handing back more than asked is a failure, not an overrun.
+        if (bytes.len > room) {
+            self.err = mod.StorageError.Permanent;
+            return error.ReadFailed;
+        }
+        var copied: usize = 0;
+        for (destinations) |destination| {
+            const part = @min(destination.len, bytes.len - copied);
+            @memcpy(destination[0..part], bytes[copied..][0..part]);
+            copied += part;
+            if (copied == bytes.len) break;
+        }
+        self.offset += bytes.len;
+        // What went past `data` landed in the buffer, after what it held.
+        if (bytes.len > data_size) {
+            r.end += bytes.len - data_size;
+            return data_size;
+        }
+        return bytes.len;
     }
 
     /// Fills the writer from one ranged read at the running offset.
@@ -164,4 +209,38 @@ test "node reader pulls a file asset through a decompressor" {
     const unpacked = try inflate.reader.allocRemaining(allocator, .unlimited);
     defer allocator.free(unpacked);
     try std.testing.expectEqualStrings(text.items, unpacked);
+}
+
+test "node reader refills its buffer for small reads once it has been filled" {
+    const allocator = std.testing.allocator;
+    var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "memory:///node-reader/records.bin");
+    defer node.deinit();
+    defer node.remove() catch {};
+    var source: std.Io.Reader = .fixed("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    try node.streamFrom(&source);
+
+    // SAFETY: the reader fills the prefix it reports; nothing else is read.
+    var buffer: [16]u8 = undefined;
+    var reader = node.reader(0, &buffer);
+    // SAFETY: each read fills it before it is compared.
+    var record: [16]u8 = undefined;
+    // A read the buffer's size fills the caller and the buffer at once.
+    try reader.interface.readSliceAll(&record);
+    try std.testing.expectEqualStrings("0123456789abcdef", &record);
+    try std.testing.expectEqual(@as(usize, 16), reader.interface.bufferedLen());
+    // Three, then the thirteen left: the buffer drained exactly.
+    for ([_][]const u8{ "ghi", "jklmnopqrstuv" }) |expected| {
+        try reader.interface.readSliceAll(record[0..expected.len]);
+        try std.testing.expectEqualStrings(expected, record[0..expected.len]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), reader.interface.bufferedLen());
+    // The next small read refills the whole buffer with it, rather than
+    // reading only its own three bytes: std's default `readVec` never moves a
+    // full buffer back, which left 0 buffered here.
+    try reader.interface.readSliceAll(record[0..3]);
+    try std.testing.expectEqualStrings("wxy", record[0..3]);
+    try std.testing.expectEqual(@as(usize, 16), reader.interface.bufferedLen());
+    const rest = try reader.interface.allocRemaining(allocator, .unlimited);
+    defer allocator.free(rest);
+    try std.testing.expectEqualStrings("zABCDEFGHIJKLMNOPQRSTUVWXYZ", rest);
 }

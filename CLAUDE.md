@@ -534,7 +534,11 @@ chooses concurrency via `io.async`/`io.concurrent`.
   **Do not reintroduce chunking built from repeated ranged reads** — a rename between two
   of them splices old contents onto new. `NodeReader` *is* repeated ranged reads, kept for
   consumers that must pull (a decompressor, one entry of an archive); it says so, and
-  `stream()` must never be built on it.
+  `stream()` must never be built on it. It implements `readVec` beside `stream`, reading
+  the caller's bytes and the buffer's room in one ranged read (`writableVector`, as
+  `std.Io.File.Reader` does): std's default `readVec` never moves a full buffer back, so
+  without it every small read after the first fill was a ranged read of its own — a
+  file opened per 8-byte header, 12 MB/s against 3.4 GB/s over 200-byte records.
 - **That isolation is against a commit, not against every writer.** On disk the transfer
   holds one descriptor, but `write`/`append`/`truncate` from another node reach the same
   inode and can land partway through.
