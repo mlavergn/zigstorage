@@ -145,6 +145,11 @@ var buffer: [4096]u8 = undefined;
 var reader = node.reader(0, &buffer);
 // ... read from &reader.interface; reader.err holds a storage failure.
 
+// The same kept open until deinit: on a file, no reopen per fill, seeks included.
+var held = try node.pinnedReader(0, &buffer);
+defer held.deinit();
+// ... read from &held.interface; held.seekTo(offset) moves without reopening.
+
 // One node into another as a session behind a push writer: nothing is visible
 // until finish, so a failed download leaves the destination as it was.
 var progress: mod.Progress = .{};
@@ -213,7 +218,9 @@ those who may write the asset, so a reader cannot hold every writer off. `create
 sets the POSIX mode of every file a node creates (a new asset, a raw file), from the
 moment it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
 node a `std.Io` shape without adding an operation, and so stay Zig-only: `reader` (a pull
-reader built on ranged reads) and `writer` (a push writer built on a session). So do
+reader built on ranged reads), `pinnedReader` (the same, kept open until its `deinit`:
+one file handle held and filled by positional reads where the backend has files, ranged
+reads elsewhere) and `writer` (a push writer built on a session). So do
 `streamFrom`, which drains a `std.Io.Reader` into a session, and `replaceWith`, which
 replaces an asset's whole body with a list of parts atomically. `Progress` counts an `http://` transfer for a watcher that polls;
 it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer

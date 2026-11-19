@@ -877,6 +877,25 @@ pub const Node = struct {
         return mod.NodeReader.init(self, offset, buffer);
     }
 
+    /// Reads this asset as a pull `std.Io.Reader` that stays open until its
+    /// `deinit`, from `offset`: `reader`, for a reader kept across a whole parse.
+    ///
+    /// Where the backend has a file (`file://`, `container://`) it is held open:
+    /// fills are positional reads straight into the caller's bytes, `seekTo` moves
+    /// without reopening, and the file opened is the one read throughout (a
+    /// commit's rename does not reach it; bytes appended in place do). Elsewhere
+    /// (`memory://`, `bundle://`, `http://`) it reads by ranges, as `reader` does.
+    /// Zig-only, as `reader` is.
+    ///
+    /// - `offset`: The first byte to read.
+    /// - `buffer`: The reader's buffer, which bounds each fill; borrowed.
+    /// - Returns: The reader, to keep at one address, read as `&reader.interface`
+    ///   and close with `deinit`; fails as `openFile` does (a missing file is
+    ///   `NotFound` here, not at the first read).
+    pub fn pinnedReader(self: *Self, offset: u64, buffer: []u8) mod.StorageError!mod.NodePinnedReader {
+        return mod.NodePinnedReader.init(self, offset, buffer);
+    }
+
     /// Replaces this asset through a push `std.Io.Writer`, committed by its `finish`.
     ///
     /// For streaming one node into another — `source.streamTo(&into.interface, …)`

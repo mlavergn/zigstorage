@@ -511,9 +511,9 @@ chooses concurrency via `io.async`/`io.concurrent`.
   layer crosses as JSON documents rather than typed values, best-effort as in Zig. The
   wrapper is a passthrough or it is a second implementation; there is no third option.
   **The exceptions add no operation, only a Zig shape: `NodeReader`** (`Node.reader`),
-  **`NodeWriter`** (`Node.writer`), and the session compositions `streamFrom` and
-  `replaceWith` — their C and Swift equivalents are the ranged read and the session
-  already exported. **`Progress` (`Node.progress`) is not yet
+  **`NodePinnedReader`** (`Node.pinnedReader`), **`NodeWriter`** (`Node.writer`),
+  and the session compositions `streamFrom` and `replaceWith` — their C and Swift
+  equivalents are the ranged read and the session already exported. **`Progress` (`Node.progress`) is not yet
   exported** (see "Not yet implemented"); it is meant to be, not an exception.
 - `include/zigstorage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
@@ -539,6 +539,16 @@ chooses concurrency via `io.async`/`io.concurrent`.
   `std.Io.File.Reader` does): std's default `readVec` never moves a full buffer back, so
   without it every small read after the first fill was a ranged read of its own — a
   file opened per 8-byte header, 12 MB/s against 3.4 GB/s over 200-byte records.
+  `NodePinnedReader` (`Node.pinnedReader`) stays open until its `deinit`, on every
+  backend: where `openFile` gives a file it holds that one handle and fills by positional
+  reads straight into the caller's bytes (as fast as `std.Io.File.Reader`: 15 GB/s
+  against `NodeReader`'s 3.4 there), seeking without reopening, and reads the file it
+  opened throughout (a commit's rename does not reach it, in-place appends do, and its
+  end is never cached, so a file still growing reads on); where `openFile` is
+  `Unsupported` it fills by ranged reads. Checked on Windows 11 as well: a commit over
+  the file it holds and a delete of it both succeed while it reads. It is built on positional
+  reads rather than wrapping `std.Io.File.Reader`, whose `discard` trusts a size cached at
+  the first end of file and would stop short on a file that has grown since.
 - **That isolation is against a commit, not against every writer.** On disk the transfer
   holds one descriptor, but `write`/`append`/`truncate` from another node reach the same
   inode and can land partway through.

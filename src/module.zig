@@ -56,6 +56,7 @@ pub const Node = @import("node.zig").Node;
 pub const NodeAsync = @import("node_async.zig").NodeAsync;
 pub const NodeUrl = @import("node_url.zig").NodeUrl;
 pub const NodeIterator = @import("node_iterator.zig").NodeIterator;
+pub const NodePinnedReader = @import("node_pinned_reader.zig").NodePinnedReader;
 pub const NodeReader = @import("node_reader.zig").NodeReader;
 pub const NodeWriter = @import("node_writer.zig").NodeWriter;
 pub const OpenFileMode = @import("open_file_options.zig").OpenFileMode;

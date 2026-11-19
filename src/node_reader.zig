@@ -50,6 +50,34 @@ pub const NodeReader = struct {
         };
     }
 
+    /// One ranged read of `node` at `offset`, laid across `destinations` in turn:
+    /// the fill this reader makes, and `NodePinnedReader`'s where there is no file
+    /// to hold open.
+    ///
+    /// - `node`: The asset to read.
+    /// - `offset`: The first byte to read.
+    /// - `destinations`: Where the bytes go, filled in order.
+    /// - Returns: How many bytes were read, 0 past the end; fails as `Node.read`
+    ///   does, and `Permanent` when a backend hands back more than was asked.
+    pub fn readRanged(node: *mod.Node, offset: u64, destinations: []const []u8) mod.StorageError!usize {
+        var room: usize = 0;
+        for (destinations) |destination| room += destination.len;
+        if (room == 0) return 0;
+        const bytes = try node.read(.{ .offset = offset, .length = room });
+        defer node.allocator.free(bytes);
+        // Every backend honours the length asked for; one that did not would
+        // otherwise write past the caller's buffers, so it is a failure instead.
+        if (bytes.len > room) return mod.StorageError.Permanent;
+        var copied: usize = 0;
+        for (destinations) |destination| {
+            if (copied == bytes.len) break;
+            const part = @min(destination.len, bytes.len - copied);
+            @memcpy(destination[0..part], bytes[copied..][0..part]);
+            copied += part;
+        }
+        return bytes.len;
+    }
+
     /// Fills `data`, then the buffer's room, from one ranged read at the running offset.
     ///
     /// - `r`: The interface, inside a `NodeReader`.
@@ -65,31 +93,18 @@ pub const NodeReader = struct {
         var room: usize = 0;
         for (destinations) |destination| room += destination.len;
         if (room == 0) return 0;
-        const bytes = self.node.read(.{ .offset = self.offset, .length = room }) catch |err| {
+        const read = Self.readRanged(self.node, self.offset, destinations) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };
-        defer self.node.allocator.free(bytes);
-        if (bytes.len == 0) return error.EndOfStream;
-        // As in `stream`: a backend handing back more than asked is a failure, not an overrun.
-        if (bytes.len > room) {
-            self.err = mod.StorageError.Permanent;
-            return error.ReadFailed;
-        }
-        var copied: usize = 0;
-        for (destinations) |destination| {
-            const part = @min(destination.len, bytes.len - copied);
-            @memcpy(destination[0..part], bytes[copied..][0..part]);
-            copied += part;
-            if (copied == bytes.len) break;
-        }
-        self.offset += bytes.len;
+        if (read == 0) return error.EndOfStream;
+        self.offset += read;
         // What went past `data` landed in the buffer, after what it held.
-        if (bytes.len > data_size) {
-            r.end += bytes.len - data_size;
+        if (read > data_size) {
+            r.end += read - data_size;
             return data_size;
         }
-        return bytes.len;
+        return read;
     }
 
     /// Fills the writer from one ranged read at the running offset.
@@ -104,22 +119,14 @@ pub const NodeReader = struct {
         // Nothing asked for is nothing delivered — not the end of the stream, which
         // an empty read would otherwise be taken for mid-asset.
         if (dest.len == 0) return 0;
-        const bytes = self.node.read(.{ .offset = self.offset, .length = dest.len }) catch |err| {
+        const read = Self.readRanged(self.node, self.offset, &.{dest}) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };
-        defer self.node.allocator.free(bytes);
-        if (bytes.len == 0) return error.EndOfStream;
-        // Every backend honours the length asked for; one that did not would
-        // otherwise write past the caller's buffer, so it is a failure instead.
-        if (bytes.len > dest.len) {
-            self.err = mod.StorageError.Permanent;
-            return error.ReadFailed;
-        }
-        @memcpy(dest[0..bytes.len], bytes);
-        w.advance(bytes.len);
-        self.offset += bytes.len;
-        return bytes.len;
+        if (read == 0) return error.EndOfStream;
+        w.advance(read);
+        self.offset += read;
+        return read;
     }
 };
 
