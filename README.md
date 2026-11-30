@@ -1,240 +1,215 @@
 # Zig Storage
 
-> Byte storage over scheme-routed backends, with JSON and ZON format layers, vending a C-FFI and a drop-in Swift API.
+> One API for bytes wherever they live — memory, disk, the app container, bundled
+> resources or an HTTP endpoint — from Zig, C or Swift.
 
 ## Overview
 
-Zig Storage is a Zig 0.17.1 port of the Swift `ZigStorage` SPM. **A `Node` is the
-whole API**: a URL you operate on directly. Every operation is a method on it, the scheme
-in the URL selects the backend, and a caller never dispatches by hand. Five backends sit
-behind that one interface — an in-memory store, the real filesystem, the local application
-container, read-only bundled resources, and remote endpoints over HTTP — with a
-typed-object format layer on top of the bytes.
+Zig Storage is byte storage behind a single interface. You address a resource by URL,
+and the URL's scheme picks where the bytes live:
 
-It suits application settings and cached assets: address a resource once and the same code
-works over any backend. The Zig core is async and cancelable, and a Swift wrapper restores
-the SPM's `async` API so existing callers need no changes.
+| Scheme | Where the bytes live | Platforms |
+| --- | --- | --- |
+| `memory://` | An in-process store shared by every node, for caches and tests | All |
+| `file://` | The real filesystem, optionally confined beneath a root directory | All |
+| `container://` | This application's per-user data directory | All |
+| `bundle://` | Read-only resources shipped inside the app bundle | macOS |
+| `http://`, `https://` | A remote object store (`GET`, `PUT`, `DELETE`) | All |
+
+A **`Node`** is the whole API: one address and every operation on it. Code written against
+a node works unchanged over every backend, so a settings file can move from `memory://` in
+tests to `container://` in production to `https://` in the cloud without changing the code
+that reads it.
+
+It began as a Zig 0.17.1 port of the pure-Swift `ZigStorage` package and keeps that
+package's behaviour. A Swift wrapper restores its `async` API, so existing Swift callers
+mostly compile unchanged ([MIGRATE.md](MIGRATE.md) lists what differs).
+
+## Features
+
+- **Atomic replacement.** Opening a node stages a new copy of the asset. Writes build it,
+  and `save` flushes it and renames it into place, so a reader never sees a half-written file.
+- **Exclusive sessions.** Writers that each read, edit and commit the same file (a
+  settings file, an index) queue behind an OS file lock instead of overwriting each
+  other's changes. This works across processes.
+- **Streaming.** Large assets stream in and out without being loaded whole. One node can
+  stream straight into another, for example an HTTP download into a file, with nothing
+  visible at the destination until it completes.
+- **Directories, paths, links and raw files.** You can create, list, re-mode and remove
+  directory trees. You can address a plain filesystem path, follow or create symbolic
+  links, and hand a child process a real file handle.
+- **Safe addressing.** Each address has exactly one canonical spelling, and that spelling
+  is its identity. Beneath a confined root, a `..` or a symbolic link that leads outside it
+  is refused. URLs carrying credentials or fragments are rejected outright.
+- **HTTP done carefully.** Requests can take an optional timeout and response-size cap.
+  Redirects are followed only for reads and never from `https` down to `http`. Compressed
+  downloads are decoded, and a poller can watch a transfer's progress.
+- **Format layers.** `JsonFormat` loads and saves typed values, or a single top-level key,
+  so several components can share one file, each owning its own key. Output is
+  byte-stable. `ZonFormat` does the same in Zig's own ZON syntax.
+- **Async and thread-safe.** The core is built on `std.Io`, so the caller chooses how
+  operations run and can cancel them. It is safe to call from any thread.
+
+## Three layers
+
+| Layer | Directory | What it is |
+| --- | --- | --- |
+| Zig library | `src/` | The implementation: async, cancelable and `std.Io`-driven. macOS, Linux and Windows. |
+| C library | `include/` | A static library (`zigstorage_c`) with a hand-written header: opaque handles, completion callbacks and integer error codes. |
+| Swift package | `Sources/ZigStorage/` | `StorageNode` and its services over the C library, with `async`/`await` and `AsyncThrowingStream`. macOS only. |
+
+Most features are available in all three layers. A few are newer and so far Zig-only:
+
+| Capability | Zig | C | Swift |
+| --- | :-: | :-: | :-: |
+| Reads, writes, atomic sessions, streaming, attributes, move, remove | ✓ | ✓ | ✓ |
+| Directories (`createDirectory`, `list`, `setPermissions`, `removeTree`), free space | ✓ | ✓ | ✓ |
+| Paths, raw file handles, resolving links | ✓ | ✓ | ✓ |
+| JSON format | ✓ | ✓ | ✓ |
+| ZON format | ✓ | — | — |
+| Exclusive sessions, creation mode, making and reading links, temp-file sweep, progress | ✓ | planned | planned |
+| `std.Io` reader and writer adapters | ✓ | — | — |
+
+The `std.Io` adapters are Zig-only by design: C and Swift already have the equivalent
+operations, ranged reads and sessions.
 
 ## Requirements
 
-- Zig 0.17.1, `zlint`, and — for the wrapper only — Swift 6.x with SwiftFormat and
-  SwiftLint. All are found on `PATH`.
-- macOS (Apple Silicon), Linux, Windows. The Swift wrapper and `bundle://` are macOS-only.
-- `python3` on PATH: the `http://` tests talk to a fixture the Makefile starts and stops.
+- **Zig 0.17.1.** You also need `zlint` for `make lint`.
+- **Swift 6.2 or later** on macOS 26 for the wrapper, with SwiftFormat and SwiftLint.
+- **`python3`.** The `http://` tests run against a small local fixture server.
+- A `../styleguide` checkout beside this one. It supplies the `format`, `lint` and
+  `validate` targets.
 
-## Setup
+Supported platforms are macOS on Apple Silicon, Linux and Windows.
+The Swift wrapper and `bundle://` are macOS-only.
+
+## Getting started
 
 ```sh
 git clone git@github.com:mlavergn/zigstorage.git
 cd zigstorage
-make build
+make build       # the Zig library, then the Swift wrapper
+make test        # both test suites
+make validate    # clean, format, lint, build and test: the full gate
 ```
 
-**`swift build` on its own does not work, by design** — the Swift package finds the static
-library through a pkg-config descriptor that only the Makefile points at. Always go
-through `make`. Nothing is installed and no binaries are distributed; every artifact stays
-under the build directory.
+Build through `make` only: `swift build` on its own cannot find the Zig library.
+
+### Using it from Zig
+
+Add the dependency to `build.zig.zon`:
 
 ```sh
-make validate    # clean, format, lint, build, test — both toolchains
-make test        # zig build test, then swift test
-make linux       # cross-compile check
-make windows     # cross-compile check
-make cli         # build and run the command-line walkthrough
-make web         # serve the web demo on a random loopback port
-make xcframework # zig-out/CZigStorage.xcframework, for macOS and iOS (needs ../zig17)
+zig fetch --save git+https://github.com/mlavergn/zigstorage#<tag>
 ```
 
-`make xcframework` packages the static library for Apple Silicon macOS, iOS and the
-iOS simulator, with the C header and module map, as `zig-out/CZigStorage.xcframework`.
-A Swift package or Xcode project can use it as `.binaryTarget(name: "CZigStorage", ...)`
-and import `CZigStorage` exactly as the in-tree `systemLibrary` target does. The consumer
-links CoreFoundation itself, which any Foundation app already does. Stock Zig 0.17.1
-compiles the library for iOS, but its standard library finds no trusted root
-certificates there, so every `https://` request would fail; the target builds with the
-patched `0.17.1+1` toolchain from `../zig17` instead (`make xcframework ZIG17=/path/to/zig` to point elsewhere);
-`zig build xcframework` on a stock toolchain fails saying so. The slices are arm64 only,
-so an Xcode build for "Any iOS Simulator Device" needs `ARCHS=arm64`. The bundle is built
-under `zig-out/` like everything else; nothing publishes it.
-
-`make web` exercises the library by hand over HTTP — create, read, update, delete and
-list byte assets, plus a JSON store where each top-level key belongs to a different
-caller. It stores everything in `memory://`, so a run leaves nothing on disk, and it opens
-a browser at the address it prints. Pin the port with `make web WEB_PORT=9000`, and set
-`ZIGSTORAGE_WEB_OPEN=0` to suppress the browser.
-
-The demo can also reach the real filesystem, to exercise `file://`. That is **off until
-you turn it on**, and the switch is enforced by the server rather than the page: reads and
-listing then cover the launch directory, while writes and deletes stay inside a
-`zigstorage-demo/` subdirectory of it. Loopback only, no authentication — the gate guards
-against accident, not against anything that can already reach the port.
-
-## Configuration
-
-The library reads no configuration files and no environment variables of its own;
-everything arrives as an argument, and no secrets are involved. The demos are not the
-library: the web demo reads `ZIGSTORAGE_WEB_PORT` and `ZIGSTORAGE_WEB_OPEN`, the
-walkthrough reads `TMPDIR`, and `make docs` reads `DOCS_PORT`.
-
-- **`environ`** — handed to `Node.init` as a capability, because `std.Io` exposes no
-  environment access. `container://` resolves its directory through it, and `file://`
-  resolves a `~`. Pass `.{ .block = .empty }` when neither is used.
-- **`file://` home addresses** — `~/notes.txt` resolves against the home directory. The
-  marker is the **authority**, so the address is spelled `file://~/notes.txt`;
-  `file:///~/notes.txt` is the absolute path `/~/notes.txt`, which is what keeps a
-  directory actually named `~` reachable.
-- **`file://` confinement** — opt in with `FileBackend.initRooted`, or `setRoot` later,
-  and every address resolves beneath that root with escapes refused. Use it when the path
-  comes from somewhere you do not control.
-- **Per-call overrides** — `container://`'s directory and `bundle://`'s bundle, via
-  `StorageContainerService(applicationSupport:)` and `StorageBundleService(bundle:)` in
-  Swift, or `container_root` and `bundle_path` on the C `Options` struct.
-- **Request timeout** — `http://` requests are **unbounded** unless asked otherwise:
-  `StorageHttpService(timeout:)`, `timeout_ms` on `Options`, or `HttpBackend.timeout_ms`.
-  Zero means no bound and is the default, so a server that stalls blocks indefinitely.
-- **Response size** — `http://` reads are not size-capped, and a whole-body read accepts
-  a compressed transfer, so a hostile server can make a small response expand into a
-  very large allocation. Use `streamTo` into a bounded writer when the server is not
-  trusted; a cap is planned (see CLAUDE.md, "Not yet implemented").
-- **Diagnostics** — `zigstorage_set_log_level` and `zigstorage_set_log_callback`
-  redirect the scoped logger, which otherwise writes to stderr.
-
-## Usage
-
-Zig — a node is the whole API. Nothing else is constructed:
+Then import its module in `build.zig`:
 
 ```zig
-var node = try mod.Node.init(allocator, io, environ, "file:///tmp/settings.json");
+const zigstorage = b.dependency("zigstorage", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zigstorage", zigstorage.module("zigstorage"));
+```
+
+```zig
+const mod = @import("zigstorage");
+const Window = struct { width: u32 = 0, height: u32 = 0 };
+
+var node = try mod.Node.init(allocator, io, environ, "container:///settings.json");
 defer node.deinit();
-// From a filesystem path instead of a URL: resolves relative paths against the
-// current directory and percent-encodes, so `100%.txt` names that file.
-// var node = try mod.Node.initPath(allocator, io, environ, "notes/100%.txt");
 
-try node.open();          // stage a replacement
-try node.append("{}");    // build it
-try node.save();          // commit, atomically
+// Replace the asset atomically: stage, build, commit.
+try node.open();
+try node.append("{\"theme\":\"dark\"}");
+try node.save();
 
+// Read it back.
 const bytes = try node.read(.all);
 defer allocator.free(bytes);
 
-// An exclusive session: waits until no other exclusive session on the asset,
-// in this process or another, is open, so a read-modify-write loses nothing
-// (file:// and container://).
-node.create_mode = 0o600;               // files this node creates are private
-try node.openExclusive();
-defer node.close();                     // discards and lets go, unless saved
-const current = try node.read(.all);    // nobody else's exclusive commit lands now
-try node.append(try edit(current));
-try node.save();                        // commits atomically and lets go
-
-// A raw file for a child's stderr, written in place, outside sessions.
-const log_file = try node.openFile(.{ .mode = .append, .create = true });
-defer log_file.close(io);
-
-// The real address behind a link, as a node.
-var real = try node.resolve();
-defer real.deinit();
-
-// A link itself: made (atomically replacing what is there) and read, never followed.
-try node.createLink("/Applications/Tool.app/Contents/MacOS/Tool");
-const target = try node.readLink(); // null for an entry that is no link
-defer if (target) |text| allocator.free(text);
-
-// The asset as a pull reader, for a decompressor or parser.
-var buffer: [4096]u8 = undefined;
-var reader = node.reader(0, &buffer);
-// ... read from &reader.interface; reader.err holds a storage failure.
-
-// The same kept open until deinit: on a file, no reopen per fill, seeks included.
-var held = try node.pinnedReader(0, &buffer);
-defer held.deinit();
-// ... read from &held.interface; held.seekTo(offset) moves without reopening.
-
-// One node into another as a session behind a push writer: nothing is visible
-// until finish, so a failed download leaves the destination as it was.
-var progress: mod.Progress = .{};
-source.progress = &progress; // polled from anywhere; http(s):// reports
-var into = try dest.writer(&buffer);
-defer into.deinit();
-try source.streamTo(&into.interface, .all);
-try into.finish();
+// Or work with typed values; several components can share one file, one key each.
+_ = mod.JsonFormat.setKey(&node, "window", .{ .width = 1280, .height = 800 });
+if (mod.JsonFormat.getKey(&node, "window", Window)) |parsed| {
+    defer parsed.deinit();
+    // use parsed.value
+}
 ```
 
-Swift — the same shape, exactly as in the SPM:
+`environ` is the process environment, passed in explicitly. `container://` and
+`file://~` use it to find the user's directories, and
+`.{ .block = .empty }` is fine when neither is used.
+
+### Using it from Swift
 
 ```swift
+import ZigStorage
+
 let node: StorageNode = try StorageNode(url)
 try await node.replace(data: Data("{}".utf8))
 let bytes: Data = try await node.read()
 
-let log: StorageNode = try StorageNode(path: "logs/run.log")
-let handle: FileHandle = try log.openFile(mode: .append, create: true)
-let real: StorageNode = try await log.resolved()
+for try await chunk in node.stream() {
+    consume(chunk)
+}
+
+let saved: Bool = await StorageJSONFormat.updateKey(settings, forKey: "window", in: node)
 ```
 
-## Architecture
+### Using it from C
 
+Link the static library `zigstorage_c` and include `include/zigstorage.h`. `zig build`
+writes a pkg-config file for both into `zig-out/lib/pkgconfig`. Call `zigstorage_init`
+once. Operations then take a node handle from `zigstorage_node_create` and report
+through a completion callback.
+
+For Apple platforms, `make xcframework` builds `zig-out/CZigStorage.xcframework`
+(arm64 slices for macOS, iOS and the iOS simulator), which a Swift package or Xcode
+project can use as a `.binaryTarget`. It needs the patched toolchain in `../zig17`.
+
+## Demos
+
+```sh
+make cli              # a command-line walkthrough of every operation
+make web              # a web UI for browsing and editing assets in a browser
+make run-demo-swift   # the Swift walkthrough
+make docs             # generated API docs, served locally
 ```
-src/         the Zig library — one primary type per file, barrel imports via module.zig
-  macos/     what the library asks of Darwin (CoreFoundation, statfs)
-  linux/     ... of Linux and other POSIX targets
-  windows/   ... of Windows
-cli/         the Zig command-line walkthrough
-web/         the web demo — a server exercising the library over HTTP
-include/     C-FFI header, module map, pkg-config template
-Sources/     the Swift wrapper
-Tests/       Swift tests, and the committed fixture bundle
-```
 
-Three stacked layers, each consuming the one below it:
+The web demo keeps everything in `memory://` unless you turn on its filesystem mode, so a
+run leaves nothing on disk. It binds to loopback only; pin its port with
+`make web WEB_PORT=9000`.
 
-| Layer | What it is |
-| --- | --- |
-| `src/` | The Zig library — async, cancelable, `std.Io`-driven. macOS, Linux, Windows. |
-| `include/` | A hand-written C-FFI header and module map — opaque handles, `int` error codes. |
-| `Sources/ZigStorage/` | A Swift wrapper over the FFI restoring `async` / `AsyncThrowingStream`. macOS only. |
+## Configuration
 
-Every operation is a method on `Node`: `read`, `streamTo`, `open`, `close`, `isOpen`,
-`write`, `append`, `truncate`, `save`, `enumerate`, `fetchAttributes`, `remove`, `moveTo`,
-`exists`, `isEmpty`, and three directory operations beyond the SPM — `createDirectory`
-(with its parents, and an optional mode on the leaf), `setPermissions` (a POSIX mode), and
-`list` (the immediate children, directories included). Those three are real on `file://`
-and `container://`, modelled on `memory://`, and `Unsupported` on `bundle://` and
-`http://`; they cross C and Swift like the rest. `removeTree` removes a directory and
-everything beneath it without following links; `remove` stays asset-only.
-`removeTemps(older_than)` sweeps a directory of the hidden session temp files (and
-`createLink`'s temp links) a killed process left behind, only those unmodified for longer
-than `older_than` (Zig-only for now). `createLink(target)` makes the address a symbolic
-link, atomically replacing a link or asset there, and `readLink` reads one without
-following it (unrooted `file://` makes links, any `file://` reads them; Zig-only for
-now). Replacing an asset is a session —
-`open` stages, `write`/`append` build, `save` commits atomically — while the same
-mutators outside a session edit in place.
-`openExclusive` opens an exclusive session: one that first takes the asset's lock (an OS
-file lock on a hidden lock file beside it, let go when the session ends or its holder
-exits), so writers that each read, edit and commit queue instead of losing each other's
-changes (`file://` and `container://`, Zig-only for now). The lock file opens only to
-those who may write the asset, so a reader cannot hold every writer off. `create_mode`
-sets the POSIX mode of every file a node creates (a new asset, a raw file), from the
-moment it is created; an existing asset keeps its own (Zig-only for now). Two adapters give a
-node a `std.Io` shape without adding an operation, and so stay Zig-only: `reader` (a pull
-reader built on ranged reads), `pinnedReader` (the same, kept open until its `deinit`:
-one file handle held and filled by positional reads where the backend has files, ranged
-reads elsewhere) and `writer` (a push writer built on a session). So do
-`streamFrom`, which drains a `std.Io.Reader` into a session, and `replaceWith`, which
-replaces an asset's whole body with a list of parts atomically. `Progress` counts an `http://` transfer for a watcher that polls;
-it is Zig-only for now. A whole-body `http://` read accepts a `gzip`/`deflate` transfer
-and hands out the bytes as stored. `JsonFormat` sits on top and works unchanged over
-every backend; `ZonFormat` (Zig-only) does the same in ZON, with the same entries and
-rules, for a Zig program's configuration.
+The library reads no configuration files and no environment variables of its own.
+Everything arrives as an argument:
 
-Everything operating-system-specific sits behind one `Platform` interface with an
-implementation per folder, chosen at compile time; a test holds the three to identical
-declarations, so a platform cannot drift from the others unnoticed.
+- **Confinement**: root `file://` beneath a directory when paths come from somewhere you
+  do not trust.
+- **Overrides**: an alternate container directory or bundle per call.
+- **HTTP limits**: a request timeout and a response-size cap. Both are off by default.
+- **Logging**: a log level and a log callback, which otherwise write to stderr.
 
-`src/backend_conformance.zig` is the executable specification, generic over the backend and run
-against each writable local one, so a behavioural change has to hold everywhere or the
-build fails.
+## Project status
 
-Backend semantics, addressing rules, concurrency and the internal conventions are in
-[CLAUDE.md](CLAUDE.md).
+The version is set in `build.zig.zon`. Both test suites run on macOS. Linux (x86_64 and
+32-bit ARM) and Windows are covered by cross-compiling the library, demos and test
+binaries.
+Nothing is published as a binary: every artifact is built locally under `zig-out/`.
+
+Not yet supported:
+- Proxies for `http://`.
+- An S3 backend.
+- Compare-and-swap writes.
+- Moving a directory across filesystems.
+
+## Documentation
+
+- [CLAUDE.md](CLAUDE.md): the technical reference, covering the build, module layout,
+  backend semantics, addressing rules, concurrency, the C boundary and conventions.
+- [MIGRATE.md](MIGRATE.md): moving from the pure-Swift package.
+- `make docs`: API documentation generated from the source.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

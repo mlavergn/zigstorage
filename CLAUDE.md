@@ -10,8 +10,20 @@ one interface, with a JSON (and, Zig-only, ZON) format layer on top. Three stack
 a C-FFI, and a Swift wrapper restoring the SPM's `async` API.
 
 Targets macOS (Apple Silicon), Linux and Windows; the Swift wrapper and `bundle://` are
-macOS-only. Swift 6.x for the wrapper.
+macOS-only. The Swift package is tools 6.2, macOS 26, Swift 5 language mode; the
+product, module and test target are `ZigStorage`, `ZigStorageDemo` is the Swift
+walkthrough, and `CZigStorage` is the `systemLibrary` over `include/`.
 
+- **`README.md` is the overview; this file is the implementation.** The README says
+  what the project is, what it offers, how to build and use it, and which layer has
+  which capability — no mechanism. Semantics, rationale, edge cases and conventions go
+  here. A change that adds or moves a capability updates the README's availability
+  table; a change that alters how something works updates this file. `MIGRATE.md` is
+  the porting guide from the pure-Swift package.
+- **The library reads no configuration file and no environment variable of its own.**
+  Everything arrives as an argument (`Environ` on `Node.init`, `Options` across C, a
+  service's initialiser in Swift). Only the demos and the build read the environment
+  (see Build / Test).
 - **`../swiftstorage` is the behavioural spec.** Read its `CLAUDE.md` and the relevant
   `Sources/ZigStorage/*.swift` before changing semantics — error mapping and edge
   cases come from there. Never modify it.
@@ -24,13 +36,18 @@ Always drive builds through the Makefile — never raw `zig build` or `swift bui
 
 ```sh
 make validate              # the gate: clean, format, lint, build, test, both toolchains
+make build                 # zig build, then swift build (the default goal adds format, test)
+make release               # zig build -Doptimize=safe
 make test                  # zig build test, then swift test
 make test-zig              # Zig tests only
 make linux / make windows  # cross-compile checks, tests included; linux adds 32-bit ARM
 make cli                   # build and run the command-line walkthrough
 make web                   # build and serve the web demo (WEB_PORT=9000 to pin the port)
-make docs                  # generated docs on DOCS_PORT (8080 by default)
+make run-demo-swift        # the Swift walkthrough (ZigStorageDemo)
+make docs                  # Zig docs (private decls included) on DOCS_PORT (8080)
+make docs-swift            # DocC docs, internal symbols included, on DOCS_SWIFT_PORT (8081)
 make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig17's toolchain
+make tag                   # tag build.zig.zon's version and push it
 ```
 
 - Run `make validate` before considering a change done.
@@ -47,6 +64,16 @@ make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig1
   build and run; there is no build-only Make target (`make linux` / `make windows`
   compile them through the `cli-exe` / `web-exe` steps). Their *tests* run in
   `make test-zig`, but a test is not a compile of the executable.
+- **What the demos read from the environment.** `web/` takes its port from
+  `ZIGSTORAGE_WEB_PORT` (the Makefile passes `WEB_PORT`; empty picks a random port in
+  the user range, so several can run side by side) and opens a browser unless
+  `ZIGSTORAGE_WEB_OPEN` is `0`. `cli/` finds its scratch directory in `TMPDIR`, `TEMP`,
+  then `TMP`, since `/tmp` does not exist on Windows.
+- **`web/` stores in `memory://` until its disk gate is opened**, so a run leaves nothing
+  on disk. The gate is enforced by the server, not the page: with it open, reads and
+  listing cover the launch directory, while writes and deletes are confined to its
+  `zigstorage-demo/` subdirectory. Loopback only, no authentication — the gate guards
+  against accident, not against anything that can already reach the port.
 - **`swift build` alone does not work, by design.** The Swift package finds the static
   library through a pkg-config file `zig build` writes into `zig-out/lib/pkgconfig`, and
   the Makefile is what sets `PKG_CONFIG_PATH`. Nothing installs outside the build tree.
@@ -90,6 +117,9 @@ make xcframework           # zig-out/CZigStorage.xcframework, built with ../zig1
   iOS. `make xcframework` runs it with `ZIG17` (`../zig17/stage/zig/zig`). Checked by
   linking it as a `.binaryTarget` for macOS (and running it), iOS and the iOS simulator.
   It changes nothing about the Swift package here, which still links through pkg-config.
+  A consumer links CoreFoundation itself (any Foundation app already does), points
+  `make xcframework ZIG17=/path/to/zig` at another patched toolchain if needed, and,
+  the slices being arm64 only, builds "Any iOS Simulator Device" with `ARCHS=arm64`.
 - **`zigbuildx` is the one Zig package dependency, and it is build-only** — imported from
   `build.zig` and nowhere else, pinned by `.url` + `.hash`, never `.path`. Moving it to a
   newer version is `zig fetch --save` and nothing else.
@@ -108,6 +138,8 @@ Sources/      the Swift wrapper over the FFI
 Tests/        Swift tests and the committed fixture bundle
 scripts/      the Python HTTP test fixture
 zig-out/      generated
+README.md     the project overview (no implementation detail)
+MIGRATE.md    porting guide from the pure-Swift package
 ```
 
 - `src/node.zig` is the entry point to everything; `src/ffi.zig` is the C surface.
@@ -698,7 +730,7 @@ disabled — fix the code.
 - **`removeTemps` across C and Swift.** Zig-only so far; it needs an
   `zigstorage_remove_temps` entry, the header, `header_test.zig`, and the wrapper.
 - **`Progress` across C and Swift.** Zig-only so far: the plan is a pointer to two
-  `uint64_t` counters in `zigstorage_options`, applied by `applyOverrides` like
+  `uint64_t` counters in `zigstorage_options`, applied by `applyOptions` like
   `timeout_ms`, and Foundation's `Progress` on the Swift side. Header, `header_test.zig`
   and the wrapper move together.
 - **A cross-device *directory* move** reports `Unsupported`. `removeTree` now exists, but
