@@ -29,6 +29,14 @@ walkthrough, and `CZigStorage` is the `systemLibrary` over `include/`.
   cases come from there. Never modify it.
 - **The Swift wrapper, not the Zig API, restores the Swift-facing shape.** Never contort
   the Zig layer to suit the boundary.
+- **Storage, not an HTTP client.** `http://`/`https://` is one transport for a node's
+  bytes (read, write, delete the object at a URL), so it has only what storing needs.
+  Never add HTTP-client features here: request headers, authentication, cookies, extra
+  trusted CAs or other TLS trust settings, SSE, WebSockets. Those belong to `../zighttpx`,
+  which extends `std.http` (its HTTPS client already takes extra CAs,
+  `Config.client_ca_file`), or to `std.http.Client` in the caller. A caller that needs
+  them fetches through zighttpx and stores the bytes through a node. (A trust-roots
+  setter was once added here for a tvOS app and taken out again.)
 
 ## Build / Test
 
@@ -128,7 +136,7 @@ make tag                   # tag build.zig.zon's version and push it
 
 ```
 src/          the Zig library — one primary type per file, imports via module.zig
-  macos/      Darwin's Platform and the CoreFoundation bindings
+  macos/      Darwin's Platform, the CoreFoundation bindings, the Objective-C runtime found at run time
   linux/      Linux's (and every non-Darwin POSIX target's) Platform
   windows/    Windows's Platform
 cli/          command-line walkthrough (make cli)
@@ -200,6 +208,22 @@ MIGRATE.md    porting guide from the pure-Swift package
   `Home.alloc` from a `std.process.Environ`, `Home.fromMap` (borrowed) from a
   `std.process.Environ.Map`. A stock Windows shell sets no `HOME`, so a consumer that
   reads it directly finds nothing there.
+- **`AppGroup.directory` names an Apple app group's folder** (added 2026-12-03 for an
+  iOS/tvOS app that shares its data with extensions and a previous build): a value
+  the host roots its storage at, as `Home`, never a scheme. Each `Platform` declares
+  `appGroupDirectory`; Linux and Windows answer null. Darwin asks Foundation
+  (`NSFileManager`'s `containerURLForSecurityApplicationGroupIdentifier:`) through
+  `ObjectiveC`, since CoreFoundation has no such lookup and the C function beneath
+  Foundation's (`container_create_or_lookup_app_group_path_by_app_group_identifier`,
+  libsystem_containermanager) is private, unheadered SPI; an iOS group folder's name
+  is a system-chosen UUID, so it cannot be computed either. `ObjectiveC` finds the
+  runtime's functions with `dlsym(RTLD_DEFAULT)` (loaded with CoreFoundation) and
+  `dlopen`s Foundation only when `NSFileManager` is missing, so nothing links libobjc
+  or Foundation; the identifier crosses as a CFString and the answer as a CFURL
+  (toll-free bridged), inside an autorelease pool. iOS and tvOS answer only for a
+  group the app is signed with; a Mac answers for any group and may create the
+  folder, so the tests call it only off Apple (and check the runtime resolves on
+  Darwin).
 - **Paths, raw files and links go beyond the SPM too (1.8.0), for the same consumers.**
   `Node.initPath` addresses a filesystem path (no cwd read for an absolute one; each
   segment escaped by `NodeUrl.writeFileUrl`/`writePathUrl`). `Node.openFile(.{ .mode =
@@ -384,7 +408,8 @@ canonical address is rebuilt from.
   override replaces the directory outright, identifier included.
 - **`bundle://`** — read-only through CoreFoundation `CFBundle`, so search semantics are
   real. Every mutation is `Unsupported`; a nested address falls back to a flat lookup.
-- **`http://`/`https://`** — an object store, not a filesystem: whole-object `PUT`,
+- **`http://`/`https://`** — an object store, not a filesystem, and not an HTTP client
+  (see Project: HTTP features go to `../zighttpx`): whole-object `PUT`,
   `Content-Range` partial writes where supported, no listing, so `enumerate` is
   `Unsupported` and a non-zero `truncate` has no verb. The session *is* the atomicity
   story — the body is staged in memory and sent as one `PUT`, so an asset larger than
@@ -545,7 +570,10 @@ chooses concurrency via `io.async`/`io.concurrent`.
   **The exceptions add no operation, only a Zig shape: `NodeReader`** (`Node.reader`),
   **`NodePinnedReader`** (`Node.pinnedReader`), **`NodeWriter`** (`Node.writer`),
   and the session compositions `streamFrom` and `replaceWith` — their C and Swift
-  equivalents are the ranged read and the session already exported. **`Progress` (`Node.progress`) is not yet
+  equivalents are the ranged read and the session already exported. **`AppGroup` is
+  the one Zig-only answer**: a C or Swift host on Apple has Foundation already, and
+  `FileManager.containerURL(forSecurityApplicationGroupIdentifier:)` is one line there,
+  so an export would wrap Foundation for a caller holding it. **`Progress` (`Node.progress`) is not yet
   exported** (see "Not yet implemented"); it is meant to be, not an exception.
 - `include/zigstorage.h` is hand-written and kept honest by `src/header_test.zig`,
   which `@cImport`s it and compares enums, sizes, alignments and offsets. **Update both
@@ -670,7 +698,8 @@ disabled — fix the code.
 - **On Darwin, syncing is `fsync(2)`, not `F_FULLFSYNC`** — survives a crash, not power
   loss. `std.Io` exposes no `fcntl`.
 - **CoreFoundation and libc bindings are hand-declared**, and only in the platform
-  folders: one `CoreFoundation` set in `src/macos`, `_NSGetEnviron`/`statfs` beside it,
+  folders: one `CoreFoundation` set in `src/macos`, `ObjectiveC` (the runtime's calls,
+  looked up with `dlsym`, `objc_msgSend` cast per call), `_NSGetEnviron`/`statfs` beside it,
   `environ` in `src/linux` (bound by `@extern`, since a parameter there shares the name).
   Nothing cross-checks the signatures at compile time, so a wrong one is a runtime crash
   rather than a build failure. Keep the declared set minimal; release every

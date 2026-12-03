@@ -118,6 +118,18 @@ pub const Platform = struct {
         return null;
     }
 
+    /// Names the folder an app group shares between an app and its extensions.
+    ///
+    /// App groups are an Apple notion, so there is none here.
+    ///
+    /// - `allocator`: Allocator a folder's name would be drawn from, unused.
+    /// - `identifier`: The group (`group.com.example.app`), unused.
+    /// - Returns: Always null.
+    pub fn appGroupDirectory(allocator: std.mem.Allocator, identifier: []const u8) mod.zigstorage.StorageError!?[]const u8 {
+        _ = .{ allocator, identifier };
+        return null;
+    }
+
     /// Renames `source` onto `dest`, replacing whatever is there.
     ///
     /// Atomic on NTFS from Windows 10 1607: the destination is replaced in one step

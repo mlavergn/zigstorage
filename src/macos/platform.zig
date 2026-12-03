@@ -223,6 +223,49 @@ pub const Platform = struct {
         }
     }
 
+    /// Names the folder an app group shares between an app and its extensions.
+    ///
+    /// Asked of Foundation (`NSFileManager`'s
+    /// `containerURLForSecurityApplicationGroupIdentifier:`), through the
+    /// Objective-C runtime found at run time. iOS and tvOS answer only for a
+    /// group the app is signed with (its `application-groups` entitlement); a
+    /// Mac answers for any group, under `~/Library/Group Containers`, and the
+    /// system may create the folder as it answers.
+    ///
+    /// - `allocator`: Allocator the folder's name is drawn from.
+    /// - `identifier`: The group (`group.com.example.app`).
+    /// - Returns: The folder, owned by the caller, or null when the group is not
+    ///   granted, the identifier is empty or not UTF-8, or the runtime is not
+    ///   loaded; `StorageError.OutOfMemory`.
+    pub fn appGroupDirectory(allocator: std.mem.Allocator, identifier: []const u8) mod.zigstorage.StorageError!?[]const u8 {
+        if (identifier.len == 0) return null;
+        const runtime = mod.ObjectiveC.init() orelse {
+            log.debug("{s}:{d} :: objective-c runtime not loaded [{s}]", .{ @src().file, @src().line, identifier });
+            return null;
+        };
+        // The URL comes back autoreleased.
+        const pool = runtime.pushPool();
+        defer runtime.popPool(pool);
+        const manager_class = runtime.foundationClass("NSFileManager") orelse return null;
+        const manager = runtime.send(manager_class, "defaultManager") orelse return null;
+        // A CFString is an NSString, and the NSURL answered a CFURL (toll-free bridged).
+        // No group is named by invalid UTF-8, which `string` refuses.
+        const name = Self.string(identifier) catch |err| switch (err) {
+            mod.zigstorage.StorageError.InvalidUrl => return null,
+            else => return err,
+        };
+        defer mod.CoreFoundation.CFRelease(name);
+        const url = runtime.sendWith(manager, "containerURLForSecurityApplicationGroupIdentifier:", name) orelse {
+            log.debug("{s}:{d} :: app group not granted [{s}]", .{ @src().file, @src().line, identifier });
+            return null;
+        };
+        // SAFETY: CFURLGetFileSystemRepresentation fills it, NUL-terminated, before it is read.
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (!mod.CoreFoundation.CFURLGetFileSystemRepresentation(url, true, &buffer, buffer.len)) return null;
+        const directory = std.mem.sliceTo(&buffer, 0);
+        return allocator.dupe(u8, directory) catch return mod.zigstorage.StorageError.OutOfMemory;
+    }
+
     /// Renames `source` onto `dest`, replacing whatever is there in one step.
     ///
     /// Atomic: a reader sees the previous contents or the new ones, never neither.

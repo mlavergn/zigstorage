@@ -26,6 +26,7 @@ pub const std_options: std.Options = .{
 // -----------------------------------------------------------------------------
 // Library types
 
+pub const AppGroup = @import("app_group.zig").AppGroup;
 pub const Backend = @import("backend.zig").Backend;
 /// The behavioural specification, exercised from each backend's own tests.
 ///
@@ -75,7 +76,7 @@ pub const ZonFormat = @import("zon_format.zig").ZonFormat;
 // -----------------------------------------------------------------------------
 // Platforms
 
-/// Darwin: CoreFoundation, `statfs`, and the `~/Library/Application Support` layout.
+/// Darwin: CoreFoundation, the Objective-C runtime, `statfs`, and the `~/Library/Application Support` layout.
 pub const macos = @import("macos/module.zig");
 /// Linux and every other non-Darwin POSIX target: libc's `environ` and the XDG layout.
 pub const linux = @import("linux/module.zig");

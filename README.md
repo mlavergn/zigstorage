@@ -21,6 +21,12 @@ a node works unchanged over every backend, so a settings file can move from `mem
 tests to `container://` in production to `https://` in the cloud without changing the code
 that reads it.
 
+**It is storage, not an HTTP client.** `http://` and `https://` are one more place a
+node's bytes can live: read the object at a URL, write it, delete it. HTTP itself
+(custom request headers, authentication, cookies, extra trusted certificates, SSE,
+WebSockets, JSON-RPC) belongs to [zighttpx](https://github.com/mlavergn/zighttpx), which
+extends Zig's `std.http`, or to `std.http.Client` used directly.
+
 It began as a Zig 0.17.1 port of the pure-Swift `ZigStorage` package and keeps that
 package's behaviour. A Swift wrapper restores its `async` API, so existing Swift callers
 mostly compile unchanged ([MIGRATE.md](MIGRATE.md) lists what differs).
@@ -41,9 +47,10 @@ mostly compile unchanged ([MIGRATE.md](MIGRATE.md) lists what differs).
 - **Safe addressing.** Each address has exactly one canonical spelling, and that spelling
   is its identity. Beneath a confined root, a `..` or a symbolic link that leads outside it
   is refused. URLs carrying credentials or fragments are rejected outright.
-- **HTTP done carefully.** Requests can take an optional timeout and response-size cap.
-  Redirects are followed only for reads and never from `https` down to `http`. Compressed
-  downloads are decoded, and a poller can watch a transfer's progress.
+- **Remote objects stored safely.** Reading or writing an object at a URL can take an
+  optional timeout and size cap. Redirects are followed only for reads and never from
+  `https` down to `http`. Compressed objects are decoded as they are read, and a poller can
+  watch a transfer's progress.
 - **Format layers.** `JsonFormat` loads and saves typed values, or a single top-level key,
   so several components can share one file, each owning its own key. Output is
   byte-stable. `ZonFormat` does the same in Zig's own ZON syntax.
@@ -69,6 +76,7 @@ Most features are available in all three layers. A few are newer and so far Zig-
 | ZON format | ✓ | — | — |
 | Exclusive sessions, creation mode, making and reading links, temp-file sweep, progress | ✓ | planned | planned |
 | `std.Io` reader and writer adapters | ✓ | — | — |
+| An Apple app group's folder (`AppGroup.directory`) | ✓ | — | — |
 
 The `std.Io` adapters are Zig-only by design: C and Swift already have the equivalent
 operations, ranged reads and sessions.
