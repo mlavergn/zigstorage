@@ -426,9 +426,10 @@ pub const FileBackend = struct {
     /// The result is owned by the caller. Read positionally, so a slice of a huge file
     /// costs the slice rather than the file, and a range running past the end yields
     /// what is there rather than failing. Fails with `NotFound` when the file is
-    /// absent, `NotADirectory` on a directory address, and `Permission` when the
-    /// process cannot open it. Nothing prevents another writer reaching the same
-    /// inode mid-read, so a concurrent in-place write can land inside the result.
+    /// absent, `NotADirectory` on a directory address, `Unsupported` on a named pipe,
+    /// and `Permission` when the process cannot open it. Nothing prevents another writer
+    /// reaching the same inode mid-read, so a concurrent in-place write can land inside
+    /// the result.
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to read.
@@ -1548,9 +1549,16 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset being opened.
     /// - `path`: The resolved filesystem path.
-    /// - Returns: An open file; the caller must close it.
+    /// - Returns: An open file; the caller must close it. `Unsupported` for a named
+    ///   pipe, which holds no bytes to read by position.
     fn openRead(io: std.Io, node: *mod.Node, path: []const u8) mod.StorageError!std.Io.File {
         if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        // Examined before the open: opening a FIFO blocks until a writer appears.
+        const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
+        if (stat.kind == .named_pipe) {
+            log.debug("{s}:{d} :: not storage, a named pipe [{s}]", .{ @src().file, @src().line, path });
+            return mod.StorageError.Unsupported;
+        }
         return std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only }) catch |err| {
             return Self.mapError(err);
         };
@@ -2886,6 +2894,35 @@ test "file backend does not populate attributes on write" {
     try std.testing.expect(node.modified != null);
     // No creation time is available from `std.Io.File.Stat`.
     try std.testing.expectEqual(@as(?i64, null), node.created);
+}
+
+/// Not in `std.c`.
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "file backend refuses to read a named pipe rather than wait for a writer" {
+    if (mod.Platform.is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch = try mod.Scratch.init();
+    defer scratch.deinit();
+    const path = try std.Io.Dir.path.joinZ(allocator, &.{ scratch.base, "pipe" });
+    defer allocator.free(path);
+    try std.testing.expectEqual(0, mkfifo(path, 0o600));
+    try scratch.tmp.dir.symLink(io, "pipe", "link", .{});
+    // Held open for writing, so that a read that did open it would fail this test
+    // rather than hang it.
+    const held = try scratch.tmp.dir.openFile(io, "pipe", .{ .mode = .read_write });
+    defer held.close(io);
+
+    for ([_][]const u8{ "pipe", "link" }) |name| {
+        var node = try scratch.node(name);
+        defer node.deinit();
+        try std.testing.expect(try node.exists());
+        try std.testing.expectError(mod.StorageError.Unsupported, node.read(.all));
+        var sink = std.Io.Writer.Allocating.init(allocator);
+        defer sink.deinit();
+        try std.testing.expectError(mod.StorageError.Unsupported, node.streamTo(&sink.writer, .all));
+    }
 }
 
 test "file backend reads a file that reports size 0 to its end, bounded" {

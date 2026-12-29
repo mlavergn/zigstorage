@@ -419,8 +419,10 @@ pub const Node = struct {
     /// beyond the end is a question with an answer, not an error. Fails with
     /// `NotFound` when nothing is stored, which is what keeps a missing asset
     /// distinguishable from an empty one, and with `NotADirectory` on an address
-    /// ending in a separator. While a session is open this still returns the
-    /// previously committed contents, never what the session has staged.
+    /// ending in a separator. A `file://` address that is a named pipe is
+    /// `Unsupported`: it stores nothing, and opening one waits for a writer. While a
+    /// session is open this still returns the previously committed contents, never
+    /// what the session has staged.
     ///
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
@@ -435,7 +437,7 @@ pub const Node = struct {
     /// The read that never holds the asset whole, so one larger than memory can
     /// still be handed out. It also cannot straddle a commit, which repeated
     /// ranged reads could: a rename between two of them would splice old contents
-    /// onto new.
+    /// onto new. Fails as `read` does.
     ///
     /// - `sink`: Where the bytes are written.
     /// - `range`: The byte range to stream; defaults to the whole asset.

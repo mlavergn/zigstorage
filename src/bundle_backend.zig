@@ -364,7 +364,7 @@ pub const BundleBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The address asked about.
     /// - Returns: Null, always, for unknown.
-    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) error{}!?u64 {
         _ = .{ self, io, node };
         return null;
     }
@@ -406,7 +406,7 @@ pub const BundleBackend = struct {
     ///
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The resource the request names.
-    pub fn save(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
+    pub fn save(self: *Self, io: std.Io, node: *mod.Node) error{}!void {
         _ = .{ self, io, node };
     }
 

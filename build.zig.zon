@@ -1,12 +1,12 @@
 .{
     .name = .zigstorage,
-    .version = "2.8.0",
+    .version = "2.9.0",
     .fingerprint = 0xe1192730c9f61a37,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zigbuildx = .{
-            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v6.6.0#d1a4ac7497c85fa7cae97b654aa32b1cc72a565c",
-            .hash = "zigbuildx-6.6.0-9koPhGvgBgD_tKJcGnDiCa6chCrGTrHMI1EyfvdBE-2a",
+            .url = "git+https://github.com/mlavergn/zigbuildx?ref=v8.4.0#d37877f24452c49ac27567df9f759f85f1fc54b0",
+            .hash = "zigbuildx-8.4.0-9koPhPOgDgDHIPhpca_SS1b3-4t686bxFqOjSWvtD0DT",
         },
     },
     .paths = .{

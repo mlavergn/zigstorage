@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Project
 
@@ -167,10 +167,13 @@ MIGRATE.md    porting guide from the pure-Swift package
   declares one interface" in `src/module.zig` compares their public declarations by
   *type*, so a signature drifting on one fails on every host rather than at a
   cross-compile. That is why every error set there is explicit: two inferred `!void`s
-  are different types. All three folders are always imported, so what does not touch
-  the OS — the Windows path spelling, each container layout — is tested on every host;
-  the rest is analysed only where selected. A platform file imports the library as
-  `mod.zigstorage`, the way `web/` does.
+  are different types. The one difference allowed is an empty error set: a platform
+  (or a backend) that cannot fail returns `error{}!T`, which zlint's
+  `useless-error-return` requires and which keeps every caller's `try` compiling;
+  dropping the error union would break those callers off the host. All three folders are
+  always imported, so what does not touch the OS — the Windows path spelling, each
+  container layout — is tested on every host; the rest is analysed only where selected.
+  A platform file imports the library as `mod.zigstorage`, the way `web/` does.
 - **`src/root.zig` exists only so `zig build docs` has a root.** Autodoc roots a module
   at `root.zig`; ZIGSTYLE requires the barrel to be `module.zig`, which can never match.
   Nothing imports it. **Do not delete it as dead code.**
@@ -203,11 +206,14 @@ MIGRATE.md    porting guide from the pure-Swift package
   `list` opens with `zigstorage_list_open` and reads back through the
   `enumerate_next`/`enumerate_close` pair; `create_directory` spells its optional mode
   as `mode` plus `has_mode`.
-- **`Home` is the one home-directory rule** (`HOME`, else `USERPROFILE` on Windows; an
-  empty value is absent), public so the consumers resolve a home as `file://~` does:
+- **`Home` is the one home-directory rule** (`USERPROFILE` on Windows, `HOME` elsewhere;
+  an empty value is absent), public so the consumers resolve a home as `file://~` does:
   `Home.alloc` from a `std.process.Environ`, `Home.fromMap` (borrowed) from a
-  `std.process.Environ.Map`. A stock Windows shell sets no `HOME`, so a consumer that
-  reads it directly finds nothing there.
+  `std.process.Environ.Map`. Windows never sets `HOME`; a ported shell (Git Bash, MSYS2,
+  Cygwin) or the user may, and MSYS2's is `C:\msys64\home\<user>`, so `Home` never
+  reads it there: a program finds one home whether started from a shell or from
+  Explorer. zigbuildx's `InstallPath.home` follows the same rule. Changed in 2.8.1:
+  earlier versions took `HOME` first on Windows when it was set.
 - **`AppGroup.directory` names an Apple app group's folder** (added 2026-12-03 for an
   iOS/tvOS app that shares its data with extensions and a previous build): a value
   the host roots its storage at, as `Home`, never a scheme. Each `Platform` declares
@@ -222,8 +228,9 @@ MIGRATE.md    porting guide from the pure-Swift package
   or Foundation; the identifier crosses as a CFString and the answer as a CFURL
   (toll-free bridged), inside an autorelease pool. iOS and tvOS answer only for a
   group the app is signed with; a Mac answers for any group and may create the
-  folder, so the tests call it only off Apple (and check the runtime resolves on
-  Darwin).
+  folder, so on Apple the tests pass it only identifiers refused before the lookup
+  (empty, not UTF-8), check the real lookup off Apple, and check the runtime resolves
+  on Darwin.
 - **Paths, raw files and links go beyond the SPM too (1.8.0), for the same consumers.**
   `Node.initPath` addresses a filesystem path (no cwd read for an absolute one; each
   segment escaped by `NodeUrl.writeFileUrl`/`writePathUrl`). `Node.openFile(.{ .mode =
@@ -388,7 +395,8 @@ canonical address is rebuilt from.
   for results the caller frees, `store_allocator` for what the map keeps — getting it wrong
   is a cross-allocator free. `MemoryBackend.reset` is for tests and destroys live nodes.
 - **`file://`** — the real filesystem, positional reads, presence by `stat` (never an
-  open, which blocks on a FIFO and fails on a mode-000 file), sessions staged in a sibling
+  open, which blocks on a FIFO and fails on a mode-000 file), a FIFO refused by `read`
+  and `streamTo` as `Unsupported` before the open (`openFile` still waits on one), sessions staged in a sibling
   temp file that is randomly named and created `.exclusive` (a predictable sibling can be
   pre-created as a symlink and written through) with the mode of the file it replaces, so
   a commit never widens a `0600` asset. The temp name is fixed-length

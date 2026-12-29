@@ -3,10 +3,10 @@ const mod = @import("module.zig");
 
 /// The user's home directory, as the environment names it.
 ///
-/// `HOME` everywhere, falling back to `USERPROFILE` on Windows, which is where
-/// that platform keeps it — `HOME` is set there only by ported toolchains (Git
-/// Bash, MSYS), so consulting it first costs nothing and helps the shells that do
-/// set it. An empty value counts as absent.
+/// `USERPROFILE` on Windows, `HOME` everywhere else. Windows never sets `HOME`:
+/// only a ported shell (Git Bash, MSYS2, Cygwin) or the user does, and MSYS2's is
+/// `C:\msys64\home\<user>`, so reading it would give a program one home when
+/// started from that shell and another from Explorer. An empty value counts as absent.
 ///
 /// Public so that every consumer resolves a home by the one rule `file://~` does:
 /// a consumer that reads `HOME` alone finds nothing in a stock Windows shell.
@@ -39,12 +39,10 @@ pub const Home = struct {
     /// tested on any host.
     ///
     /// - `environ_map`: The environment to read.
-    /// - `windows`: Whether `USERPROFILE` is consulted when `HOME` is absent.
+    /// - `windows`: Whether the home is `USERPROFILE` rather than `HOME`.
     /// - Returns: The home directory, borrowed from `environ_map`, or null.
     fn lookup(environ_map: *const std.process.Environ.Map, windows: bool) ?[]const u8 {
-        if (Self.nonEmpty(environ_map.get("HOME"))) |home| return home;
-        if (windows) return Self.nonEmpty(environ_map.get("USERPROFILE"));
-        return null;
+        return Self.nonEmpty(environ_map.get(if (windows) "USERPROFILE" else "HOME"));
     }
 
     /// Treats an empty value as an absent one.
@@ -60,7 +58,7 @@ pub const Home = struct {
 // -----------------------------------------------------------------------------
 // Unit Tests
 
-test "home prefers HOME and falls back to USERPROFILE only on Windows" {
+test "home is USERPROFILE on Windows and HOME elsewhere" {
     const allocator = std.testing.allocator;
 
     var environ_map = std.process.Environ.Map.init(allocator);
@@ -70,9 +68,10 @@ test "home prefers HOME and falls back to USERPROFILE only on Windows" {
     try std.testing.expectEqualStrings("C:\\Users\\someone", Home.lookup(&environ_map, true).?);
     try std.testing.expectEqual(@as(?[]const u8, null), Home.lookup(&environ_map, false));
 
-    try environ_map.put("HOME", "/home/someone");
-    try std.testing.expectEqualStrings("/home/someone", Home.lookup(&environ_map, true).?);
-    try std.testing.expectEqualStrings("/home/someone", Home.lookup(&environ_map, false).?);
+    // A HOME a ported shell sets on Windows is never the home there.
+    try environ_map.put("HOME", "C:\\msys64\\home\\someone");
+    try std.testing.expectEqualStrings("C:\\Users\\someone", Home.lookup(&environ_map, true).?);
+    try std.testing.expectEqualStrings("C:\\msys64\\home\\someone", Home.lookup(&environ_map, false).?);
 }
 
 test "home treats an empty value as absent" {

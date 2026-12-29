@@ -892,7 +892,7 @@ pub const HttpBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The address asked about.
     /// - Returns: Null, always, for unknown.
-    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) error{}!?u64 {
         _ = .{ self, io, node };
         return null;
     }

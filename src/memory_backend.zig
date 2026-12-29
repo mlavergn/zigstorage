@@ -814,7 +814,7 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The address asked about.
     /// - Returns: Null, always, for unknown.
-    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?u64 {
+    pub fn availableSpace(self: *Self, io: std.Io, node: *mod.Node) error{}!?u64 {
         _ = .{ self, io, node };
         return null;
     }
@@ -826,7 +826,7 @@ pub const MemoryBackend = struct {
     /// - `node`: The directory that would be swept.
     /// - `older_than`: Unused.
     /// - Returns: Zero.
-    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) mod.StorageError!usize {
+    pub fn removeTemps(self: *Self, io: std.Io, node: *mod.Node, older_than: std.Io.Duration) error{}!usize {
         _ = .{ self, io, node, older_than };
         return 0;
     }
@@ -1279,8 +1279,11 @@ test "memory backend passes the conformance suite" {
     var backend = mod.MemoryBackend.init(allocator);
     defer backend.deinit();
 
-    try mod.BackendConformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
-    try mod.BackendConformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, "memory://");
+    // The store is process-wide, so a directory of the suite's own keeps another
+    // test's assets out of it, whatever order the tests run in.
+    const prefix = "memory:///conformance";
+    try mod.BackendConformance.runAll(mod.MemoryBackend, &backend, allocator, std.testing.io, prefix);
+    try mod.BackendConformance.runFileUnsupported(mod.MemoryBackend, &backend, allocator, std.testing.io, prefix);
 }
 
 test "memory backend has no temp files to remove" {

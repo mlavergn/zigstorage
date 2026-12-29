@@ -147,6 +147,13 @@ if (mod.JsonFormat.getKey(&node, "window", Window)) |parsed| {
 `file://~` use it to find the user's directories, and
 `.{ .block = .empty }` is fine when neither is used.
 
+The home behind `file://~` (and `Home`) is `HOME`, except on Windows, where it is
+always `USERPROFILE`. Windows never sets `HOME`, but Git Bash, MSYS2, Cygwin or the
+user may, and MSYS2's points elsewhere (`C:\msys64\home\<user>`), so a program finds
+the same home whether it is started from a shell or from Explorer. Before 2.8.1,
+Windows took `HOME` first when it was set; a program that kept files under a
+shell's `HOME` finds them under `USERPROFILE` from 2.8.1 on.
+
 ### Using it from Swift
 
 ```swift
@@ -213,7 +220,7 @@ Not yet supported:
 
 ## Documentation
 
-- [CLAUDE.md](CLAUDE.md): the technical reference, covering the build, module layout,
+- [AGENTS.md](AGENTS.md): the technical reference, covering the build, module layout,
   backend semantics, addressing rules, concurrency, the C boundary and conventions.
 - [MIGRATE.md](MIGRATE.md): moving from the pure-Swift package.
 - `make docs`: API documentation generated from the source.

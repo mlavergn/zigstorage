@@ -113,7 +113,7 @@ pub const Platform = struct {
     /// - `allocator`: Allocator a measurement would draw from, unused.
     /// - `path`: The absolute path whose volume to measure, unused.
     /// - Returns: Always null.
-    pub fn availableSpace(allocator: std.mem.Allocator, path: []const u8) mod.zigstorage.StorageError!?u64 {
+    pub fn availableSpace(allocator: std.mem.Allocator, path: []const u8) error{}!?u64 {
         _ = .{ allocator, path };
         return null;
     }
@@ -125,7 +125,7 @@ pub const Platform = struct {
     /// - `allocator`: Allocator a folder's name would be drawn from, unused.
     /// - `identifier`: The group (`group.com.example.app`), unused.
     /// - Returns: Always null.
-    pub fn appGroupDirectory(allocator: std.mem.Allocator, identifier: []const u8) mod.zigstorage.StorageError!?[]const u8 {
+    pub fn appGroupDirectory(allocator: std.mem.Allocator, identifier: []const u8) error{}!?[]const u8 {
         _ = .{ allocator, identifier };
         return null;
     }
@@ -185,7 +185,7 @@ pub const Platform = struct {
     /// - `io`: I/O implementation, unused.
     /// - `path`: The filesystem path, for the diagnostic.
     /// - `mode`: The POSIX mode, unused.
-    pub fn setMode(io: std.Io, path: []const u8, mode: u32) mod.zigstorage.StorageError!void {
+    pub fn setMode(io: std.Io, path: []const u8, mode: u32) error{}!void {
         _ = .{ io, mode };
         log.debug("{s}:{d} :: no POSIX mode on Windows [{s}]", .{ @src().file, @src().line, path });
     }
