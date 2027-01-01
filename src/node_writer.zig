@@ -42,7 +42,7 @@ pub const NodeWriter = struct {
     /// - Returns: The writer; fails as `Node.open` does.
     pub fn init(node: *mod.Node, buffer: []u8) mod.StorageError!Self {
         try node.open();
-        return .{
+        return Self{
             .node = node,
             .open = true,
             .interface = .{ .vtable = &.{ .drain = Self.drain }, .buffer = buffer },
@@ -51,7 +51,9 @@ pub const NodeWriter = struct {
 
     /// Discards the session unless `finish` committed it.
     pub fn deinit(self: *Self) void {
-        if (self.open) self.node.close();
+        if (self.open) {
+            self.node.close();
+        }
         self.open = false;
     }
 
@@ -66,7 +68,9 @@ pub const NodeWriter = struct {
     /// - Returns: Nothing; the storage error behind a failed write or save.
     pub fn finish(self: *Self) mod.StorageError!void {
         errdefer self.deinit();
-        if (self.err) |failure| return failure;
+        if (self.err) |failure| {
+            return failure;
+        }
         self.interface.flush() catch return self.err orelse mod.StorageError.Permanent;
         try self.node.save();
         self.open = false;
@@ -103,14 +107,20 @@ pub const NodeWriter = struct {
     /// - `count`: How many times to append it.
     /// - Returns: Nothing; `WriteFailed` with `err` set when an append fails.
     fn putRepeated(self: *Self, pattern: []const u8, count: usize) std.Io.Writer.Error!void {
-        if (pattern.len == 0 or count == 0) return;
+        if (pattern.len == 0 or count == 0) {
+            return;
+        }
         const buffer = self.interface.buffer;
         const per_batch = @min(count, buffer.len / pattern.len);
         if (per_batch < 2) {
-            for (0..count) |_| try self.put(pattern);
+            for (0..count) |_| {
+                try self.put(pattern);
+            }
             return;
         }
-        for (0..per_batch) |i| @memcpy(buffer[i * pattern.len ..][0..pattern.len], pattern);
+        for (0..per_batch) |i| {
+            @memcpy(buffer[i * pattern.len ..][0..pattern.len], pattern);
+        }
         var remaining = count;
         while (remaining > 0) {
             const batch = @min(remaining, per_batch);
@@ -126,8 +136,12 @@ pub const NodeWriter = struct {
     fn put(self: *Self, bytes: []const u8) std.Io.Writer.Error!void {
         // Once one append has failed the staged body is short, so nothing after it
         // may land: the writer stays failed until `finish` or `deinit` ends it.
-        if (self.err != null) return error.WriteFailed;
-        if (bytes.len == 0) return;
+        if (self.err != null) {
+            return error.WriteFailed;
+        }
+        if (bytes.len == 0) {
+            return;
+        }
         self.node.append(bytes) catch |err| {
             log.debug("{s}:{d} :: append failed [{s}] [{t}]", .{ @src().file, @src().line, self.node.urlString(), err });
             self.err = err;
@@ -180,7 +194,9 @@ test "node writer batches a long splat into whole buffers" {
     const stored = try node.read(.all);
     defer allocator.free(stored);
     try std.testing.expectEqual(@as(usize, 3 * 1000 + 5000), stored.len);
-    for (0..1000) |i| try std.testing.expectEqualStrings("abc", stored[i * 3 ..][0..3]);
+    for (0..1000) |i| {
+        try std.testing.expectEqualStrings("abc", stored[i * 3 ..][0..3]);
+    }
     try std.testing.expect(std.mem.allEqual(u8, stored[3000..], '!'));
 }
 
@@ -207,7 +223,9 @@ test "node writer abandoned before finish leaves the asset as it was" {
 }
 
 test "node writer refuses a scheme that cannot be written" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var node = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, "bundle:///Info.plist");
     defer node.deinit();

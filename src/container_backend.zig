@@ -95,7 +95,7 @@ pub const ContainerBackend = struct {
     /// - `environ`: Process environment the base directory is resolved from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ) Self {
-        return .{ .allocator = allocator, .environ = environ, .file = .init(allocator, environ) };
+        return Self{ .allocator = allocator, .environ = environ, .file = .init(allocator, environ) };
     }
 
     /// Creates a backend pinned to an explicit base directory.
@@ -108,7 +108,7 @@ pub const ContainerBackend = struct {
     /// - `root`: Base directory to resolve against.
     /// - Returns: The initialised value.
     pub fn initRooted(allocator: std.mem.Allocator, root: []const u8) Self {
-        return .{
+        return Self{
             .allocator = allocator,
             .environ = .{ .block = .empty },
             // No environment: an override names the directory outright, so nothing
@@ -126,9 +126,15 @@ pub const ContainerBackend = struct {
     /// invalidated, and the cached application identifier is discarded, so a later
     /// backend resolves it again.
     pub fn deinit(self: *Self) void {
-        if (self.identifier) |old| self.allocator.free(old);
+        if (self.identifier) |old| {
+            self.allocator.free(old);
+        }
         self.identifier = null;
-        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        if (self.owns_root) {
+            if (self.root) |old| {
+                self.allocator.free(old);
+            }
+        }
         self.owns_root = false;
         self.root = null;
         self.file.deinit();
@@ -154,12 +160,14 @@ pub const ContainerBackend = struct {
         // The FFI states the override on every call, so an unchanged one is the
         // common case and costs no swap.
         const unchanged = if (self.root) |current|
-            (if (copy) |next| std.mem.eql(u8, current, next) else false)
+            copy != null and std.mem.eql(u8, current, copy.?)
         else
             copy == null;
         if (unchanged) {
             self.root_lock.unlock(io);
-            if (copy) |text| self.allocator.free(text);
+            if (copy) |text| {
+                self.allocator.free(text);
+            }
             return;
         }
         const previous = if (self.owns_root) self.root else null;
@@ -167,7 +175,9 @@ pub const ContainerBackend = struct {
         self.owns_root = copy != null;
         self.root_lock.unlock(io);
         // No reader borrows `root`, so the old one can go as soon as it is unseen.
-        if (previous) |old| self.allocator.free(old);
+        if (previous) |old| {
+            self.allocator.free(old);
+        }
     }
 
     /// Copies the container-directory override, or reports there is none.
@@ -715,7 +725,9 @@ pub const ContainerBackend = struct {
     fn containerDirectory(self: *Self, io: std.Io) mod.StorageError![]const u8 {
         // Copied rather than borrowed, override included: the caller holds it across
         // I/O, and a per-call override may replace it on another thread meanwhile.
-        if (try self.rootOverride(io)) |root| return root;
+        if (try self.rootOverride(io)) |root| {
+            return root;
+        }
 
         const name = try self.applicationIdentifier(io);
 
@@ -738,7 +750,9 @@ pub const ContainerBackend = struct {
         {
             self.root_lock.lockUncancelable(io);
             defer self.root_lock.unlock(io);
-            if (self.identifier) |cached| return cached;
+            if (self.identifier) |cached| {
+                return cached;
+            }
         }
 
         // Resolved once and kept: it cannot change while the process runs, and both
@@ -746,7 +760,9 @@ pub const ContainerBackend = struct {
         // is never held across `Io`, so two first calls may both resolve it.
         var buffer: [Self.path_max]u8 = undefined;
         const resolved = mod.Platform.applicationIdentifier(&buffer) orelse try Self.executableName(io, &buffer);
-        if (resolved.len == 0) return Self.missingIdentifier();
+        if (resolved.len == 0) {
+            return Self.missingIdentifier();
+        }
 
         const owned = try self.allocator.dupe(u8, resolved);
         self.root_lock.lockUncancelable(io);
@@ -822,7 +838,7 @@ pub const ContainerBackend = struct {
 /// - `entries`: Environment entries, NUL-terminated.
 /// - Returns: A stand-in environment; `SkipZigTest` on Windows.
 fn fakeEnviron(comptime entries: [:null]const ?[*:0]const u8) !std.process.Environ {
-    return if (comptime mod.Platform.is_windows) error.SkipZigTest else .{ .block = .{ .slice = entries } };
+    return if (comptime mod.Platform.is_windows) error.SkipZigTest else std.process.Environ{ .block = .{ .slice = entries } };
 }
 
 test "a container refuses an address that climbs out of it" {
@@ -1097,7 +1113,9 @@ test "container backend refuses to make or read a link" {
 }
 
 test "container backend derives the container directory from the environment" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1122,7 +1140,9 @@ test "container backend derives the container directory from the environment" {
 }
 
 test "container backend resolves a sandboxed home without a separate branch" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1170,7 +1190,9 @@ test "container backend fails cleanly with no home in the environment" {
 }
 
 test "container backend opens files and resolves links inside the container, and refuses a way out" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1223,7 +1245,9 @@ test "container backend opens files and resolves links inside the container, and
 }
 
 test "container backend resolves safely while its root is being replaced" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1255,7 +1279,9 @@ test "container backend resolves safely while its root is being replaced" {
             var index: usize = 0;
             while (index < 200) : (index += 1) {
                 const present = target.exists() catch false;
-                if (!present) _ = misses.fetchAdd(1, .monotonic);
+                if (!present) {
+                    _ = misses.fetchAdd(1, .monotonic);
+                }
             }
         }
     };
@@ -1268,7 +1294,8 @@ test "container backend resolves safely while its root is being replaced" {
     }
     var swaps: usize = 0;
     while (swaps < 400) : (swaps += 1) {
-        try node.backend.container.setRoot(io, if (swaps % 2 == 0) second else first);
+        const next = if (swaps % 2 == 0) second else first;
+        try node.backend.container.setRoot(io, next);
     }
     group.await(io) catch group.cancel(io);
 
@@ -1288,7 +1315,9 @@ test "container backend keeps an unchanged root rather than replacing it" {
 }
 
 test "container backend refuses a link out of the container and a move into another" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1326,7 +1355,9 @@ test "container backend refuses a link out of the container and a move into anot
 }
 
 test "container backend creates a new asset with the node's create mode" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

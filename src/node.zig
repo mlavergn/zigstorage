@@ -129,7 +129,7 @@ pub const Node = struct {
         var url = try mod.NodeUrl.init(allocator, url_text);
         errdefer url.deinit();
 
-        return .{
+        return Self{
             .allocator = allocator,
             .io = io,
             .environ = environ,
@@ -155,7 +155,9 @@ pub const Node = struct {
     /// - `fs_path`: Absolute or relative filesystem path. Empty is `InvalidUrl`.
     /// - Returns: A node addressing that path.
     pub fn initPath(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, fs_path: []const u8) mod.StorageError!Self {
-        if (fs_path.len == 0) return mod.StorageError.InvalidUrl;
+        if (fs_path.len == 0) {
+            return mod.StorageError.InvalidUrl;
+        }
         const is_directory = std.Io.Dir.path.isSep(fs_path[fs_path.len - 1]);
 
         // An absolute path needs no working directory, so none is read: that is a
@@ -351,10 +353,14 @@ pub const Node = struct {
     ///
     /// - `value`: The new content type, or null to fall back to the URL's.
     pub fn setContentType(self: *Self, value: ?[]const u8) mod.StorageError!void {
-        if (value) |text| for (text) |byte| if (std.ascii.isControl(byte)) {
-            log.debug("{s}:{d} :: control character in a content type", .{ @src().file, @src().line });
-            return mod.StorageError.Permanent;
-        };
+        if (value) |text| {
+            for (text) |byte| {
+                if (std.ascii.isControl(byte)) {
+                    log.debug("{s}:{d} :: control character in a content type", .{ @src().file, @src().line });
+                    return mod.StorageError.Permanent;
+                }
+            }
+        }
         try self.replaceOwned(&self.content_type, value);
     }
 
@@ -401,7 +407,11 @@ pub const Node = struct {
         self.etag = null;
         self.owner = null;
         self.attributes_lock.unlock(self.io);
-        for (strings) |held| if (held) |value| self.allocator.free(value);
+        for (strings) |held| {
+            if (held) |value| {
+                self.allocator.free(value);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -497,7 +507,9 @@ pub const Node = struct {
         // A session, as `streamFrom` is, so across C it is the session in full.
         try self.open();
         errdefer self.close();
-        for (parts) |part| try self.append(part);
+        for (parts) |part| {
+            try self.append(part);
+        }
         try self.save();
     }
 
@@ -723,7 +735,9 @@ pub const Node = struct {
             });
             return mod.StorageError.InvalidUrl;
         }
-        if (self.isOpen() or dest.isOpen()) return mod.StorageError.Busy;
+        if (self.isOpen() or dest.isOpen()) {
+            return mod.StorageError.Busy;
+        }
 
         // Moving onto the address it already names does nothing. The backends check
         // this again after resolving, because nesting can make two addresses that
@@ -933,7 +947,9 @@ pub const Node = struct {
     /// - `options`: The mode, and whether to create or truncate.
     /// - Returns: The open file; the caller must close it.
     pub fn openFile(self: *Self, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
-        if (options.writes() and self.isOpen()) return mod.StorageError.Busy;
+        if (options.writes() and self.isOpen()) {
+            return mod.StorageError.Busy;
+        }
         return switch (self.backend) {
             inline else => |*backend| backend.openFile(self.io, self, options),
         };
@@ -962,7 +978,9 @@ pub const Node = struct {
     ///
     /// - `target`: What the link points at, relative or absolute; empty is `InvalidUrl`.
     pub fn createLink(self: *Self, target: []const u8) mod.StorageError!void {
-        if (self.isOpen()) return mod.StorageError.Busy;
+        if (self.isOpen()) {
+            return mod.StorageError.Busy;
+        }
         return switch (self.backend) {
             inline else => |*backend| backend.createLink(self.io, self, target),
         };
@@ -1062,12 +1080,12 @@ pub const Node = struct {
         // Named `owner` rather than `scheme`: Zig forbids a parameter shadowing a
         // container-level declaration, and this type has a `scheme` method.
         return switch (owner) {
-            .file => .{ .file = .init(allocator, environ) },
-            .memory => .{ .memory = .init(allocator) },
-            .container => .{ .container = .init(allocator, environ) },
-            .bundle => .{ .bundle = .init(allocator) },
-            .http => .{ .http = .init(allocator) },
-            .https => .{ .https = .init(allocator) },
+            .file => mod.Backend{ .file = .init(allocator, environ) },
+            .memory => mod.Backend{ .memory = .init(allocator) },
+            .container => mod.Backend{ .container = .init(allocator, environ) },
+            .bundle => mod.Backend{ .bundle = .init(allocator) },
+            .http => mod.Backend{ .http = .init(allocator) },
+            .https => mod.Backend{ .https = .init(allocator) },
         };
     }
 
@@ -1086,13 +1104,17 @@ pub const Node = struct {
         // Refetching an unchanged asset is the common case, and keeping the string
         // it already had leaves every borrow of it valid.
         const unchanged = if (field.*) |current|
-            (if (replacement) |next| std.mem.eql(u8, current, next) else false)
+            replacement != null and std.mem.eql(u8, current, replacement.?)
         else
             replacement == null;
         const previous = if (unchanged) replacement else field.*;
-        if (!unchanged) field.* = replacement;
+        if (!unchanged) {
+            field.* = replacement;
+        }
         self.attributes_lock.unlock(self.io);
-        if (previous) |old| self.allocator.free(old);
+        if (previous) |old| {
+            self.allocator.free(old);
+        }
     }
 };
 
@@ -1322,7 +1344,9 @@ test "node streams an asset in from a reader" {
     // exercised rather than assumed.
     const payload = try allocator.alloc(u8, 150 * 1024);
     defer allocator.free(payload);
-    for (payload, 0..) |*byte, index| byte.* = @truncate(index);
+    for (payload, 0..) |*byte, index| {
+        byte.* = @truncate(index);
+    }
 
     var source: std.Io.Reader = .fixed(payload);
     try node.streamFrom(&source);
@@ -1583,7 +1607,9 @@ fn writeThrough(file: std.Io.File, bytes: []const u8) !void {
 }
 
 test "openFile creates, refuses a missing file without create, and reads back what it wrote" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1615,7 +1641,9 @@ test "openFile creates, refuses a missing file without create, and reads back wh
 }
 
 test "openFile writes from the start, truncates on request, and appends from the end" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1653,7 +1681,9 @@ test "openFile writes from the start, truncates on request, and appends from the
 }
 
 test "openFile hands a child process a file to write its stderr into" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1683,7 +1713,9 @@ test "openFile hands a child process a file to write its stderr into" {
 }
 
 test "openFile refuses to write under a session, reads beside one, and refuses a directory" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1712,7 +1744,9 @@ test "openFile refuses to write under a session, reads beside one, and refuses a
 }
 
 test "resolve follows a link, a chain of them, and refuses a dangling one" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1745,7 +1779,9 @@ test "resolve follows a link, a chain of them, and refuses a dangling one" {
 }
 
 test "createLink makes and replaces a link, readLink reads one without following it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -1841,7 +1877,8 @@ test "concurrent attribute fetches on one node never free a value twice" {
             var index: usize = 0;
             while (index < 200) : (index += 1) {
                 target.fetchAttributes() catch {};
-                target.setContentType(if (index % 2 == 0) "text/plain" else "application/json") catch {};
+                const content_type = if (index % 2 == 0) "text/plain" else "application/json";
+                target.setContentType(content_type) catch {};
             }
         }
     };
@@ -1915,14 +1952,23 @@ test "exclusive sessions running at once lose nothing" {
 
     const workers = 6;
     const rounds = 20;
-    const counter: ExclusiveCounter = .{ .allocator = allocator, .io = io, .path = path, .rounds = rounds };
+    const counter: ExclusiveCounter = .{
+        .allocator = allocator,
+        .io = io,
+        .path = path,
+        .rounds = rounds,
+    };
     var tasks: [workers]std.Io.Future((mod.StorageError || std.fmt.ParseIntError || std.fmt.BufPrintError)!void) = undefined;
     var started: usize = 0;
     // Every task started is finished before `counter` goes out of scope, on a
     // failure too; after `await` this is a no-op.
-    defer for (tasks[0..started]) |*task| task.cancel(io) catch {};
+    defer for (tasks[0..started]) |*task| {
+        task.cancel(io) catch {};
+    };
     while (started < workers) : (started += 1) tasks[started] = try io.concurrent(ExclusiveCounter.run, .{&counter});
-    for (&tasks) |*task| try task.await(io);
+    for (&tasks) |*task| {
+        try task.await(io);
+    }
 
     var node = try mod.Node.initPath(allocator, io, .{ .block = .empty }, path);
     defer node.deinit();

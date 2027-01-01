@@ -57,7 +57,7 @@ pub const BundleBackend = struct {
     pub fn init(allocator: std.mem.Allocator) Self {
         // No environment: a bundle resolves absolute paths through CoreFoundation,
         // so there is no home for a `~` to name here.
-        return .{ .allocator = allocator, .file = .init(allocator, .{ .block = .empty }) };
+        return Self{ .allocator = allocator, .file = .init(allocator, .{ .block = .empty }) };
     }
 
     /// Creates a backend whose default bundle is the one at `path`.
@@ -69,7 +69,7 @@ pub const BundleBackend = struct {
     /// - `path`: The path to inspect.
     /// - Returns: The initialised value.
     pub fn initWithBundle(allocator: std.mem.Allocator, path: []const u8) Self {
-        return .{
+        return Self{
             .allocator = allocator,
             .file = .init(allocator, .{ .block = .empty }),
             .default_bundle_path = path,
@@ -93,12 +93,14 @@ pub const BundleBackend = struct {
         // The FFI states the override on every call, so an unchanged one is the
         // common case and costs no swap.
         const unchanged = if (self.default_bundle_path) |current|
-            (if (copy) |next| std.mem.eql(u8, current, next) else false)
+            copy != null and std.mem.eql(u8, current, copy.?)
         else
             copy == null;
         if (unchanged) {
             self.path_lock.unlock(io);
-            if (copy) |text| self.allocator.free(text);
+            if (copy) |text| {
+                self.allocator.free(text);
+            }
             return;
         }
         const previous = if (self.owns_bundle_path) self.default_bundle_path else null;
@@ -106,7 +108,9 @@ pub const BundleBackend = struct {
         self.owns_bundle_path = copy != null;
         self.path_lock.unlock(io);
         // No reader borrows the path, so the old one can go as soon as it is unseen.
-        if (previous) |old| self.allocator.free(old);
+        if (previous) |old| {
+            self.allocator.free(old);
+        }
     }
 
     /// Releases the backend, the file backend it forwards through, and any owned
@@ -116,7 +120,11 @@ pub const BundleBackend = struct {
     /// disk and outlive every backend that read them. Any path previously handed to
     /// `setDefaultBundlePath` is invalidated.
     pub fn deinit(self: *Self) void {
-        if (self.owns_bundle_path) if (self.default_bundle_path) |old| self.allocator.free(old);
+        if (self.owns_bundle_path) {
+            if (self.default_bundle_path) |old| {
+                self.allocator.free(old);
+            }
+        }
         self.owns_bundle_path = false;
         self.default_bundle_path = null;
         self.file.deinit();
@@ -500,7 +508,9 @@ pub const BundleBackend = struct {
         // A copy, so a per-call override replacing it meanwhile cannot free the
         // path out from under the lookup.
         const bundle_path = try self.bundlePathCopy(io);
-        defer if (bundle_path) |path| self.allocator.free(path);
+        defer if (bundle_path) |path| {
+            self.allocator.free(path);
+        };
         return mod.Platform.bundleResource(Self.identifierHost(node), bundle_path, node.path(), buffer);
     }
 
@@ -524,7 +534,9 @@ pub const BundleBackend = struct {
     /// - Returns: The host when it names a bundle identifier, else null.
     fn identifierHost(node: *mod.Node) ?[]const u8 {
         const host = node.host();
-        if (std.ascii.eqlIgnoreCase(host, "localhost")) return null;
+        if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+            return null;
+        }
         return host;
     }
 
@@ -557,7 +569,9 @@ fn fixtureBundle(allocator: std.mem.Allocator) ![]const u8 {
 }
 
 test "bundle backend resolves a root resource" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -578,7 +592,9 @@ test "bundle backend resolves a root resource" {
 }
 
 test "bundle backend resolves a subdirectory resource" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -599,7 +615,9 @@ test "bundle backend resolves a subdirectory resource" {
 }
 
 test "bundle backend falls back from a subdirectory to a flat lookup" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -622,7 +640,9 @@ test "bundle backend falls back from a subdirectory to a flat lookup" {
 }
 
 test "bundle backend resolves a resource with no extension" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -643,7 +663,9 @@ test "bundle backend resolves a resource with no extension" {
 }
 
 test "bundle backend reports a missing resource as not found" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -693,7 +715,9 @@ test "bundle backend refuses the directory operations" {
 }
 
 test "bundle backend rejects an unknown bundle identifier" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -709,7 +733,9 @@ test "bundle backend rejects an unknown bundle identifier" {
 }
 
 test "bundle backend populates attributes from the resolved resource" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -730,7 +756,9 @@ test "bundle backend populates attributes from the resolved resource" {
 }
 
 test "bundle backend reports an address that is not utf-8 as malformed" {
-    if (!mod.Platform.is_darwin) return error.SkipZigTest;
+    if (!mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

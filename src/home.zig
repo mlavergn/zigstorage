@@ -42,7 +42,8 @@ pub const Home = struct {
     /// - `windows`: Whether the home is `USERPROFILE` rather than `HOME`.
     /// - Returns: The home directory, borrowed from `environ_map`, or null.
     fn lookup(environ_map: *const std.process.Environ.Map, windows: bool) ?[]const u8 {
-        return Self.nonEmpty(environ_map.get(if (windows) "USERPROFILE" else "HOME"));
+        const variable = if (windows) "USERPROFILE" else "HOME";
+        return Self.nonEmpty(environ_map.get(variable));
     }
 
     /// Treats an empty value as an absent one.
@@ -91,7 +92,9 @@ test "home treats an empty value as absent" {
 
 test "home reads the process environment" {
     // Windows has no environment block to stand in for; see `fakeEnviron`.
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
 
     const environ: std.process.Environ = .{ .block = .{ .slice = &.{"HOME=/home/tester"} } };

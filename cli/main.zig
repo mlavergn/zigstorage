@@ -19,7 +19,9 @@ fn temporaryDirectory(allocator: std.mem.Allocator, environ: std.process.Environ
         // macOS sets TMPDIR with a trailing separator; joining onto it unchecked
         // yields a doubled one.
         const trimmed = std.mem.trimEnd(u8, value, "/\\");
-        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+        if (trimmed.len > 0) {
+            return allocator.dupe(u8, trimmed);
+        }
     }
     // The working directory always exists and is writable often enough for a demo,
     // which is the only caller.
@@ -43,7 +45,9 @@ fn temporaryDirectory(allocator: std.mem.Allocator, environ: std.process.Environ
 fn demoNode(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, directory: []const u8, name: []const u8, is_directory: bool) !mod.Node {
     const joined = try std.Io.Dir.path.join(allocator, &.{ directory, name });
     defer allocator.free(joined);
-    if (!is_directory) return mod.Node.initPath(allocator, io, environ, joined);
+    if (!is_directory) {
+        return mod.Node.initPath(allocator, io, environ, joined);
+    }
     const marked = try allocator.print("{s}{c}", .{ joined, std.Io.Dir.path.sep });
     defer allocator.free(marked);
     return mod.Node.initPath(allocator, io, environ, marked);
@@ -153,8 +157,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("\n{s}\n{s}\n", .{ settings.urlString(), document });
 
     try out.print("\nbackends: memory, file, container, bundle\n", .{});
-    try out.print("bundle:// resolves through CoreFoundation: {s}\n", .{
-        if (mod.Platform.is_darwin) "available on this platform" else "unavailable on this platform",
-    });
+    const availability = if (mod.Platform.is_darwin) "available on this platform" else "unavailable on this platform";
+    try out.print("bundle:// resolves through CoreFoundation: {s}\n", .{availability});
     try out.flush();
 }

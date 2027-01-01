@@ -119,15 +119,23 @@ test {
 /// - Returns: True for the same type, or for a function differing only in an empty
 ///   error set (`error{}`), which is how a platform says it cannot fail.
 fn standsIn(comptime Reference: type, comptime Other: type) bool {
-    if (Reference == Other) return true;
-    if (@typeInfo(Reference) != .@"fn" or @typeInfo(Other) != .@"fn") return false;
+    if (Reference == Other) {
+        return true;
+    }
+    if (@typeInfo(Reference) != .@"fn" or @typeInfo(Other) != .@"fn") {
+        return false;
+    }
     const reference = @typeInfo(Reference).@"fn";
     const other = @typeInfo(Other).@"fn";
     const Expected = reference.return_type orelse return false;
     const Actual = other.return_type orelse return false;
-    if (@typeInfo(Expected) != .error_union or @typeInfo(Actual) != .error_union) return false;
+    if (@typeInfo(Expected) != .error_union or @typeInfo(Actual) != .error_union) {
+        return false;
+    }
     const actual = @typeInfo(Actual).error_union;
-    if (actual.error_set != error{} or actual.payload != @typeInfo(Expected).error_union.payload) return false;
+    if (actual.error_set != error{} or actual.payload != @typeInfo(Expected).error_union.payload) {
+        return false;
+    }
     // With the return type settled, the rest has to match exactly.
     return std.meta.eql(reference.attrs, other.attrs) and
         std.mem.eql(?type, reference.param_types, other.param_types);

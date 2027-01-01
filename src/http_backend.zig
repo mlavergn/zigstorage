@@ -31,8 +31,12 @@ const HttpDate = struct {
     fn parse(text: []const u8) ?i64 {
         // "Sun, 06 Nov 1994 08:49:37 GMT" — fixed width throughout, which is what
         // makes fixed offsets safe rather than merely convenient.
-        if (text.len < 29) return null;
-        if (text[3] != ',' or text[4] != ' ') return null;
+        if (text.len < 29) {
+            return null;
+        }
+        if (text[3] != ',' or text[4] != ' ') {
+            return null;
+        }
 
         const day = Self.number(text[5..7]) orelse return null;
         const month = Self.monthIndex(text[8..11]) orelse return null;
@@ -41,7 +45,9 @@ const HttpDate = struct {
         const minute = Self.number(text[20..22]) orelse return null;
         const second = Self.number(text[23..25]) orelse return null;
 
-        if (year < 1970 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) return null;
+        if (year < 1970 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) {
+            return null;
+        }
 
         const days = Self.daysFromEpoch(year, month, day) orelse return null;
         return @as(i64, days) * 86_400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
@@ -59,7 +65,9 @@ const HttpDate = struct {
     fn number(text: []const u8) ?u32 {
         var value: u32 = 0;
         for (text) |char| {
-            if (!std.ascii.isDigit(char)) return null;
+            if (!std.ascii.isDigit(char)) {
+                return null;
+            }
             value = value * 10 + (char - '0');
         }
         return value;
@@ -76,7 +84,9 @@ const HttpDate = struct {
     /// - Returns: The zero-based month, or null when the text names none.
     fn monthIndex(text: []const u8) ?u32 {
         for (Self.month_names, 0..) |name, index| {
-            if (std.mem.eql(u8, name, text)) return @intCast(index);
+            if (std.mem.eql(u8, name, text)) {
+                return @intCast(index);
+            }
         }
         return null;
     }
@@ -93,12 +103,16 @@ const HttpDate = struct {
     /// - `day`: The one-based day of the month.
     /// - Returns: Whole days since 1970-01-01, or null when the date is before it.
     fn daysFromEpoch(year: u32, month: u32, day: u32) ?u32 {
-        if (month > 11) return null;
+        if (month > 11) {
+            return null;
+        }
         var days: u32 = 0;
         var walked: u32 = 1970;
         while (walked < year) : (walked += 1) days += if (Self.isLeap(walked)) 366 else 365;
         days += Self.month_offsets[month];
-        if (month > 1 and Self.isLeap(year)) days += 1;
+        if (month > 1 and Self.isLeap(year)) {
+            days += 1;
+        }
         return days + day - 1;
     }
 
@@ -378,7 +392,7 @@ pub const HttpBackend = struct {
     /// - `allocator`: Allocator results handed to the caller are drawn from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator) Self {
-        return .{ .allocator = allocator };
+        return Self{ .allocator = allocator };
     }
 
     /// Discards any staged replacement.
@@ -413,7 +427,9 @@ pub const HttpBackend = struct {
         // No bytes were asked for, so none are fetched. HTTP has no spelling for an
         // empty range — `bytes=0--1` is what the arithmetic would produce — and a
         // request omitting the header would fetch the whole asset to discard it.
-        if (range.length == 0) return self.allocator.alloc(u8, 0) catch mod.StorageError.OutOfMemory;
+        if (range.length == 0) {
+            return self.allocator.alloc(u8, 0) catch mod.StorageError.OutOfMemory;
+        }
 
         var collected: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer collected.deinit();
@@ -456,7 +472,9 @@ pub const HttpBackend = struct {
         // Nothing was asked for, so nothing is written. Unlike `read` this cannot be
         // corrected after the fact: a request that fetched the whole asset would
         // already have handed it to the caller's writer.
-        if (range.length == 0) return;
+        if (range.length == 0) {
+            return;
+        }
 
         _ = try self.exchange(io, node, .{
             .method = .GET,
@@ -546,7 +564,9 @@ pub const HttpBackend = struct {
         // An empty payload changes nothing, and there is no request that says so:
         // a `PUT` carrying no body and no `Content-Range` replaces the whole asset
         // with nothing, which is the opposite of what was asked for.
-        if (count == 0) return;
+        if (count == 0) {
+            return;
+        }
 
         _ = try self.exchange(io, node, .{
             .method = .PUT,
@@ -585,7 +605,9 @@ pub const HttpBackend = struct {
 
         // An empty append extends nothing, so neither request is worth making — and
         // appending nothing at offset zero has no `Content-Range` to spell either.
-        if (bytes.len == 0) return;
+        if (bytes.len == 0) {
+            return;
+        }
 
         const head = try self.exchange(io, node, .{ .method = .HEAD }, null);
         const end = head.content_length orelse {
@@ -624,7 +646,9 @@ pub const HttpBackend = struct {
             defer self.lock.unlock(io);
 
             if (self.staged) |*staged| {
-                if (length < staged.items.len) staged.shrinkRetainingCapacity(@intCast(length));
+                if (length < staged.items.len) {
+                    staged.shrinkRetainingCapacity(@intCast(length));
+                }
                 return;
             }
         }
@@ -676,7 +700,9 @@ pub const HttpBackend = struct {
     /// - `dest`: Where to move it.
     /// - Returns: The canonical address the asset landed at, owned by the caller.
     pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
-        if (dest.scheme() != node.scheme()) return mod.StorageError.InvalidUrl;
+        if (dest.scheme() != node.scheme()) {
+            return mod.StorageError.InvalidUrl;
+        }
 
         // A move onto its own address would `PUT` the body and then `DELETE` what it
         // had just written, so the no-op is not a convenience here — it is what stops
@@ -992,12 +1018,16 @@ pub const HttpBackend = struct {
             {
                 Self.client_lock.lockShared(io) catch return mod.StorageError.Cancelled;
                 defer Self.client_lock.unlockShared(io);
-                if (Self.findClient(io)) |existing| break :found existing;
+                if (Self.findClient(io)) |existing| {
+                    break :found existing;
+                }
             }
             Self.client_lock.lock(io) catch return mod.StorageError.Cancelled;
             defer Self.client_lock.unlock(io);
             // Another caller may have added it between the two holds.
-            if (Self.findClient(io)) |existing| break :found existing;
+            if (Self.findClient(io)) |existing| {
+                break :found existing;
+            }
             const created = Self.client_allocator.create(SharedClient) catch return mod.StorageError.OutOfMemory;
             created.* = .{
                 .io = io,
@@ -1026,7 +1056,9 @@ pub const HttpBackend = struct {
     fn findClient(io: std.Io) ?*SharedClient {
         var cursor = Self.clients;
         while (cursor) |entry| : (cursor = entry.next) {
-            if (entry.io.userdata == io.userdata and entry.io.vtable == io.vtable) return entry;
+            if (entry.io.userdata == io.userdata and entry.io.vtable == io.vtable) {
+                return entry;
+            }
         }
         return null;
     }
@@ -1047,7 +1079,9 @@ pub const HttpBackend = struct {
             while (next) |node| {
                 next = node.next;
                 const connection: *std.http.Client.Connection = @fieldParentPtr("pool_node", node);
-                if (which == .hungUp and !Self.hungUp(connection)) continue;
+                if (which == .hungUp and !Self.hungUp(connection)) {
+                    continue;
+                }
                 pool.free.remove(node);
                 pool.free_len -= 1;
                 closing.append(node);
@@ -1072,7 +1106,9 @@ pub const HttpBackend = struct {
     /// - `connection`: A connection in the pool's free list.
     /// - Returns: True when it cannot be reused.
     fn hungUp(connection: *std.http.Client.Connection) bool {
-        if (mod.Platform.is_windows) return false;
+        if (mod.Platform.is_windows) {
+            return false;
+        }
         var fds = [_]std.posix.pollfd{.{ .fd = connection.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 0) catch return false;
         return ready > 0;
@@ -1098,11 +1134,15 @@ pub const HttpBackend = struct {
     /// - `io`: I/O implementation the scan runs under.
     /// - `shared`: The client whose store is refreshed.
     fn refreshTrust(io: std.Io, shared: *std.http.Client) void {
-        if (comptime std.http.Client.disable_tls) return;
+        if (comptime std.http.Client.disable_tls) {
+            return;
+        }
         {
             shared.ca_bundle_lock.lockShared(io) catch return;
             defer shared.ca_bundle_lock.unlockShared(io);
-            if (shared.now == null) return;
+            if (shared.now == null) {
+                return;
+            }
         }
 
         var bundle: std.crypto.Certificate.Bundle = .empty;
@@ -1140,7 +1180,9 @@ pub const HttpBackend = struct {
     fn exchange(self: *Self, io: std.Io, node: *mod.Node, request_spec: RequestSpec, sink: ?*std.Io.Writer) mod.StorageError!Exchange {
         var spec = request_spec;
         spec.max_body_bytes = self.max_body_bytes;
-        if (self.timeout_ms == 0) return Self.transact(io, node, spec, sink);
+        if (self.timeout_ms == 0) {
+            return Self.transact(io, node, spec, sink);
+        }
 
         var event: std.Io.Event = .unset;
         var future = io.concurrent(Self.signalling, .{ io, node, spec, sink, &event }) catch |err| {
@@ -1258,19 +1300,27 @@ pub const HttpBackend = struct {
         // Copied for the request's life rather than borrowed: another operation on
         // this node may replace the type while this one is still sending it.
         const copied: ?[]u8 = if (spec.content_type == null and spec.send_content_type) try node.contentTypeCopy(node.allocator) else null;
-        defer if (copied) |text| node.allocator.free(text);
+        defer if (copied) |text| {
+            node.allocator.free(text);
+        };
         const content_type: ?[]const u8 = spec.content_type orelse copied;
 
         // Reset before anything is sent, so a request that fails before a body
         // arrives never leaves the previous transfer's counts on show.
-        if (sink != null) if (node.progress) |progress| progress.begin(null);
+        if (sink != null) {
+            if (node.progress) |progress| {
+                progress.begin(null);
+            }
+        }
 
         const follows = spec.method == .GET or spec.method == .HEAD;
         // Each hop's address is re-spelled into its own allocation: a resolved
         // location can keep slices of the address it was resolved against, so no
         // buffer may be reused while a later hop still points into it.
         var hop_text: ?[]u8 = null;
-        defer if (hop_text) |text| node.allocator.free(text);
+        defer if (hop_text) |text| {
+            node.allocator.free(text);
+        };
         // SAFETY: each hop's `Location` is copied in before anything reads it.
         var location_buffer: [Self.redirect_buffer_size]u8 = undefined;
 
@@ -1313,7 +1363,9 @@ pub const HttpBackend = struct {
                 .path = true,
                 .query = true,
             })}) catch return mod.StorageError.OutOfMemory;
-            if (hop_text) |previous| node.allocator.free(previous);
+            if (hop_text) |previous| {
+                node.allocator.free(previous);
+            }
             hop_text = respelled;
             uri = std.Uri.parse(respelled) catch return mod.StorageError.Permanent;
         }
@@ -1384,10 +1436,10 @@ pub const HttpBackend = struct {
                 return mod.StorageError.Permanent;
             }
             @memcpy(location_buffer[0..location.len], location);
-            return .{ .redirect = location_buffer[0..location.len] };
+            return Hop{ .redirect = location_buffer[0..location.len] };
         }
         if (spec.empty_when_unsatisfiable and status == .range_not_satisfiable) {
-            return .{ .done = .{ .status = status, .content_length = 0 } };
+            return Hop{ .done = .{ .status = status, .content_length = 0 } };
         }
         if (Self.mapStatus(status)) |err| {
             log.debug("{s}:{d} :: {s} {s} answered {d}", .{
@@ -1399,7 +1451,9 @@ pub const HttpBackend = struct {
         const content_length = response.head.content_length;
         // While the head is still alive: the slices below point into a buffer the
         // request owns, and initialising the body stream invalidates them.
-        if (spec.apply_attributes) try Self.applyAttributes(node, &response);
+        if (spec.apply_attributes) {
+            try Self.applyAttributes(node, &response);
+        }
 
         // A compressed body's length is the encoding's, which nothing here reports.
         const encoded = response.head.content_encoding != .identity;
@@ -1408,10 +1462,14 @@ pub const HttpBackend = struct {
             // A body announcing more than the cap is refused before a byte of it is
             // read; a compressed one only says how long the encoding is, so it is
             // counted as it decodes instead.
-            if (spec.max_body_bytes > 0 and !encoded) if (content_length) |announced| if (announced > spec.max_body_bytes) {
-                log.debug("{s}:{d} :: body of {d} bytes exceeds the cap of {d}", .{ @src().file, @src().line, announced, spec.max_body_bytes });
-                return mod.StorageError.Permanent;
-            };
+            if (spec.max_body_bytes > 0 and !encoded) {
+                if (content_length) |announced| {
+                    if (announced > spec.max_body_bytes) {
+                        log.debug("{s}:{d} :: body of {d} bytes exceeds the cap of {d}", .{ @src().file, @src().line, announced, spec.max_body_bytes });
+                        return mod.StorageError.Permanent;
+                    }
+                }
+            }
             // Only what `accept_encoding` offered gets past `receiveHead`, so the
             // encoding is one `std.http.Decompress` can take.
             const encoding = response.head.content_encoding;
@@ -1438,9 +1496,9 @@ pub const HttpBackend = struct {
             // A `200` to a ranged request ignored the range, and a `206` may send more
             // than it was asked for; either way the caller's range is cut from the
             // body as it arrives, so the sink never holds more than it asked for.
-            const wanted: ?mod.Range = if (ranged) spec.range else null;
-            const skip: u64 = if (wanted) |range| (if (status == .ok) range.offset else 0) else 0;
-            const limit: ?u64 = if (wanted) |range| (if (range.length == mod.Range.unlimited) null else range.length) else null;
+            const wanted: mod.Range = if (ranged) spec.range orelse .all else .all;
+            const skip: u64 = if (status == .ok) wanted.offset else 0;
+            const limit: ?u64 = if (wanted.length == mod.Range.unlimited) null else wanted.length;
             Self.streamBody(reader, writer, spec.max_body_bytes, skip, limit) catch |err| {
                 log.debug("{s}:{d} :: response body failed [{t}]", .{ @src().file, @src().line, err });
                 // A failed sink is the caller's writer refusing, which a retry cannot
@@ -1465,7 +1523,7 @@ pub const HttpBackend = struct {
                 log.debug("{s}:{d} :: response body not drained [{t}]", .{ @src().file, @src().line, err });
             };
         }
-        return .{ .done = .{ .status = status, .content_length = if (encoded) null else content_length } };
+        return Hop{ .done = .{ .status = status, .content_length = if (encoded) null else content_length } };
     }
 
     /// Streams a decoded body into `writer`: `skip` bytes dropped, then at most
@@ -1491,7 +1549,7 @@ pub const HttpBackend = struct {
         }
 
         const capped: ?u64 = if (cap > 0) cap else null;
-        const stop: ?u64 = if (limit) |wanted| (if (capped) |most| @min(wanted, most) else wanted) else capped;
+        const stop: ?u64 = if (limit) |wanted| @min(wanted, capped orelse wanted) else capped;
         var remaining = stop orelse {
             _ = try reader.streamRemaining(writer);
             return;
@@ -1503,7 +1561,11 @@ pub const HttpBackend = struct {
             };
         }
         // Stopped by the range rather than the cap: what follows is not wanted.
-        if (limit) |wanted| if (capped == null or wanted <= capped.?) return;
+        if (limit) |wanted| {
+            if (capped == null or wanted <= capped.?) {
+                return;
+            }
+        }
         _ = reader.peekByte() catch |err| switch (err) {
             error.EndOfStream => return,
             error.ReadFailed => return error.ReadFailed,
@@ -1543,7 +1605,9 @@ pub const HttpBackend = struct {
         node.created = null;
         node.modified = null;
         try node.setEtag(null);
-        if (response.head.content_type) |value| try node.setContentType(value);
+        if (response.head.content_type) |value| {
+            try node.setContentType(value);
+        }
 
         var headers = response.head.iterateHeaders();
         while (headers.next()) |header| {
@@ -1569,7 +1633,9 @@ pub const HttpBackend = struct {
     /// - `wanted`: The range to ask for.
     /// - Returns: The header value, or null when no header is needed.
     fn rangeHeader(buffer: []u8, wanted: mod.Range) ?[]const u8 {
-        if (wanted.offset == 0 and wanted.length == mod.Range.unlimited) return null;
+        if (wanted.offset == 0 and wanted.length == mod.Range.unlimited) {
+            return null;
+        }
         if (wanted.length == mod.Range.unlimited) {
             return std.fmt.bufPrint(buffer, "bytes={d}-", .{wanted.offset}) catch null;
         }
@@ -1625,7 +1691,9 @@ pub const HttpBackend = struct {
     ///
     /// Split from `close` so `deinit` can reach it without taking the lock.
     fn discard(self: *Self) void {
-        if (self.staged) |*staged| staged.deinit(self.allocator);
+        if (self.staged) |*staged| {
+            staged.deinit(self.allocator);
+        }
         self.staged = null;
     }
 };
@@ -2243,7 +2311,9 @@ test "http asks for a range and a size of the bytes as stored" {
     // The journal's own read is a whole GET, so only this node's requests count.
     var asked: usize = 0;
     for (entries.value) |entry| {
-        if (!std.mem.eql(u8, entry.path, "/control/gzip")) continue;
+        if (!std.mem.eql(u8, entry.path, "/control/gzip")) {
+            continue;
+        }
         try std.testing.expectEqualStrings("identity", entry.accept_encoding);
         asked += 1;
     }
@@ -2251,7 +2321,9 @@ test "http asks for a range and a size of the bytes as stored" {
 }
 
 test "http downloads into a file through a node writer, counting as it goes" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2261,7 +2333,9 @@ test "http downloads into a file through a node writer, counting as it goes" {
     // Several transfer buffers long, so the count is made of many reads.
     // SAFETY: every byte is written by the loop below before anything reads it.
     var payload: [5 * HttpBackend.transfer_buffer_size + 7]u8 = undefined;
-    for (&payload, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    for (&payload, 0..) |*byte, i| {
+        byte.* = @truncate(i *% 31);
+    }
     var source = try fixture.node("store/download.bin");
     defer source.deinit();
     try source.open();
@@ -2368,7 +2442,9 @@ test "http reports a sink that refuses the body as permanent" {
 }
 
 test "http leaves a file as it was when its download fails" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

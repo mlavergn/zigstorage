@@ -74,7 +74,7 @@ pub const NodeAsync = struct {
     /// - `io`: The I/O implementation in-flight work runs on.
     /// - Returns: The initialised value.
     pub fn init(io: std.Io) Self {
-        return .{ .io = io };
+        return Self{ .io = io };
     }
 
     /// Waits for every in-flight operation, then releases the group.
@@ -359,7 +359,7 @@ fn Recorder(comptime T: type) type {
         ///
         /// - Returns: A completion bound to this recorder.
         fn completion(self: *Self) Completion(T) {
-            return .{ .context = self, .function = Self.receive };
+            return Completion(T){ .context = self, .function = Self.receive };
         }
 
         /// Records one completion for the test to assert on.
@@ -452,7 +452,9 @@ test "async storage runs many operations concurrently" {
         const text = try std.fmt.bufPrint(url, "memory:///bulk/{d}.bin", .{index});
         node.* = try mod.Node.init(allocator, std.testing.io, .{ .block = .empty }, text);
     }
-    defer for (&nodes) |*node| node.deinit();
+    defer for (&nodes) |*node| {
+        node.deinit();
+    };
 
     for (&nodes, &recorders) |*node, *recorder| {
         try node.open();
@@ -506,7 +508,9 @@ test "async storage keeps concurrent reads separate" {
         try node.append(payload);
         try node.save();
     }
-    defer for (&nodes) |*node| node.deinit();
+    defer for (&nodes) |*node| {
+        node.deinit();
+    };
 
     var node_async = mod.NodeAsync.init(std.testing.io);
     var recorders: [count]Recorder([]u8) = @splat(.{});

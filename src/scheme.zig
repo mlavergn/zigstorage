@@ -42,7 +42,9 @@ pub const Scheme = enum {
     /// - Returns: The parsed value, or null when the text names none.
     pub fn parse(text: []const u8) ?Scheme {
         inline for (@typeInfo(Scheme).@"enum".field_names) |name| {
-            if (std.ascii.eqlIgnoreCase(text, name)) return @field(Scheme, name);
+            if (std.ascii.eqlIgnoreCase(text, name)) {
+                return @field(Scheme, name);
+            }
         }
         return null;
     }

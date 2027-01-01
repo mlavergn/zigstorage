@@ -43,10 +43,15 @@ pub const NodeReader = struct {
     pub fn init(node: *mod.Node, offset: u64, buffer: []u8) Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
 
-        return .{
+        return Self{
             .node = node,
             .offset = offset,
-            .interface = .{ .vtable = &.{ .stream = Self.stream, .readVec = Self.readVec }, .buffer = buffer, .seek = 0, .end = 0 },
+            .interface = .{
+                .vtable = &.{ .stream = Self.stream, .readVec = Self.readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
         };
     }
 
@@ -61,16 +66,24 @@ pub const NodeReader = struct {
     ///   does, and `Permanent` when a backend hands back more than was asked.
     pub fn readRanged(node: *mod.Node, offset: u64, destinations: []const []u8) mod.StorageError!usize {
         var room: usize = 0;
-        for (destinations) |destination| room += destination.len;
-        if (room == 0) return 0;
+        for (destinations) |destination| {
+            room += destination.len;
+        }
+        if (room == 0) {
+            return 0;
+        }
         const bytes = try node.read(.{ .offset = offset, .length = room });
         defer node.allocator.free(bytes);
         // Every backend honours the length asked for; one that did not would
         // otherwise write past the caller's buffers, so it is a failure instead.
-        if (bytes.len > room) return mod.StorageError.Permanent;
+        if (bytes.len > room) {
+            return mod.StorageError.Permanent;
+        }
         var copied: usize = 0;
         for (destinations) |destination| {
-            if (copied == bytes.len) break;
+            if (copied == bytes.len) {
+                break;
+            }
             const part = @min(destination.len, bytes.len - copied);
             @memcpy(destination[0..part], bytes[copied..][0..part]);
             copied += part;
@@ -91,13 +104,19 @@ pub const NodeReader = struct {
         const count, const data_size = try r.writableVector(&vectors, data);
         const destinations = vectors[0..count];
         var room: usize = 0;
-        for (destinations) |destination| room += destination.len;
-        if (room == 0) return 0;
+        for (destinations) |destination| {
+            room += destination.len;
+        }
+        if (room == 0) {
+            return 0;
+        }
         const read = Self.readRanged(self.node, self.offset, destinations) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };
-        if (read == 0) return error.EndOfStream;
+        if (read == 0) {
+            return error.EndOfStream;
+        }
         self.offset += read;
         // What went past `data` landed in the buffer, after what it held.
         if (read > data_size) {
@@ -118,12 +137,16 @@ pub const NodeReader = struct {
         const dest = limit.slice(try w.writableSliceGreedy(1));
         // Nothing asked for is nothing delivered — not the end of the stream, which
         // an empty read would otherwise be taken for mid-asset.
-        if (dest.len == 0) return 0;
+        if (dest.len == 0) {
+            return 0;
+        }
         const read = Self.readRanged(self.node, self.offset, &.{dest}) catch |err| {
             self.err = err;
             return error.ReadFailed;
         };
-        if (read == 0) return error.EndOfStream;
+        if (read == 0) {
+            return error.EndOfStream;
+        }
         w.advance(read);
         self.offset += read;
         return read;
@@ -183,7 +206,9 @@ test "node reader yields nothing from an empty asset and keeps the error behind 
 }
 
 test "node reader pulls a file asset through a decompressor" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
 
     var scratch = try mod.Scratch.init();
@@ -192,7 +217,9 @@ test "node reader pulls a file asset through a decompressor" {
     // A text compressed with the standard library, stored through the node.
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(allocator);
-    for (0..64) |_| try text.appendSlice(allocator, "the same line, over and over; ");
+    for (0..64) |_| {
+        try text.appendSlice(allocator, "the same line, over and over; ");
+    }
     // SAFETY: the compressor writes it before anything reads it.
     var packed_storage: [4096]u8 = undefined;
     var packed_bytes: std.Io.Writer = .fixed(&packed_storage);

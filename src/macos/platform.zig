@@ -54,11 +54,15 @@ const ResourceKey = struct {
     /// - `path`: The decoded resource path.
     /// - Returns: The parsed value, or `InvalidUrl` when the text names none.
     fn parse(path: []const u8) mod.zigstorage.StorageError!Self {
-        if (path.len == 0) return mod.zigstorage.StorageError.InvalidUrl;
+        if (path.len == 0) {
+            return mod.zigstorage.StorageError.InvalidUrl;
+        }
 
         const separator = std.mem.findScalarLast(u8, path, '/');
         const filename = if (separator) |index| path[index + 1 ..] else path;
-        if (filename.len == 0) return mod.zigstorage.StorageError.InvalidUrl;
+        if (filename.len == 0) {
+            return mod.zigstorage.StorageError.InvalidUrl;
+        }
 
         const subdirectory = if (separator) |index| blk: {
             break :blk if (index == 0) null else path[0..index];
@@ -66,9 +70,9 @@ const ResourceKey = struct {
 
         const dot = std.mem.findScalarLast(u8, filename, '.');
         if (dot == null or dot.? == 0) {
-            return .{ .name = filename, .extension = null, .subdirectory = subdirectory };
+            return Self{ .name = filename, .extension = null, .subdirectory = subdirectory };
         }
-        return .{
+        return Self{
             .name = filename[0..dot.?],
             .extension = filename[dot.? + 1 ..],
             .subdirectory = subdirectory,
@@ -124,7 +128,7 @@ pub const Platform = struct {
     ///
     /// - Returns: The process environment.
     pub fn processEnviron() std.process.Environ {
-        return .{ .block = .{ .slice = std.mem.span(Self._NSGetEnviron().*) } };
+        return std.process.Environ{ .block = .{ .slice = std.mem.span(Self._NSGetEnviron().*) } };
     }
 
     /// Spells the directory an application's container occupies.
@@ -207,7 +211,9 @@ pub const Platform = struct {
             defer allocator.free(terminated);
             var stats: DarwinStatfs = undefined;
             const status = darwinStatfs(terminated.ptr, &stats);
-            if (status == 0) return std.math.mul(u64, stats.f_bavail, stats.f_bsize) catch std.math.maxInt(u64);
+            if (status == 0) {
+                return std.math.mul(u64, stats.f_bavail, stats.f_bsize) catch std.math.maxInt(u64);
+            }
             // Only absence walks up: an ancestor measures the volume a missing path
             // would be created on, which is not true of a path that is there but
             // unreachable — a mount point beneath it may be another volume.
@@ -238,7 +244,9 @@ pub const Platform = struct {
     ///   granted, the identifier is empty or not UTF-8, or the runtime is not
     ///   loaded; `StorageError.OutOfMemory`.
     pub fn appGroupDirectory(allocator: std.mem.Allocator, identifier: []const u8) mod.zigstorage.StorageError!?[]const u8 {
-        if (identifier.len == 0) return null;
+        if (identifier.len == 0) {
+            return null;
+        }
         const runtime = mod.ObjectiveC.init() orelse {
             log.debug("{s}:{d} :: objective-c runtime not loaded [{s}]", .{ @src().file, @src().line, identifier });
             return null;
@@ -261,7 +269,9 @@ pub const Platform = struct {
         };
         // SAFETY: CFURLGetFileSystemRepresentation fills it, NUL-terminated, before it is read.
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        if (!mod.CoreFoundation.CFURLGetFileSystemRepresentation(url, true, &buffer, buffer.len)) return null;
+        if (!mod.CoreFoundation.CFURLGetFileSystemRepresentation(url, true, &buffer, buffer.len)) {
+            return null;
+        }
         const directory = std.mem.sliceTo(&buffer, 0);
         return allocator.dupe(u8, directory) catch return mod.zigstorage.StorageError.OutOfMemory;
     }
@@ -354,15 +364,21 @@ pub const Platform = struct {
         // override: one set meanwhile would turn a borrowed main bundle into one
         // this call released.
         const selected = try Self.selectBundle(identifier, bundle_path);
-        defer if (selected.owned) mod.CoreFoundation.CFRelease(selected.bundle);
+        defer if (selected.owned) {
+            mod.CoreFoundation.CFRelease(selected.bundle);
+        };
         const bundle = selected.bundle;
 
         const name = try Self.string(key.name);
         defer mod.CoreFoundation.CFRelease(name);
 
         var extension: ?*anyopaque = null;
-        defer if (extension) |value| mod.CoreFoundation.CFRelease(value);
-        if (key.extension) |text| extension = try Self.string(text);
+        defer if (extension) |value| {
+            mod.CoreFoundation.CFRelease(value);
+        };
+        if (key.extension) |text| {
+            extension = try Self.string(text);
+        }
 
         var resource: ?*anyopaque = null;
         if (key.subdirectory) |text| {
@@ -405,7 +421,7 @@ pub const Platform = struct {
                 log.debug("{s}:{d} :: no loaded bundle with identifier [{s}]", .{ @src().file, @src().line, text });
                 return mod.zigstorage.StorageError.InvalidUrl;
             };
-            return .{ .bundle = found, .owned = false };
+            return SelectedBundle{ .bundle = found, .owned = false };
         }
 
         if (bundle_path) |path| {
@@ -416,11 +432,11 @@ pub const Platform = struct {
                 log.debug("{s}:{d} :: not a bundle [{s}]", .{ @src().file, @src().line, path });
                 return mod.zigstorage.StorageError.InvalidUrl;
             };
-            return .{ .bundle = created, .owned = true };
+            return SelectedBundle{ .bundle = created, .owned = true };
         }
 
         const main = mod.CoreFoundation.CFBundleGetMainBundle() orelse return mod.zigstorage.StorageError.InvalidUrl;
-        return .{ .bundle = main, .owned = false };
+        return SelectedBundle{ .bundle = main, .owned = false };
     }
 
     /// Builds a CoreFoundation string from UTF-8 bytes.
@@ -434,7 +450,9 @@ pub const Platform = struct {
         // CoreFoundation answers null for invalid UTF-8 and for exhausted memory
         // alike; checked first, so `bundle:///%FF.json` is the malformed address it
         // is rather than an allocation failure.
-        if (!std.unicode.utf8ValidateSlice(text)) return mod.zigstorage.StorageError.InvalidUrl;
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            return mod.zigstorage.StorageError.InvalidUrl;
+        }
         return mod.CoreFoundation.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), mod.CoreFoundation.utf8, false) orelse mod.zigstorage.StorageError.OutOfMemory;
     }
 
@@ -472,7 +490,9 @@ test "macos platform refuses a bundle path naming no resource" {
 
 test "macos platform puts a container under application support" {
     // Windows has no environment block to stand in for.
-    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
 
     const environ: std.process.Environ = .{ .block = .{ .slice = &.{"HOME=/Users/tester"} } };

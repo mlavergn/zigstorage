@@ -31,7 +31,7 @@ pub const Platform = struct {
     ///
     /// - Returns: The process environment.
     pub fn processEnviron() std.process.Environ {
-        return .{ .block = .{ .slice = std.mem.span(Self.environ_block.*) } };
+        return std.process.Environ{ .block = .{ .slice = std.mem.span(Self.environ_block.*) } };
     }
 
     /// Spells the directory an application's container occupies.
@@ -199,7 +199,9 @@ pub const Platform = struct {
 
 test "linux platform puts a container under the xdg data directory" {
     // Windows has no environment block to stand in for.
-    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
 
     const xdg: std.process.Environ = .{ .block = .{ .slice = &.{ "HOME=/home/tester", "XDG_DATA_HOME=/data" } } };

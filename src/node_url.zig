@@ -34,7 +34,7 @@ const DecodedComponent = struct {
             .raw => buffer,
             .percent_encoded => std.Uri.percentDecodeInPlace(buffer),
         };
-        return .{ .buffer = buffer, .text = text };
+        return Self{ .buffer = buffer, .text = text };
     }
 
     /// Releases the decoded component.
@@ -237,7 +237,9 @@ pub const NodeUrl = struct {
             try allocator.dupe(u8, raw)
         else
             null;
-        errdefer if (query_text) |value| allocator.free(value);
+        errdefer if (query_text) |value| {
+            allocator.free(value);
+        };
 
         const text = Self.canonicalUrl(allocator, .{
             .owner = routed,
@@ -258,7 +260,7 @@ pub const NodeUrl = struct {
             .query_text = query_text,
         });
 
-        return .{
+        return Self{
             .allocator = allocator,
             .scheme_value = routed,
             .text = text,
@@ -275,7 +277,9 @@ pub const NodeUrl = struct {
     /// An address owns every string it hands out, so nothing it returned outlives
     /// this call.
     pub fn deinit(self: *Self) void {
-        if (self.query_text) |value| self.allocator.free(value);
+        if (self.query_text) |value| {
+            self.allocator.free(value);
+        }
         self.path_component.deinit(self.allocator);
         self.host_component.deinit(self.allocator);
         self.allocator.free(self.absolute);
@@ -441,13 +445,17 @@ pub const NodeUrl = struct {
     pub fn writePathUrlOn(writer: *std.Io.Writer, scheme_name: []const u8, fs_path: []const u8, is_directory: bool, windows: bool) std.Io.Writer.Error!void {
         try writer.print("{s}://", .{scheme_name});
         var rest = fs_path;
-        if (windows) if (Self.uncPath(fs_path)) |unc| {
-            try Self.encodePath(writer, unc.server);
-            rest = unc.rest;
-        };
+        if (windows) {
+            if (Self.uncPath(fs_path)) |unc| {
+                try Self.encodePath(writer, unc.server);
+                rest = unc.rest;
+            }
+        }
         const wrote = try Self.writeSegments(writer, rest, windows);
         // A path with no segments is the root itself, which is a directory.
-        if (is_directory or !wrote) try writer.writeByte('/');
+        if (is_directory or !wrote) {
+            try writer.writeByte('/');
+        }
     }
 
     /// Writes each segment of a filesystem path as `/segment`, escaped.
@@ -460,7 +468,8 @@ pub const NodeUrl = struct {
     /// - `windows`: Whether `\\` separates as well as `/`.
     /// - Returns: Whether any segment was written.
     pub fn writeSegments(writer: *std.Io.Writer, fs_path: []const u8, windows: bool) std.Io.Writer.Error!bool {
-        var segments = std.mem.tokenizeAny(u8, fs_path, if (windows) "/\\" else "/");
+        const separators = if (windows) "/\\" else "/";
+        var segments = std.mem.tokenizeAny(u8, fs_path, separators);
         var wrote = false;
         while (segments.next()) |segment| {
             try writer.writeByte('/');
@@ -478,12 +487,16 @@ pub const NodeUrl = struct {
     /// - `fs_path`: The path to inspect.
     /// - Returns: The server and the rest, or null when the path is not UNC.
     pub fn uncPath(fs_path: []const u8) ?UncPath {
-        if (fs_path.len < 3 or !Self.isSeparator(fs_path[0], true) or !Self.isSeparator(fs_path[1], true)) return null;
+        if (fs_path.len < 3 or !Self.isSeparator(fs_path[0], true) or !Self.isSeparator(fs_path[1], true)) {
+            return null;
+        }
         const tail = fs_path[2..];
         const cut = std.mem.findAny(u8, tail, "/\\") orelse tail.len;
         const server = tail[0..cut];
-        if (server.len == 0 or std.mem.eql(u8, server, "?") or std.mem.eql(u8, server, ".")) return null;
-        return .{ .server = server, .rest = tail[cut..] };
+        if (server.len == 0 or std.mem.eql(u8, server, "?") or std.mem.eql(u8, server, ".")) {
+            return null;
+        }
+        return UncPath{ .server = server, .rest = tail[cut..] };
     }
 
     /// Reports whether a text is a Windows drive path: a letter, a colon, a separator.
@@ -544,7 +557,9 @@ pub const NodeUrl = struct {
     ///   trailing slash that marks one.
     /// - Returns: The canonical address of the child, owned by the caller.
     pub fn childUrl(allocator: std.mem.Allocator, directory: []const u8, child_name: []const u8, is_directory: bool) mod.StorageError![]u8 {
-        if (child_name.len == 0) return mod.StorageError.InvalidUrl;
+        if (child_name.len == 0) {
+            return mod.StorageError.InvalidUrl;
+        }
 
         var buffer: std.Io.Writer.Allocating = .init(allocator);
         errdefer buffer.deinit();
@@ -555,7 +570,9 @@ pub const NodeUrl = struct {
         writer.writeAll(std.mem.trimEnd(u8, directory, "/")) catch return mod.StorageError.OutOfMemory;
         writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
         Self.encodePath(writer, child_name) catch return mod.StorageError.OutOfMemory;
-        if (is_directory) writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
+        if (is_directory) {
+            writer.writeByte('/') catch return mod.StorageError.OutOfMemory;
+        }
         return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 
@@ -568,7 +585,9 @@ pub const NodeUrl = struct {
     /// - `text`: The address as the caller wrote it.
     /// - Returns: Whether a parse failure is a malformed URL rather than a path.
     fn claimsScheme(text: []const u8) bool {
-        if (std.mem.find(u8, text, "://") != null) return true;
+        if (std.mem.find(u8, text, "://") != null) {
+            return true;
+        }
         const colon = std.mem.findScalar(u8, text, ':') orelse return false;
         return mod.Scheme.parse(text[0..colon]) != null;
     }
@@ -583,7 +602,9 @@ pub const NodeUrl = struct {
     /// - `text`: The address as the caller wrote it.
     /// - Returns: Whether it begins at a home directory.
     fn namesHome(text: []const u8) bool {
-        if (text.len == 0 or text[0] != '~') return false;
+        if (text.len == 0 or text[0] != '~') {
+            return false;
+        }
         return text.len == 1 or text[1] == '/';
     }
 
@@ -626,7 +647,9 @@ pub const NodeUrl = struct {
     /// - `authority`: The decoded host.
     /// - `url_text`: The original text, for the diagnostic.
     fn requireRepresentableHost(authority: []const u8, url_text: []const u8) mod.StorageError!void {
-        if (Self.isAddressLiteral(authority)) return;
+        if (Self.isAddressLiteral(authority)) {
+            return;
+        }
         for (authority) |byte| {
             const delimits = switch (byte) {
                 '/', '?', '#', '@', ':', '[', ']', '\\', '%' => true,
@@ -647,9 +670,13 @@ pub const NodeUrl = struct {
     /// - `authority`: The decoded host.
     /// - Returns: Whether it is a literal, to be written back verbatim.
     fn isAddressLiteral(authority: []const u8) bool {
-        if (authority.len < 3 or authority[0] != '[' or authority[authority.len - 1] != ']') return false;
+        if (authority.len < 3 or authority[0] != '[' or authority[authority.len - 1] != ']') {
+            return false;
+        }
         for (authority[1 .. authority.len - 1]) |byte| {
-            if (!std.ascii.isHex(byte) and byte != ':' and byte != '.') return false;
+            if (!std.ascii.isHex(byte) and byte != ':' and byte != '.') {
+                return false;
+            }
         }
         return true;
     }
@@ -664,7 +691,9 @@ pub const NodeUrl = struct {
     /// - `writer`: Where the host is written.
     /// - `authority`: The decoded host.
     fn encodeHost(writer: *std.Io.Writer, authority: []const u8) std.Io.Writer.Error!void {
-        if (Self.isAddressLiteral(authority)) return writer.writeAll(authority);
+        if (Self.isAddressLiteral(authority)) {
+            return writer.writeAll(authority);
+        }
         return Self.encodePath(writer, authority);
     }
 
@@ -679,8 +708,12 @@ pub const NodeUrl = struct {
     fn escapesAreValid(text: []const u8) bool {
         var index: usize = 0;
         while (std.mem.findScalarPos(u8, text, index, '%')) |found| {
-            if (found + 3 > text.len) return false;
-            if (!std.ascii.isHex(text[found + 1]) or !std.ascii.isHex(text[found + 2])) return false;
+            if (found + 3 > text.len) {
+                return false;
+            }
+            if (!std.ascii.isHex(text[found + 1]) or !std.ascii.isHex(text[found + 2])) {
+                return false;
+            }
             index = found + 3;
         }
         return true;
@@ -695,14 +728,18 @@ pub const NodeUrl = struct {
     /// - `parsed`: The parsed address, or null when the text is not a URL.
     /// - Returns: The decoded host; the caller must deinit it.
     fn decodeHost(allocator: std.mem.Allocator, parsed: ?std.Uri) mod.StorageError!DecodedComponent {
-        if (parsed) |found| if (found.host) |raw| {
-            var decoded = try DecodedComponent.init(allocator, raw);
-            // `scheme:///path` parses to an authority that is present but empty,
-            // which names no container and so falls through to the default below,
-            // exactly as an absent one does.
-            if (decoded.text.len > 0) return decoded;
-            decoded.deinit(allocator);
-        };
+        if (parsed) |found| {
+            if (found.host) |raw| {
+                var decoded = try DecodedComponent.init(allocator, raw);
+                // `scheme:///path` parses to an authority that is present but empty,
+                // which names no container and so falls through to the default below,
+                // exactly as an absent one does.
+                if (decoded.text.len > 0) {
+                    return decoded;
+                }
+                decoded.deinit(allocator);
+            }
+        }
         // The default is a literal, so it is raw: there is nothing to decode.
         return DecodedComponent.init(allocator, .{ .raw = Self.default_host });
     }
@@ -720,7 +757,9 @@ pub const NodeUrl = struct {
         const component: std.Uri.Component = if (parsed) |found| found.path else .{ .percent_encoded = url_text };
         var decoded = try DecodedComponent.init(allocator, component);
         // The key within the container never carries the leading slash.
-        if (std.mem.startsWith(u8, decoded.text, "/")) decoded.text = decoded.text[1..];
+        if (std.mem.startsWith(u8, decoded.text, "/")) {
+            decoded.text = decoded.text[1..];
+        }
         return decoded;
     }
 
@@ -773,11 +812,17 @@ pub const NodeUrl = struct {
         // The query is carried verbatim, so it reaches the request line exactly as
         // written: a space would end the target there, and a CR or LF would end the
         // line and begin a header — or a second request — of the caller's choosing.
-        if (Self.queryOf(parsed)) |verbatim| for (verbatim) |byte| if (byte <= ' ' or byte == 0x7f) {
-            log.debug("{s}:{d} :: query carries a space or control byte", .{ @src().file, @src().line });
-            return mod.StorageError.InvalidUrl;
-        };
-        if (Self.isRemote(owner)) return;
+        if (Self.queryOf(parsed)) |verbatim| {
+            for (verbatim) |byte| {
+                if (byte <= ' ' or byte == 0x7f) {
+                    log.debug("{s}:{d} :: query carries a space or control byte", .{ @src().file, @src().line });
+                    return mod.StorageError.InvalidUrl;
+                }
+            }
+        }
+        if (Self.isRemote(owner)) {
+            return;
+        }
 
         if (found.port != null) {
             log.debug("{s}:{d} :: local scheme cannot carry a port [{s}]", .{ @src().file, @src().line, url_text });
@@ -821,12 +866,16 @@ pub const NodeUrl = struct {
         try writer.writeAll(parts.owner.toString());
         try writer.writeAll("://");
         try Self.encodeHost(writer, parts.host_text);
-        if (parts.port_value) |value| try writer.print(":{d}", .{value});
+        if (parts.port_value) |value| {
+            try writer.print(":{d}", .{value});
+        }
         try writer.writeByte('/');
         try Self.encodePath(writer, parts.path_text);
         // Verbatim, and so the one part of the address that is byte-identical in
         // both spellings.
-        if (parts.query_text) |value| try writer.print("?{s}", .{value});
+        if (parts.query_text) |value| {
+            try writer.print("?{s}", .{value});
+        }
         return buffer.toOwnedSlice();
     }
 
@@ -844,9 +893,13 @@ pub const NodeUrl = struct {
 
         const writer = &buffer.writer;
         writer.print("{s}://{s}", .{ parts.owner.toString(), parts.host_text }) catch return mod.StorageError.OutOfMemory;
-        if (parts.port_value) |value| writer.print(":{d}", .{value}) catch return mod.StorageError.OutOfMemory;
+        if (parts.port_value) |value| {
+            writer.print(":{d}", .{value}) catch return mod.StorageError.OutOfMemory;
+        }
         writer.print("/{s}", .{parts.path_text}) catch return mod.StorageError.OutOfMemory;
-        if (parts.query_text) |value| writer.print("?{s}", .{value}) catch return mod.StorageError.OutOfMemory;
+        if (parts.query_text) |value| {
+            writer.print("?{s}", .{value}) catch return mod.StorageError.OutOfMemory;
+        }
         return buffer.toOwnedSlice() catch mod.StorageError.OutOfMemory;
     }
 };

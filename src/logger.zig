@@ -51,8 +51,12 @@ pub const Logger = struct {
     /// The installed host callback, or null while diagnostics go to stderr.
     var callback: std.atomic.Value(?LogCallback) = .init(null);
 
+    /// The level in force until a host sets one: everything in a debug build,
+    /// warnings and errors otherwise.
+    const default_threshold: LogLevel = if (mod.is_debug) .debug else .warn;
+
     /// Messages below this level are dropped before formatting.
-    var threshold: std.atomic.Value(LogLevel) = .init(if (mod.is_debug) .debug else .warn);
+    var threshold: std.atomic.Value(LogLevel) = .init(Self.default_threshold);
 
     /// Installs the host callback, or removes it when passed null.
     ///
@@ -102,7 +106,9 @@ pub const Logger = struct {
     /// - `args`: Arguments to call it with.
     pub fn logFn(comptime message_level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
         const mapped: LogLevel = .fromStd(message_level);
-        if (@backingInt(mapped) < @backingInt(Self.level())) return;
+        if (@backingInt(mapped) < @backingInt(Self.level())) {
+            return;
+        }
 
         const installed = Self.callback.load(.acquire) orelse {
             std.log.defaultLog(message_level, scope, format, args);

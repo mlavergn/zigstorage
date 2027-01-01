@@ -1,6 +1,17 @@
 const std = @import("std");
 const mod = @import("module.zig");
 
+/// Where a range lands on an asset of a known size.
+pub const ClampedRange = struct {
+    const Self = @This();
+
+    /// Byte offset to start at, never past the asset's end.
+    start: u64,
+
+    /// How many bytes there are to take from `start`.
+    count: u64,
+};
+
 /// How much of an asset an operation touches.
 ///
 /// Replaces the Swift package's `offset: Int64 = 0, length: Int64 = .max` pair.
@@ -47,10 +58,10 @@ pub const Range = struct {
     ///
     /// - `size`: The asset's size.
     /// - Returns: The start offset and byte count that actually apply.
-    pub fn clamp(self: *const Self, size: u64) struct { start: u64, count: u64 } {
+    pub fn clamp(self: *const Self, size: u64) ClampedRange {
         const start = @min(self.offset, size);
         const available = size - start;
-        return .{ .start = start, .count = @min(self.length, available) };
+        return ClampedRange{ .start = start, .count = @min(self.length, available) };
     }
 };
 

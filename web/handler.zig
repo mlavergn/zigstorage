@@ -83,12 +83,13 @@ pub const Handler = struct {
             // allocation failed.
             defer allocator.free(current);
             const trimmed = std.mem.trimEnd(u8, current, "/\\");
-            break :blk try allocator.dupe(u8, if (trimmed.len == 0) current else trimmed);
+            const directory = if (trimmed.len == 0) current else trimmed;
+            break :blk try allocator.dupe(u8, directory);
         };
         errdefer allocator.free(root);
 
         const scratch = try allocator.print("{s}/{s}", .{ root, Self.scratch_name });
-        return .{
+        return Self{
             .allocator = allocator,
             .io = io,
             .environ = environ,
@@ -144,7 +145,7 @@ pub const Handler = struct {
         }
         writer.endArray() catch return mod.zigstorage.StorageError.OutOfMemory;
 
-        return .{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
+        return Reply{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
     }
 
     /// Reads one asset's bytes.
@@ -172,7 +173,7 @@ pub const Handler = struct {
         // node whose attribute it was read from.
         const kind = Self.remember(asset.effectiveContentType());
 
-        return .{ .body = bytes, .content_type = kind };
+        return Reply{ .body = bytes, .content_type = kind };
     }
 
     /// Replaces one asset's whole body, creating it when it is not there.
@@ -190,7 +191,9 @@ pub const Handler = struct {
         var asset = try self.node(key);
         defer asset.deinit();
 
-        if (content_type) |kind| try asset.setContentType(kind);
+        if (content_type) |kind| {
+            try asset.setContentType(kind);
+        }
 
         try asset.open();
         errdefer asset.close();
@@ -219,7 +222,7 @@ pub const Handler = struct {
         defer asset.deinit();
 
         try asset.remove();
-        return .{ .body = self.allocator.dupe(u8, "{}") catch {
+        return Reply{ .body = self.allocator.dupe(u8, "{}") catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         } };
     }
@@ -255,11 +258,11 @@ pub const Handler = struct {
         defer document.deinit();
 
         const data = mod.zigstorage.JsonFormat.loadData(&document) orelse {
-            return .{ .body = self.allocator.dupe(u8, "{}") catch {
+            return Reply{ .body = self.allocator.dupe(u8, "{}") catch {
                 return mod.zigstorage.StorageError.OutOfMemory;
             } };
         };
-        return .{ .body = data };
+        return Reply{ .body = data };
     }
 
     /// Writes one top-level key of the JSON store, leaving its siblings alone.
@@ -278,7 +281,7 @@ pub const Handler = struct {
         const valid = std.json.validate(self.allocator, json) catch return mod.zigstorage.StorageError.OutOfMemory;
         if (!valid) {
             const body = self.allocator.dupe(u8, "{\"error\":\"the value is not JSON\"}") catch return mod.zigstorage.StorageError.OutOfMemory;
-            return .{ .status = .bad_request, .body = body };
+            return Reply{ .status = .bad_request, .body = body };
         }
 
         var document = try self.storeNode();
@@ -303,7 +306,7 @@ pub const Handler = struct {
         var writer = std.json.Stringify{ .writer = &body.writer, .options = .{ .whitespace = .indent_2 } };
 
         self.writeStatus(&writer) catch return mod.zigstorage.StorageError.OutOfMemory;
-        return .{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
+        return Reply{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
     }
 
     /// Turns disk access on or off.
@@ -345,7 +348,9 @@ pub const Handler = struct {
         while (try walk.next()) |found| {
             // Bounded: a working directory can hold a great many files, and a demo
             // listing is not the place to discover that.
-            if (seen >= Self.disk_list_max) break;
+            if (seen >= Self.disk_list_max) {
+                break;
+            }
             seen += 1;
 
             var entry = self.entryNode(found) catch continue;
@@ -361,7 +366,7 @@ pub const Handler = struct {
         }
         writer.endArray() catch return mod.zigstorage.StorageError.OutOfMemory;
 
-        return .{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
+        return Reply{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
     }
 
     /// Reads one file beneath the working directory.
@@ -389,7 +394,7 @@ pub const Handler = struct {
 
         // Static, so the reply outlives the node the attribute was read from.
         const kind = Self.remember(asset.effectiveContentType());
-        return .{ .body = bytes, .content_type = kind };
+        return Reply{ .body = bytes, .content_type = kind };
     }
 
     /// Replaces one file beneath the scratch directory.
@@ -409,7 +414,9 @@ pub const Handler = struct {
         var asset = try self.confined(self.disk_scratch, key);
         defer asset.deinit();
 
-        if (content_type) |kind| try asset.setContentType(kind);
+        if (content_type) |kind| {
+            try asset.setContentType(kind);
+        }
 
         try asset.open();
         errdefer asset.close();
@@ -428,7 +435,7 @@ pub const Handler = struct {
         self.writeDiskEntry(&writer, &asset) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         };
-        return .{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
+        return Reply{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
     }
 
     /// Deletes one file beneath the scratch directory.
@@ -444,7 +451,7 @@ pub const Handler = struct {
         defer asset.deinit();
 
         try asset.remove();
-        return .{ .body = self.allocator.dupe(u8, "{}") catch {
+        return Reply{ .body = self.allocator.dupe(u8, "{}") catch {
             return mod.zigstorage.StorageError.OutOfMemory;
         } };
     }
@@ -479,9 +486,8 @@ pub const Handler = struct {
     /// - `on`: Whether the disk routes should answer.
     pub fn setDiskEnabled(self: *Self, on: bool) void {
         if (self.disk_enabled.swap(on, .acq_rel) != on) {
-            log.warn("{s}:{d} :: disk access {s} for [{s}]", .{
-                @src().file, @src().line, if (on) "enabled" else "disabled", self.disk_root,
-            });
+            const state = if (on) "enabled" else "disabled";
+            log.warn("{s}:{d} :: disk access {s} for [{s}]", .{ @src().file, @src().line, state, self.disk_root });
         }
     }
 
@@ -555,7 +561,7 @@ pub const Handler = struct {
         var landed = try asset.moveTo(target);
         defer landed.deinit();
 
-        return .{ .body = self.allocator.print("{{\"url\":\"{s}\"}}", .{
+        return Reply{ .body = self.allocator.print("{{\"url\":\"{s}\"}}", .{
             landed.urlString(),
         }) catch {
             return mod.zigstorage.StorageError.OutOfMemory;
@@ -574,7 +580,9 @@ pub const Handler = struct {
     /// - `key`: The path beneath it, or empty to address the root itself.
     /// - Returns: The confined node; the caller must deinit it.
     fn confined(self: *const Self, root: []const u8, key: []const u8) mod.zigstorage.StorageError!mod.zigstorage.Node {
-        if (!self.disk_enabled.load(.acquire)) return mod.zigstorage.StorageError.Permission;
+        if (!self.disk_enabled.load(.acquire)) {
+            return mod.zigstorage.StorageError.Permission;
+        }
 
         // The key arrives decoded, so each segment is escaped again rather than
         // formatted in: formatted, `a%20b.txt` decoded twice into `a b.txt`, `100%.txt`
@@ -619,7 +627,9 @@ pub const Handler = struct {
     /// - Returns: The path relative to the root, or the whole path when outside it.
     fn diskKeyOf(self: *const Self, path: []const u8) []const u8 {
         const root = std.mem.trimStart(u8, self.disk_root, "/");
-        if (!std.mem.startsWith(u8, path, root)) return path;
+        if (!std.mem.startsWith(u8, path, root)) {
+            return path;
+        }
         return std.mem.trimStart(u8, path[root.len..], "/");
     }
 
@@ -637,7 +647,7 @@ pub const Handler = struct {
         var writer = std.json.Stringify{ .writer = &body.writer, .options = .{ .whitespace = .indent_2 } };
 
         Self.writeEntry(&writer, asset) catch return mod.zigstorage.StorageError.OutOfMemory;
-        return .{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
+        return Reply{ .body = body.toOwnedSlice() catch return mod.zigstorage.StorageError.OutOfMemory };
     }
 
     /// Writes one asset's description into an open JSON stream.
@@ -656,7 +666,11 @@ pub const Handler = struct {
         try writer.objectField("contentType");
         try writer.write(asset.effectiveContentType());
         try writer.objectField("size");
-        if (asset.size) |value| try writer.write(value) else try writer.write(null);
+        if (asset.size) |value| {
+            try writer.write(value);
+        } else {
+            try writer.write(null);
+        }
         try writer.endObject();
     }
 
@@ -694,7 +708,11 @@ pub const Handler = struct {
         try writer.objectField("contentType");
         try writer.write(asset.effectiveContentType());
         try writer.objectField("size");
-        if (asset.size) |value| try writer.write(value) else try writer.write(null);
+        if (asset.size) |value| {
+            try writer.write(value);
+        } else {
+            try writer.write(null);
+        }
         try writer.endObject();
     }
 
@@ -748,7 +766,9 @@ pub const Handler = struct {
         // and serving it as bytes made a browser download it.
         const media = std.mem.trim(u8, kind[0 .. std.mem.findScalar(u8, kind, ';') orelse kind.len], " \t");
         for (known) |candidate| {
-            if (std.ascii.eqlIgnoreCase(candidate, media)) return candidate;
+            if (std.ascii.eqlIgnoreCase(candidate, media)) {
+                return candidate;
+            }
         }
         return "application/octet-stream";
     }

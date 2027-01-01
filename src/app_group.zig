@@ -42,6 +42,8 @@ test "app group names no folder for an identifier that is not utf-8" {
 test "app group names no folder off Apple" {
     // A Mac answers for any group and may create its folder, outside the test's
     // scratch directory, so the call itself is checked only off Apple.
-    if (comptime mod.Platform.is_darwin) return error.SkipZigTest;
+    if (comptime mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     try std.testing.expectEqual(null, try AppGroup.directory(std.testing.allocator, "group.com.example.app"));
 }

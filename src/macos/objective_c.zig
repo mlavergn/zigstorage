@@ -29,7 +29,7 @@ pub const ObjectiveC = struct {
     ///
     /// - Returns: The runtime, or null when it is not loaded.
     pub fn init() ?Self {
-        return .{
+        return Self{
             .get_class = @ptrCast(@alignCast(Self.symbol("objc_getClass") orelse return null)),
             .register_selector = @ptrCast(@alignCast(Self.symbol("sel_registerName") orelse return null)),
             .message = Self.symbol("objc_msgSend") orelse return null,
@@ -44,7 +44,9 @@ pub const ObjectiveC = struct {
     /// - `name`: The class's name.
     /// - Returns: The class, or null when it does not exist.
     pub fn foundationClass(self: *const Self, name: [*:0]const u8) ?*anyopaque {
-        if (self.get_class(name)) |class| return class;
+        if (self.get_class(name)) |class| {
+            return class;
+        }
         _ = std.c.dlopen(foundation_path, .{ .LAZY = true, .GLOBAL = true }) orelse return null;
         return self.get_class(name);
     }
@@ -103,7 +105,9 @@ pub const ObjectiveC = struct {
 // Unit Tests
 
 test "objective c runtime resolves in a process that links CoreFoundation" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime !builtin.os.tag.isDarwin()) {
+        return error.SkipZigTest;
+    }
     const runtime = ObjectiveC.init() orelse return error.TestUnexpectedResult;
     const pool = runtime.pushPool();
     defer runtime.popPool(pool);

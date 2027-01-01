@@ -23,7 +23,7 @@ pub const Scratch = struct {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-        return .{ .tmp = tmp, .base = base };
+        return Self{ .tmp = tmp, .base = base };
     }
 
     /// Removes the directory and frees its path.

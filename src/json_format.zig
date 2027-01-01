@@ -391,7 +391,9 @@ pub const JsonFormat = struct {
             // The one parse failure that says nothing about the bytes: a large,
             // valid document that did not fit is not a missing one, and resetting
             // it would write the new key over every sibling.
-            if (err == error.OutOfMemory) return mod.StorageError.OutOfMemory;
+            if (err == error.OutOfMemory) {
+                return mod.StorageError.OutOfMemory;
+            }
             return null;
         };
         if (parsed.value != .object) {
@@ -425,7 +427,9 @@ pub const JsonFormat = struct {
     /// - `value`: The value to convert.
     /// - Returns: The value as a dynamic tree, owned by `allocator`.
     fn toValue(allocator: std.mem.Allocator, value: anytype) !std.json.Value {
-        if (@TypeOf(value) == std.json.Value) return value;
+        if (@TypeOf(value) == std.json.Value) {
+            return value;
+        }
 
         // A typed value reaches the tree through text because `std.json.Stringify`
         // writes struct fields in declaration order and offers no sorted-keys
@@ -486,7 +490,9 @@ pub const JsonFormat = struct {
             },
             .array => |items| {
                 try stringify.beginArray();
-                for (items.items) |item| try Self.writeSorted(allocator, stringify, item);
+                for (items.items) |item| {
+                    try Self.writeSorted(allocator, stringify, item);
+                }
                 try stringify.endArray();
             },
             else => try stringify.write(value),
@@ -514,15 +520,17 @@ pub const JsonFormat = struct {
                         try Self.cloneValue(allocator, entry.value_ptr.*),
                     );
                 }
-                break :blk .{ .object = copy };
+                break :blk std.json.Value{ .object = copy };
             },
             .array => |items| blk: {
                 var copy: std.json.Array = .init(allocator);
-                for (items.items) |item| try copy.append(try Self.cloneValue(allocator, item));
-                break :blk .{ .array = copy };
+                for (items.items) |item| {
+                    try copy.append(try Self.cloneValue(allocator, item));
+                }
+                break :blk std.json.Value{ .array = copy };
             },
-            .string => |text| .{ .string = try allocator.dupe(u8, text) },
-            .number_string => |text| .{ .number_string = try allocator.dupe(u8, text) },
+            .string => |text| std.json.Value{ .string = try allocator.dupe(u8, text) },
+            .number_string => |text| std.json.Value{ .number_string = try allocator.dupe(u8, text) },
             else => value,
         };
     }
@@ -708,7 +716,9 @@ test "json format tells an absent asset from an unreadable one" {
 }
 
 test "json format setKey keeps siblings when the asset cannot be read" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -885,7 +895,7 @@ const FailOnce = struct {
     ///
     /// - Returns: The allocator.
     fn allocator(self: *Self) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{
+        return std.mem.Allocator{ .ptr = self, .vtable = &.{
             .alloc = Self.alloc,
             .resize = Self.resize,
             .remap = Self.remap,
@@ -903,7 +913,9 @@ const FailOnce = struct {
     fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Self = @ptrCast(@alignCast(context));
         defer self.index += 1;
-        if (self.index == self.target) return null;
+        if (self.index == self.target) {
+            return null;
+        }
         return self.backing.rawAlloc(len, alignment, ret_addr);
     }
 

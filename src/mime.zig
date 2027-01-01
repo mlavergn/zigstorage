@@ -42,7 +42,9 @@ pub const Mime = struct {
     /// - `extension`: The extension, without a leading dot.
     /// - Returns: The MIME type, or `application/octet-stream` when unrecognised.
     pub fn forExtension(extension: []const u8) []const u8 {
-        if (extension.len == 0 or extension.len > Self.extension_max) return Self.default;
+        if (extension.len == 0 or extension.len > Self.extension_max) {
+            return Self.default;
+        }
         var folded: [Self.extension_max]u8 = undefined;
         const lowered = std.ascii.lowerString(folded[0..extension.len], extension);
         return Self.table.get(lowered) orelse Self.default;
@@ -62,7 +64,9 @@ pub const Mime = struct {
         const slash = std.mem.findScalarLast(u8, path, '/');
         const name = if (slash) |index| path[index + 1 ..] else path;
         const dot = std.mem.findScalarLast(u8, name, '.') orelse return Self.default;
-        if (dot == 0) return Self.default;
+        if (dot == 0) {
+            return Self.default;
+        }
         return Self.forExtension(name[dot + 1 ..]);
     }
 };

@@ -234,9 +234,13 @@ const Runtime = struct {
 
         if (options) |config| {
             created.container_root = try dupeOptional(allocation, config.container_root);
-            errdefer if (created.container_root) |root| allocation.free(root);
+            errdefer if (created.container_root) |root| {
+                allocation.free(root);
+            };
             created.bundle_path = try dupeOptional(allocation, config.bundle_path);
-            errdefer if (created.bundle_path) |path| allocation.free(path);
+            errdefer if (created.bundle_path) |path| {
+                allocation.free(path);
+            };
             created.file_root = try dupeOptional(allocation, config.file_root);
             created.timeout_ms = config.timeout_ms;
             created.max_body_bytes = config.max_body_bytes;
@@ -351,7 +355,9 @@ fn releaseRuntime() void {
 export fn zigstorage_init(options: ?*const Options) ErrorCode {
     lockRuntime();
     defer unlockRuntime();
-    if (runtime != null) return .ok;
+    if (runtime != null) {
+        return .ok;
+    }
 
     runtime = Runtime.create(options) catch return .outOfMemory;
     return .ok;
@@ -381,9 +387,15 @@ export fn zigstorage_deinit() void {
 
     const allocator = Runtime.allocator();
     current.node_async.deinit();
-    if (current.container_root) |root| allocator.free(root);
-    if (current.bundle_path) |path| allocator.free(path);
-    if (current.file_root) |root| allocator.free(root);
+    if (current.container_root) |root| {
+        allocator.free(root);
+    }
+    if (current.bundle_path) |path| {
+        allocator.free(path);
+    }
+    if (current.file_root) |root| {
+        allocator.free(root);
+    }
     allocator.destroy(current);
 }
 
@@ -513,7 +525,9 @@ export fn zigstorage_node_free(handle: ?*mod.Node) void {
 /// - Returns: The URL bytes, or null when the handle is null.
 export fn zigstorage_node_url(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
-    if (length) |out| out.* = node.urlString().len;
+    if (length) |out| {
+        out.* = node.urlString().len;
+    }
     return node.urlString().ptr;
 }
 
@@ -529,7 +543,9 @@ export fn zigstorage_node_url(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 
 export fn zigstorage_node_absolute_string(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.absoluteString();
-    if (length) |out| out.* = text.len;
+    if (length) |out| {
+        out.* = text.len;
+    }
     return text.ptr;
 }
 
@@ -545,7 +561,9 @@ export fn zigstorage_node_absolute_string(handle: ?*mod.Node, length: ?*usize) ?
 export fn zigstorage_node_scheme(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.scheme().toString();
-    if (length) |out| out.* = text.len;
+    if (length) |out| {
+        out.* = text.len;
+    }
     return text.ptr;
 }
 
@@ -560,7 +578,9 @@ export fn zigstorage_node_scheme(handle: ?*mod.Node, length: ?*usize) ?[*]const 
 export fn zigstorage_node_host(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.host();
-    if (length) |out| out.* = text.len;
+    if (length) |out| {
+        out.* = text.len;
+    }
     return text.ptr;
 }
 
@@ -577,7 +597,9 @@ export fn zigstorage_node_host(handle: ?*mod.Node, length: ?*usize) ?[*]const u8
 export fn zigstorage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.path();
-    if (length) |out| out.* = text.len;
+    if (length) |out| {
+        out.* = text.len;
+    }
     return text.ptr;
 }
 
@@ -593,7 +615,9 @@ export fn zigstorage_node_path(handle: ?*mod.Node, length: ?*usize) ?[*]const u8
 export fn zigstorage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
     const node = handle orelse return false;
     const value = node.port() orelse return false;
-    if (port) |out| out.* = value;
+    if (port) |out| {
+        out.* = value;
+    }
     return true;
 }
 
@@ -608,7 +632,9 @@ export fn zigstorage_node_port(handle: ?*mod.Node, port: ?*u16) bool {
 export fn zigstorage_node_query(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const value = node.query() orelse return null;
-    if (length) |out| out.* = value.len;
+    if (length) |out| {
+        out.* = value.len;
+    }
     return value.ptr;
 }
 
@@ -638,7 +664,9 @@ export fn zigstorage_node_is_directory(handle: ?*mod.Node) bool {
 export fn zigstorage_node_inferred_content_type(handle: ?*mod.Node, length: ?*usize) ?[*]const u8 {
     const node = handle orelse return null;
     const text = node.inferredContentType();
-    if (length) |out| out.* = text.len;
+    if (length) |out| {
+        out.* = text.len;
+    }
     return text.ptr;
 }
 
@@ -683,7 +711,9 @@ export fn zigstorage_memory_reset() void {
     lockRuntime();
     const started = Runtime.threaded_started;
     unlockRuntime();
-    if (!started) return;
+    if (!started) {
+        return;
+    }
     mod.MemoryBackend.reset(Runtime.io());
 }
 
@@ -905,7 +935,9 @@ export fn zigstorage_open(handle: ?*mod.Node, request: ?*const WriteRequest, con
 /// - `handle`: The node whose session is ended.
 /// - Returns: `ok`, or `invalidState` when uninitialised or the handle is null.
 export fn zigstorage_close(handle: ?*mod.Node) ErrorCode {
-    if (acquireRuntime() == null) return .invalidState;
+    if (acquireRuntime() == null) {
+        return .invalidState;
+    }
     defer releaseRuntime();
     const node = handle orelse return .invalidState;
     node.close();
@@ -922,7 +954,9 @@ export fn zigstorage_close(handle: ?*mod.Node) ErrorCode {
 /// - `handle`: The node to test.
 /// - Returns: True when a session is open on the node.
 export fn zigstorage_is_open(handle: ?*mod.Node) bool {
-    if (acquireRuntime() == null) return false;
+    if (acquireRuntime() == null) {
+        return false;
+    }
     defer releaseRuntime();
     const node = handle orelse return false;
     return node.isOpen();
@@ -1421,7 +1455,7 @@ pub const ReadRequest = extern struct {
     /// where that convention is translated once rather than at each entry point.
     /// - Returns: The request's range.
     fn range(self: *const Self) mod.Range {
-        return .{
+        return mod.Range{
             .offset = self.offset,
             .length = if (self.has_length) self.length else mod.Range.unlimited,
         };
@@ -1542,7 +1576,7 @@ fn begin(handle: ?*mod.Node, user: ?*anyopaque, completion: ?Completion, options
     const callback = completion orelse return BeginError.Uninitialised;
     applyOptions(current, node, options) catch return BeginError.NoMemory;
     const context = CallContext.create(callback, user, options) orelse return BeginError.NoMemory;
-    return .{ .current = current, .node = node, .context = context };
+    return Call{ .current = current, .node = node, .context = context };
 }
 
 /// Why a call could not be started.
@@ -1745,9 +1779,15 @@ const CallContext = struct {
     /// abandoned before submission leaks nothing that one which ran would not.
     fn release(self: *Self) void {
         const allocator = self.allocator;
-        if (self.payload) |bytes| allocator.free(bytes);
-        if (self.key) |text| allocator.free(text);
-        if (self.writer_buffer) |buffer| allocator.free(buffer);
+        if (self.payload) |bytes| {
+            allocator.free(bytes);
+        }
+        if (self.key) |text| {
+            allocator.free(text);
+        }
+        if (self.writer_buffer) |buffer| {
+            allocator.free(buffer);
+        }
         allocator.destroy(self);
     }
 
@@ -1812,7 +1852,9 @@ const ChunkSink = struct {
         }
         var consumed: usize = 0;
         for (data[0 .. data.len - 1]) |slice| {
-            if (slice.len == 0) continue;
+            if (slice.len == 0) {
+                continue;
+            }
             sink(context.user, slice.ptr, slice.len);
             consumed += slice.len;
         }
@@ -1861,7 +1903,9 @@ const Bridge = struct {
     /// - `result`: The operation's outcome.
     fn empty(context: ?*anyopaque, result: mod.StorageError!void) void {
         var payload: Result = .{ .code = .ok };
-        if (result) |_| {} else |err| payload.code = ErrorCode.from(err);
+        if (result) |_| {} else |err| {
+            payload.code = ErrorCode.from(err);
+        }
 
         const call_context = CallContext.unwrap(context);
         // A streamed read may leave bytes buffered in the sink; deliver them
@@ -1934,7 +1978,9 @@ const Bridge = struct {
         var payload: Result = .{ .code = .ok };
         if (result) |value| {
             payload.present = value;
-        } else |err| payload.code = ErrorCode.from(err);
+        } else |err| {
+            payload.code = ErrorCode.from(err);
+        }
         CallContext.unwrap(context).finish(&payload);
     }
 
@@ -1952,7 +1998,9 @@ const Bridge = struct {
                 payload.value = value;
                 payload.present = true;
             }
-        } else |err| payload.code = ErrorCode.from(err);
+        } else |err| {
+            payload.code = ErrorCode.from(err);
+        }
         CallContext.unwrap(context).finish(&payload);
     }
 };
@@ -1997,7 +2045,9 @@ fn listAddresses(node: *mod.Node) mod.StorageError![]u8 {
     errdefer text.deinit();
     var first = true;
     while (try listing.next()) |url| {
-        if (!first) text.writer.writeByte('\n') catch return mod.StorageError.OutOfMemory;
+        if (!first) {
+            text.writer.writeByte('\n') catch return mod.StorageError.OutOfMemory;
+        }
         text.writer.writeAll(url) catch return mod.StorageError.OutOfMemory;
         first = false;
     }

@@ -58,7 +58,7 @@ pub const Server = struct {
     /// - `port`: TCP port to listen on, or null to pick one at random.
     /// - Returns: The initialised value; fails when the working directory is unresolvable.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, port: ?u16) !Self {
-        return .{
+        return Self{
             .allocator = allocator,
             .io = io,
             .handler = try .init(allocator, io, environ),
@@ -150,7 +150,9 @@ pub const Server = struct {
         const port = std.fmt.parseInt(u16, text, 10) catch return null;
         // Zero would bind wherever the OS chose while the banner and the browser
         // said `:0`, and a privileged port needs rights the demo should not ask for.
-        if (port < Self.min_port or port > Self.max_port) return null;
+        if (port < Self.min_port or port > Self.max_port) {
+            return null;
+        }
         return port;
     }
 
@@ -197,12 +199,16 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, path, "/api/assets")) {
-            if (method != .GET) return Self.fail(request, .method_not_allowed, "listing takes GET");
+            if (method != .GET) {
+                return Self.fail(request, .method_not_allowed, "listing takes GET");
+            }
             return self.answer(request, self.handler.list());
         }
 
         if (Self.suffixOf(path, "/api/assets/")) |key| {
-            if (key.len == 0) return Self.fail(request, .bad_request, "an asset needs a key");
+            if (key.len == 0) {
+                return Self.fail(request, .bad_request, "an asset needs a key");
+            }
             return switch (method) {
                 .GET => self.answer(request, self.handler.read(key)),
                 .PUT, .POST => {
@@ -214,7 +220,9 @@ pub const Server = struct {
                         try self.allocator.dupe(u8, kind)
                     else
                         null;
-                    defer if (owned_kind) |kind| self.allocator.free(kind);
+                    defer if (owned_kind) |kind| {
+                        self.allocator.free(kind);
+                    };
 
                     const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
                     defer self.allocator.free(body);
@@ -226,7 +234,9 @@ pub const Server = struct {
         }
 
         if (Self.suffixOf(path, "/api/move/")) |key| {
-            if (key.len == 0) return Self.fail(request, .bad_request, "a move needs a key");
+            if (key.len == 0) {
+                return Self.fail(request, .bad_request, "a move needs a key");
+            }
             if (method != .PUT and method != .POST) {
                 return Self.fail(request, .method_not_allowed, "a move takes PUT or POST");
             }
@@ -238,17 +248,23 @@ pub const Server = struct {
             const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
             defer self.allocator.free(body);
             const destination = std.mem.trim(u8, body, " \t\r\n");
-            if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
+            if (destination.len == 0) {
+                return Self.fail(request, .bad_request, "a move needs a destination");
+            }
             return self.answer(request, self.handler.move(owned_key, destination));
         }
 
         if (std.mem.eql(u8, path, "/api/store")) {
-            if (method != .GET) return Self.fail(request, .method_not_allowed, "the store takes GET");
+            if (method != .GET) {
+                return Self.fail(request, .method_not_allowed, "the store takes GET");
+            }
             return self.answer(request, self.handler.storeLoad());
         }
 
         if (Self.suffixOf(path, "/api/store/")) |raw| {
-            if (raw.len == 0) return Self.fail(request, .bad_request, "a store key cannot be empty");
+            if (raw.len == 0) {
+                return Self.fail(request, .bad_request, "a store key cannot be empty");
+            }
             // The page sends `encodeURIComponent(key)`, so `my key` arrives as
             // `my%20key` and has to be decoded to be stored as what was typed.
             const key = Self.decode(&decoded, raw) orelse {
@@ -282,12 +298,16 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, path, "/api/disk/files")) {
-            if (method != .GET) return Self.fail(request, .method_not_allowed, "listing takes GET");
+            if (method != .GET) {
+                return Self.fail(request, .method_not_allowed, "listing takes GET");
+            }
             return self.answer(request, self.handler.diskList());
         }
 
         if (Self.suffixOf(path, "/api/disk/move/")) |raw| {
-            if (raw.len == 0) return Self.fail(request, .bad_request, "a move needs a key");
+            if (raw.len == 0) {
+                return Self.fail(request, .bad_request, "a move needs a key");
+            }
             const key = Self.decode(&decoded, raw) orelse {
                 return Self.fail(request, .bad_request, "the key is not valid percent-encoding");
             };
@@ -300,12 +320,16 @@ pub const Server = struct {
             const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
             defer self.allocator.free(body);
             const destination = std.mem.trim(u8, body, " \t\r\n");
-            if (destination.len == 0) return Self.fail(request, .bad_request, "a move needs a destination");
+            if (destination.len == 0) {
+                return Self.fail(request, .bad_request, "a move needs a destination");
+            }
             return self.answer(request, self.handler.diskMove(owned_key, destination));
         }
 
         if (Self.suffixOf(path, "/api/disk/files/")) |raw| {
-            if (raw.len == 0) return Self.fail(request, .bad_request, "a file needs a key");
+            if (raw.len == 0) {
+                return Self.fail(request, .bad_request, "a file needs a key");
+            }
             const key = Self.decode(&decoded, raw) orelse {
                 return Self.fail(request, .bad_request, "the key is not valid percent-encoding");
             };
@@ -318,7 +342,9 @@ pub const Server = struct {
                         try self.allocator.dupe(u8, kind)
                     else
                         null;
-                    defer if (owned_kind) |kind| self.allocator.free(kind);
+                    defer if (owned_kind) |kind| {
+                        self.allocator.free(kind);
+                    };
 
                     const body = self.readBody(request) catch |err| return Self.bodyFailed(request, err);
                     defer self.allocator.free(body);
@@ -396,7 +422,9 @@ pub const Server = struct {
     /// - `request`: The request whose body failed.
     /// - `err`: Why reading it failed.
     fn bodyFailed(request: *std.http.Server.Request, err: anyerror) !void {
-        if (err != error.StreamTooLong) return err;
+        if (err != error.StreamTooLong) {
+            return err;
+        }
         try request.respond("{\"error\":\"the body is larger than the demo accepts\"}", .{
             .status = .payload_too_large,
             .keep_alive = false,
@@ -492,7 +520,9 @@ pub const Server = struct {
         var length: usize = 0;
         var index: usize = 0;
         while (index < raw.len) {
-            if (length >= buffer.len) return null;
+            if (length >= buffer.len) {
+                return null;
+            }
             const char = raw[index];
             if (char != '%') {
                 buffer[length] = char;
@@ -500,7 +530,9 @@ pub const Server = struct {
                 index += 1;
                 continue;
             }
-            if (index + 3 > raw.len) return null;
+            if (index + 3 > raw.len) {
+                return null;
+            }
             const high = std.fmt.charToDigit(raw[index + 1], 16) catch return null;
             const low = std.fmt.charToDigit(raw[index + 2], 16) catch return null;
             buffer[length] = @intCast(high * 16 + low);
@@ -534,7 +566,9 @@ pub const Server = struct {
     /// - `prefix`: The route prefix to match.
     /// - Returns: The remainder, or null when the path does not start with it.
     fn suffixOf(path: []const u8, prefix: []const u8) ?[]const u8 {
-        if (!std.mem.startsWith(u8, path, prefix)) return null;
+        if (!std.mem.startsWith(u8, path, prefix)) {
+            return null;
+        }
         return path[prefix.len..];
     }
 };
@@ -579,7 +613,9 @@ test "every storage error maps onto a status" {
 
 test "a configured port outside the user range is ignored" {
     // A stand-in environment is a POSIX block; Windows can only name the real one.
-    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const Case = struct {
         const Self = @This();

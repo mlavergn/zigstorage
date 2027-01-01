@@ -79,7 +79,9 @@ const ZonDocument = struct {
     ///
     /// - `self`: The document.
     fn deinit(self: *Self) void {
-        if (self.fields) |fields| self.allocator.free(fields);
+        if (self.fields) |fields| {
+            self.allocator.free(fields);
+        }
         self.zoir.deinit(self.allocator);
         self.ast.deinit(self.allocator);
         self.allocator.free(self.source);
@@ -92,7 +94,9 @@ const ZonDocument = struct {
     /// - Returns: The field, or null when the document has none of that name.
     fn find(self: *const Self, name: []const u8) ?ZonField {
         for (self.fields orelse &.{}) |each| {
-            if (std.mem.eql(u8, each.name, name)) return each;
+            if (std.mem.eql(u8, each.name, name)) {
+                return each;
+            }
         }
         return null;
     }
@@ -108,10 +112,14 @@ const ZonDocument = struct {
         errdefer allocator.free(source);
         var ast = try std.zig.Ast.parse(allocator, source, .{ .mode = .zon });
         errdefer ast.deinit(allocator);
-        if (ast.errors.len > 0) return error.NotZon;
+        if (ast.errors.len > 0) {
+            return error.NotZon;
+        }
         var zoir = try std.zig.ZonGen.generate(allocator, ast, .{});
         errdefer zoir.deinit(allocator);
-        if (zoir.hasCompileErrors()) return error.NotZon;
+        if (zoir.hasCompileErrors()) {
+            return error.NotZon;
+        }
         const fields: ?[]ZonField = switch (std.zig.Zoir.Node.Index.root.get(&zoir)) {
             .empty_literal => &.{},
             .struct_literal => |literal| blk: {
@@ -123,7 +131,7 @@ const ZonDocument = struct {
             },
             else => null,
         };
-        return .{
+        return Self{
             .allocator = allocator,
             .source = source,
             .ast = ast,
@@ -145,7 +153,7 @@ const ZonDocument = struct {
         const first = ast.firstToken(ast_node);
         const last = ast.lastToken(ast_node);
         const end = ast.tokenStart(last) + ast.tokenSlice(last).len;
-        return .{
+        return ZonField{
             .name = name,
             .text = ast.source[ast.tokenStart(first)..end],
             .node = node,
@@ -266,7 +274,7 @@ pub const ZonFormat = struct {
             result.deinit();
             return null;
         };
-        return .{ .arena = result.arena, .value = value };
+        return Parsed(T){ .arena = result.arena, .value = value };
     }
 
     /// Encodes `value` as the asset's whole body.
@@ -335,7 +343,7 @@ pub const ZonFormat = struct {
             result.deinit();
             return null;
         };
-        return .{ .arena = result.arena, .value = value };
+        return Parsed(T){ .arena = result.arena, .value = value };
     }
 
     /// Sets top-level field `key` to `value`, preserving every sibling field.
@@ -360,7 +368,12 @@ pub const ZonFormat = struct {
         defer node.allocator.free(text);
         // `encode` ends the document with a newline; a field's value has none,
         // and the serializer never writes a multiline string.
-        return Self.merge("setKey", node, .{ .name = key, .text = text[0 .. text.len - 1], .node = .root, .multiline = false });
+        return Self.merge("setKey", node, .{
+            .name = key,
+            .text = text[0 .. text.len - 1],
+            .node = .root,
+            .multiline = false,
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -465,7 +478,7 @@ pub const ZonFormat = struct {
     fn newResult(comptime T: type, allocator: std.mem.Allocator) error{OutOfMemory}!Parsed(T) {
         const arena = try allocator.create(std.heap.ArenaAllocator);
         arena.* = .init(allocator);
-        return .{ .arena = arena, .value = undefined };
+        return Parsed(T){ .arena = arena, .value = undefined };
     }
 
     /// Rewrites the document with `field` set, siblings carried over.
@@ -489,7 +502,9 @@ pub const ZonFormat = struct {
             });
             return false;
         };
-        defer if (document) |*held| held.deinit();
+        defer if (document) |*held| {
+            held.deinit();
+        };
 
         const kept: []const ZonField = if (document) |held| held.fields orelse &.{} else &.{};
         var fields: std.ArrayList(ZonField) = .empty;
@@ -499,7 +514,9 @@ pub const ZonFormat = struct {
             return false;
         };
         for (kept) |each| {
-            if (!std.mem.eql(u8, each.name, field.name)) fields.appendAssumeCapacity(each);
+            if (!std.mem.eql(u8, each.name, field.name)) {
+                fields.appendAssumeCapacity(each);
+            }
         }
         fields.appendAssumeCapacity(field);
         std.mem.sort(ZonField, fields.items, {}, ZonField.lessThan);
@@ -544,7 +561,9 @@ pub const ZonFormat = struct {
             try output.writer.writeAll(each.text);
             // The comma that follows goes on a line of its own, as `zig fmt` puts
             // it, or it would join the string.
-            if (each.multiline) try output.writer.writeAll("\n    ");
+            if (each.multiline) {
+                try output.writer.writeAll("\n    ");
+            }
         }
         try container.end();
         try output.writer.writeByte('\n');
@@ -869,7 +888,9 @@ test "zon format works over the file backend and creates the asset's directory" 
 }
 
 test "zon format setKey keeps the file when the asset cannot be read" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

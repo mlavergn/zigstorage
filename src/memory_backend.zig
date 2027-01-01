@@ -136,7 +136,7 @@ pub const MemoryBackend = struct {
     /// - `allocator`: Allocator results handed to the caller are drawn from.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator) Self {
-        return .{ .allocator = allocator };
+        return Self{ .allocator = allocator };
     }
 
     /// Discards any staged replacement.
@@ -175,7 +175,9 @@ pub const MemoryBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to replace.
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         try Self.lockExclusive(io);
         defer Self.lock.unlock(io);
@@ -228,7 +230,9 @@ pub const MemoryBackend = struct {
     /// - `range`: The byte range to read; defaults to the whole asset.
     /// - Returns: The bytes read, zero-based and owned by the caller.
     pub fn read(self: *Self, io: std.Io, node: *mod.Node, range: mod.Range) mod.StorageError![]u8 {
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         try Self.lockShared(io);
         defer Self.lock.unlockShared(io);
@@ -276,7 +280,9 @@ pub const MemoryBackend = struct {
     /// - `offset`: Where the overwrite starts.
     /// - `length`: How much of `bytes` to use.
     pub fn write(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8, offset: u64, length: u64) mod.StorageError!void {
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -296,7 +302,9 @@ pub const MemoryBackend = struct {
             const start: usize = @intCast(offset);
             const count = mod.Range.cap(length, bytes.len);
             const end = start + count;
-            if (end > staged.items.len) try staged.resize(Self.store_allocator, end);
+            if (end > staged.items.len) {
+                try staged.resize(Self.store_allocator, end);
+            }
             @memcpy(staged.items[start..end], bytes[0..count]);
             return;
         }
@@ -330,7 +338,9 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to extend.
     /// - `bytes`: The bytes to append.
     pub fn append(self: *Self, io: std.Io, node: *mod.Node, bytes: []const u8) mod.StorageError!void {
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -361,7 +371,9 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to shrink.
     /// - `length`: The size to shrink to.
     pub fn truncate(self: *Self, io: std.Io, node: *mod.Node, length: u64) mod.StorageError!void {
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         // Read before the lock is taken: the clock is reached through `Io`, and a
         // lock is never held across an `Io` operation.
@@ -401,7 +413,9 @@ pub const MemoryBackend = struct {
         try Self.lockExclusive(io);
         defer Self.lock.unlock(io);
 
-        if (self.staged == null) return;
+        if (self.staged == null) {
+            return;
+        }
 
         var staged = self.staged.?;
         // Cleared up front so every exit below ends the session exactly once.
@@ -441,7 +455,9 @@ pub const MemoryBackend = struct {
 
         var urls: std.ArrayList([]const u8) = .empty;
         errdefer {
-            for (urls.items) |url| self.allocator.free(url);
+            for (urls.items) |url| {
+                self.allocator.free(url);
+            }
             urls.deinit(self.allocator);
         }
 
@@ -451,7 +467,9 @@ pub const MemoryBackend = struct {
 
             var entries = Self.cache.iterator();
             while (entries.next()) |entry| {
-                if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
+                if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) {
+                    continue;
+                }
                 // Owned before it is appended, so a failed append cannot strand it
                 // outside the list the `errdefer` above releases.
                 const url = try self.allocator.dupe(u8, entry.key_ptr.*);
@@ -462,7 +480,7 @@ pub const MemoryBackend = struct {
             }
         }
 
-        return .{ .snapshot = .{
+        return mod.NodeIterator{ .snapshot = .{
             .allocator = self.allocator,
             .urls = try urls.toOwnedSlice(self.allocator),
         } };
@@ -490,7 +508,9 @@ pub const MemoryBackend = struct {
         // nor the walk over every entry lands on the hot path.
         const prefix = try self.directoryPrefix(node);
         defer self.allocator.free(prefix);
-        if (Self.hasPrefixLocked(prefix)) return;
+        if (Self.hasPrefixLocked(prefix)) {
+            return;
+        }
         return mod.StorageError.NotFound;
     }
 
@@ -503,7 +523,9 @@ pub const MemoryBackend = struct {
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
         _ = self;
-        if (Self.namesDirectory(node)) return mod.StorageError.NotADirectory;
+        if (Self.namesDirectory(node)) {
+            return mod.StorageError.NotADirectory;
+        }
 
         try Self.lockExclusive(io);
         defer Self.lock.unlock(io);
@@ -538,7 +560,9 @@ pub const MemoryBackend = struct {
     /// - `dest`: Where to move it; a populated keypath takes it inside.
     /// - Returns: The canonical address the asset landed at, owned by the caller.
     pub fn move(self: *Self, io: std.Io, node: *mod.Node, dest: *mod.Node) mod.StorageError![]u8 {
-        if (dest.scheme() != .memory) return mod.StorageError.InvalidUrl;
+        if (dest.scheme() != .memory) {
+            return mod.StorageError.InvalidUrl;
+        }
         // The root names every asset under its host; moving it is moving the store.
         if (node.path().len == 0) {
             log.debug("{s}:{d} :: refusing to move the root [{s}]", .{ @src().file, @src().line, node.urlString() });
@@ -564,7 +588,9 @@ pub const MemoryBackend = struct {
         // wins, which is a state a filesystem could not have produced but this store
         // can.
         const source_is_directory = Self.namesDirectory(node) or blk: {
-            if (Self.cache.contains(node.urlString())) break :blk false;
+            if (Self.cache.contains(node.urlString())) {
+                break :blk false;
+            }
             const prefix = try self.directoryPrefix(node);
             defer self.allocator.free(prefix);
             break :blk Self.hasPrefixLocked(prefix);
@@ -589,7 +615,9 @@ pub const MemoryBackend = struct {
         // Moving onto the asset it already names does nothing, which is what
         // `rename(2)` answers — and what stops a replace-then-delete deleting
         // exactly what it just wrote.
-        if (std.mem.eql(u8, target_url, node.urlString())) return target_url;
+        if (std.mem.eql(u8, target_url, node.urlString())) {
+            return target_url;
+        }
 
         // A destination spelled as a directory that does not exist is `mv f.txt d/`
         // with `d` absent, which is an error there and a `rename(2)` failure on disk.
@@ -644,7 +672,9 @@ pub const MemoryBackend = struct {
         try Self.lockShared(io);
         defer Self.lock.unlockShared(io);
 
-        if (Self.cache.contains(node.urlString())) return true;
+        if (Self.cache.contains(node.urlString())) {
+            return true;
+        }
 
         // Only a miss needs the implicit-directory scan, so neither the allocation
         // nor the walk over every entry lands on the hot path.
@@ -678,7 +708,9 @@ pub const MemoryBackend = struct {
         while (entries.next()) |entry| {
             // An asset whose path is the leaf, or a whole-component prefix of it,
             // stands where a directory in the chain would have to be.
-            if (!std.mem.startsWith(u8, leaf, entry.path)) continue;
+            if (!std.mem.startsWith(u8, leaf, entry.path)) {
+                continue;
+            }
             if (leaf.len == entry.path.len or leaf[entry.path.len] == '/') {
                 log.debug("{s}:{d} :: an asset occupies the directory chain [{s}] [{s}]", .{
                     @src().file, @src().line, node.urlString(), entry.path,
@@ -698,7 +730,9 @@ pub const MemoryBackend = struct {
     /// - `mode`: Accepted for the shared shape, and ignored.
     pub fn setPermissions(self: *Self, io: std.Io, node: *mod.Node, mode: u32) mod.StorageError!void {
         _ = mode;
-        if (!try self.exists(io, node)) return mod.StorageError.NotFound;
+        if (!try self.exists(io, node)) {
+            return mod.StorageError.NotFound;
+        }
     }
 
     /// Removes every asset stored beneath the keypath the address names.
@@ -734,11 +768,17 @@ pub const MemoryBackend = struct {
         // being walked, and every fallible step has to precede the first removal.
         var entries = Self.cache.iterator();
         while (entries.next()) |entry| {
-            if (std.mem.eql(u8, entry.value_ptr.path, leaf)) return mod.StorageError.NotADirectory;
-            if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) continue;
+            if (std.mem.eql(u8, entry.value_ptr.path, leaf)) {
+                return mod.StorageError.NotADirectory;
+            }
+            if (!std.mem.startsWith(u8, entry.value_ptr.path, prefix)) {
+                continue;
+            }
             try doomed.append(self.allocator, entry.key_ptr.*);
         }
-        if (doomed.items.len == 0) return mod.StorageError.NotFound;
+        if (doomed.items.len == 0) {
+            return mod.StorageError.NotFound;
+        }
 
         // Nothing below can fail.
         for (doomed.items) |key| {
@@ -858,7 +898,9 @@ pub const MemoryBackend = struct {
         defer seen.deinit(self.allocator);
         var urls: std.ArrayList([]const u8) = .empty;
         errdefer {
-            for (urls.items) |url| self.allocator.free(url);
+            for (urls.items) |url| {
+                self.allocator.free(url);
+            }
             urls.deinit(self.allocator);
         }
 
@@ -868,13 +910,19 @@ pub const MemoryBackend = struct {
 
             var entries = Self.cache.valueIterator();
             while (entries.next()) |entry| {
-                if (std.mem.eql(u8, entry.path, leaf)) return mod.StorageError.NotADirectory;
-                if (!std.mem.startsWith(u8, entry.path, prefix)) continue;
+                if (std.mem.eql(u8, entry.path, leaf)) {
+                    return mod.StorageError.NotADirectory;
+                }
+                if (!std.mem.startsWith(u8, entry.path, prefix)) {
+                    continue;
+                }
 
                 const rest = entry.path[prefix.len..];
                 const cut = std.mem.findScalar(u8, rest, '/');
                 const name = rest[0 .. cut orelse rest.len];
-                if (name.len == 0) continue;
+                if (name.len == 0) {
+                    continue;
+                }
                 const url = try mod.NodeUrl.childUrl(self.allocator, node.urlString(), name, cut != null);
                 const slot = seen.getOrPut(self.allocator, url) catch |err| {
                     self.allocator.free(url);
@@ -892,8 +940,10 @@ pub const MemoryBackend = struct {
             }
         }
 
-        if (urls.items.len == 0) return mod.StorageError.NotFound;
-        return .{ .snapshot = .{
+        if (urls.items.len == 0) {
+            return mod.StorageError.NotFound;
+        }
+        return mod.NodeIterator{ .snapshot = .{
             .allocator = self.allocator,
             .urls = try urls.toOwnedSlice(self.allocator),
         } };
@@ -919,7 +969,9 @@ pub const MemoryBackend = struct {
     /// replacement. Does nothing when no session is open. Must be called with the
     /// write lock held, or from `deinit` where there is nothing left to contend with.
     fn discard(self: *Self) void {
-        if (self.staged) |*staged| staged.deinit(Self.store_allocator);
+        if (self.staged) |*staged| {
+            staged.deinit(Self.store_allocator);
+        }
         self.staged = null;
     }
 
@@ -1043,7 +1095,9 @@ pub const MemoryBackend = struct {
     /// - Returns: The prefix, owned by the caller.
     fn directoryPrefix(self: *Self, node: *mod.Node) mod.StorageError![]const u8 {
         const path = try Self.scopedPath(self.allocator, node);
-        if (std.mem.endsWith(u8, path, "/")) return path;
+        if (std.mem.endsWith(u8, path, "/")) {
+            return path;
+        }
         defer self.allocator.free(path);
         return self.allocator.print("{s}/", .{path});
     }
@@ -1086,7 +1140,9 @@ pub const MemoryBackend = struct {
     fn hasPrefixLocked(prefix: []const u8) bool {
         var entries = Self.cache.valueIterator();
         while (entries.next()) |entry| {
-            if (std.mem.startsWith(u8, entry.path, prefix)) return true;
+            if (std.mem.startsWith(u8, entry.path, prefix)) {
+                return true;
+            }
         }
         return false;
     }
@@ -1125,7 +1181,9 @@ pub const MemoryBackend = struct {
         const cut = std.mem.findScalarLast(u8, trimmed, '/') orelse return;
         // The first separator ends the host, so a target directly under it sits at
         // the root, which has no parent to require.
-        if (cut == std.mem.findScalar(u8, trimmed, '/')) return;
+        if (cut == std.mem.findScalar(u8, trimmed, '/')) {
+            return;
+        }
         const parent = trimmed[0 .. cut + 1];
         if (!Self.hasPrefixLocked(parent)) {
             log.debug("{s}:{d} :: destination keypath absent [{s}]", .{ @src().file, @src().line, parent });
@@ -1145,7 +1203,9 @@ pub const MemoryBackend = struct {
     /// - `target_key`: The key it moves to.
     /// - `target_path`: The host-qualified path behind `target_key`.
     fn moveEntryLocked(now: i96, source_key: []const u8, target_key: []const u8, target_path: []const u8) mod.StorageError!void {
-        if (!Self.cache.contains(source_key)) return mod.StorageError.NotFound;
+        if (!Self.cache.contains(source_key)) {
+            return mod.StorageError.NotFound;
+        }
 
         const path = try Self.store_allocator.dupe(u8, target_path);
         errdefer Self.store_allocator.free(path);
@@ -1197,7 +1257,9 @@ pub const MemoryBackend = struct {
         // Replacing a populated directory is `DirNotEmpty` on a real filesystem,
         // and `DirectoryNotEmpty` has sat in the error set for exactly this since
         // before any operation raised it.
-        if (Self.hasPrefixLocked(target_prefix)) return mod.StorageError.DirectoryNotEmpty;
+        if (Self.hasPrefixLocked(target_prefix)) {
+            return mod.StorageError.DirectoryNotEmpty;
+        }
 
         var moved: std.ArrayList(MovedKey) = .empty;
         defer moved.deinit(self.allocator);
@@ -1212,7 +1274,9 @@ pub const MemoryBackend = struct {
         var entries = Self.cache.iterator();
         while (entries.next()) |item| {
             const path = item.value_ptr.path;
-            if (!std.mem.startsWith(u8, path, source_prefix)) continue;
+            if (!std.mem.startsWith(u8, path, source_prefix)) {
+                continue;
+            }
             const suffix = path[source_prefix.len..];
 
             const to = try mod.NodeUrl.childUrl(Self.store_allocator, target_url, suffix, false);
@@ -1229,7 +1293,9 @@ pub const MemoryBackend = struct {
             });
         }
 
-        if (moved.items.len == 0) return mod.StorageError.NotFound;
+        if (moved.items.len == 0) {
+            return mod.StorageError.NotFound;
+        }
         try Self.cache.ensureUnusedCapacity(Self.store_allocator, @intCast(moved.items.len));
 
         // Nothing below can fail, which is what makes the rewrite indivisible.
@@ -1396,7 +1462,9 @@ test "memory backend serialises concurrent appends into one session" {
     const bytes = try node.read(.all);
     defer allocator.free(bytes);
     try std.testing.expectEqual(8 * 500, bytes.len);
-    for (bytes) |byte| try std.testing.expectEqual('x', byte);
+    for (bytes) |byte| {
+        try std.testing.expectEqual('x', byte);
+    }
 }
 
 test "memory backend never evicts" {

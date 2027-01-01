@@ -38,7 +38,9 @@ pub const Format = enum {
         const slash = std.mem.findScalarLast(u8, path, '/');
         const name = if (slash) |index| path[index + 1 ..] else path;
         const dot = std.mem.findScalarLast(u8, name, '.') orelse return null;
-        if (dot == 0) return null;
+        if (dot == 0) {
+            return null;
+        }
         return std.meta.stringToEnum(Format, name[dot + 1 ..]);
     }
 };

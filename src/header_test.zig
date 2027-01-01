@@ -423,7 +423,15 @@ test "c surface applies a call's options to that call alone" {
     const handle: *mod.Node = @ptrCast(@alignCast(node));
     try std.testing.expectEqual(@as(u64, 0), handle.backend.https.timeout_ms);
 
-    var bounded: c.zigstorage_options = .{ .container_root = null, .bundle_path = null, .timeout_ms = 2_500, .has_timeout_ms = true, .file_root = null, .max_body_bytes = 4096, .has_max_body_bytes = true };
+    var bounded: c.zigstorage_options = .{
+        .container_root = null,
+        .bundle_path = null,
+        .timeout_ms = 2_500,
+        .has_timeout_ms = true,
+        .file_root = null,
+        .max_body_bytes = 4096,
+        .has_max_body_bytes = true,
+    };
     var first: Capture = .{};
     _ = c.zigstorage_exists(node, &bounded, &first, Capture.receive);
     try std.testing.expectEqual(@as(u64, 2_500), handle.backend.https.timeout_ms);
@@ -431,7 +439,15 @@ test "c surface applies a call's options to that call alone" {
 
     // A call that says nothing runs under the process defaults, not the previous
     // call's override — and neither does one carrying a timeout it did not flag.
-    var unflagged: c.zigstorage_options = .{ .container_root = null, .bundle_path = null, .timeout_ms = 9_000, .has_timeout_ms = false, .file_root = null, .max_body_bytes = 0, .has_max_body_bytes = false };
+    var unflagged: c.zigstorage_options = .{
+        .container_root = null,
+        .bundle_path = null,
+        .timeout_ms = 9_000,
+        .has_timeout_ms = false,
+        .file_root = null,
+        .max_body_bytes = 0,
+        .has_max_body_bytes = false,
+    };
     var second: Capture = .{};
     _ = c.zigstorage_exists(node, &unflagged, &second, Capture.receive);
     try std.testing.expectEqual(@as(u64, 0), handle.backend.https.timeout_ms);
@@ -446,7 +462,9 @@ test "c surface applies a call's options to that call alone" {
 }
 
 test "c surface drops a container override once a call stops carrying it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -460,7 +478,15 @@ test "c surface drops a container override once a call stops carrying it" {
     defer c.zigstorage_node_free(node);
     const handle: *mod.Node = @ptrCast(@alignCast(node));
 
-    var configured: c.zigstorage_options = .{ .container_root = root.ptr, .bundle_path = null, .timeout_ms = 0, .has_timeout_ms = false, .file_root = null, .max_body_bytes = 0, .has_max_body_bytes = false };
+    var configured: c.zigstorage_options = .{
+        .container_root = root.ptr,
+        .bundle_path = null,
+        .timeout_ms = 0,
+        .has_timeout_ms = false,
+        .file_root = null,
+        .max_body_bytes = 0,
+        .has_max_body_bytes = false,
+    };
     var found: Capture = .{};
     _ = c.zigstorage_exists(node, &configured, &found, Capture.receive);
     c.zigstorage_deinit();
@@ -475,7 +501,9 @@ test "c surface drops a container override once a call stops carrying it" {
 }
 
 test "c surface confines file:// beneath a root and reports port and query" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -486,7 +514,15 @@ test "c surface confines file:// beneath a root and reports port and query" {
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(null))));
     defer c.zigstorage_deinit();
 
-    var confined: c.zigstorage_options = .{ .container_root = null, .bundle_path = null, .timeout_ms = 0, .has_timeout_ms = false, .file_root = root.ptr, .max_body_bytes = 0, .has_max_body_bytes = false };
+    var confined: c.zigstorage_options = .{
+        .container_root = null,
+        .bundle_path = null,
+        .timeout_ms = 0,
+        .has_timeout_ms = false,
+        .file_root = root.ptr,
+        .max_body_bytes = 0,
+        .has_max_body_bytes = false,
+    };
     const inside = c.zigstorage_node_create("file:///inside.txt");
     defer c.zigstorage_node_free(inside);
     const escape = c.zigstorage_node_create("file:///../inside.txt");
@@ -526,7 +562,9 @@ test "c surface refuses an enum value it does not name" {
 }
 
 test "c surface creates a directory, sets its mode, and lists it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(null))));
     defer c.zigstorage_deinit();
 
@@ -638,7 +676,9 @@ test "c surface removes a tree and refuses an asset" {
 }
 
 test "c surface addresses a path, opens its file, and resolves a link to it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(null))));
     defer c.zigstorage_deinit();
 
@@ -712,13 +752,17 @@ test "c surface reports available space, and unknown where there is no volume" {
 
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, measured.code);
     try std.testing.expectEqual(mod.Platform.is_darwin, measured.present);
-    if (mod.Platform.is_darwin) try std.testing.expect(measured.value > 0);
+    if (mod.Platform.is_darwin) {
+        try std.testing.expect(measured.value > 0);
+    }
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, unknown.code);
     try std.testing.expect(!unknown.present);
 }
 
 test "c surface keeps a node's container root through a deinit" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -726,7 +770,15 @@ test "c surface keeps a node's container root through a deinit" {
     const root = try allocator.dupeSentinel(u8, scratch.base, 0);
     defer allocator.free(root);
 
-    var defaults: c.zigstorage_options = .{ .container_root = root.ptr, .bundle_path = null, .timeout_ms = 0, .has_timeout_ms = false, .file_root = null, .max_body_bytes = 0, .has_max_body_bytes = false };
+    var defaults: c.zigstorage_options = .{
+        .container_root = root.ptr,
+        .bundle_path = null,
+        .timeout_ms = 0,
+        .has_timeout_ms = false,
+        .file_root = null,
+        .max_body_bytes = 0,
+        .has_max_body_bytes = false,
+    };
     try std.testing.expectEqual(c.ZIGSTORAGE_OK, @as(c_int, @intCast(c.zigstorage_init(&defaults))));
     const node = c.zigstorage_node_create("container:///kept.txt");
     try std.testing.expect(node != null);

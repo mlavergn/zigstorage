@@ -33,7 +33,7 @@ pub const Platform = struct {
     ///
     /// - Returns: The process environment.
     pub fn processEnviron() std.process.Environ {
-        return .{ .block = .global };
+        return std.process.Environ{ .block = .global };
     }
 
     /// Spells the directory an application's container occupies.
@@ -75,7 +75,9 @@ pub const Platform = struct {
     /// - `name`: The executable's file name.
     /// - Returns: The application name, borrowed from `name`.
     pub fn executableStem(name: []const u8) []const u8 {
-        if (std.ascii.endsWithIgnoreCase(name, ".exe")) return name[0 .. name.len - ".exe".len];
+        if (std.ascii.endsWithIgnoreCase(name, ".exe")) {
+            return name[0 .. name.len - ".exe".len];
+        }
         return name;
     }
 
@@ -244,7 +246,9 @@ test "windows platform names an application without its extension" {
 
 test "windows platform puts a container under the roaming application data" {
     // Windows itself has no environment block to stand in for.
-    if (comptime mod.zigstorage.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.zigstorage.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
 
     const appdata: std.process.Environ = .{ .block = .{ .slice = &.{"APPDATA=C:\\Users\\me\\AppData\\Roaming"} } };

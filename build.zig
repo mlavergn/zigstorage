@@ -52,7 +52,9 @@ pub fn build(b: *std.Build) !void {
     //
     // `bundle://` resolves through CoreFoundation, which exists only on Darwin.
     // Both are linked on the module, not the compile step — 0.16 moved it.
-    if (target.result.os.tag != .windows) lib_mod.link_libc = true;
+    if (target.result.os.tag != .windows) {
+        lib_mod.link_libc = true;
+    }
     xcode.linkFramework(lib_mod, "CoreFoundation");
 
     const lib = b.addLibrary(.{
@@ -260,7 +262,9 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     docs_mod.addOptions("build_options", options);
-    if (target.result.os.tag != .windows) docs_mod.link_libc = true;
+    if (target.result.os.tag != .windows) {
+        docs_mod.link_libc = true;
+    }
     xcode.linkFramework(docs_mod, "CoreFoundation");
     const docs_lib = b.addLibrary(.{
         .name = "zigstorage",

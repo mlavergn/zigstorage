@@ -69,7 +69,9 @@ pub const Progress = struct {
     /// - Returns: The fraction from 0 to 1, or null while the length is unknown.
     pub fn fraction(self: *const Self) ?f64 {
         const expected = self.expected.load(.acquire);
-        if (expected == 0) return null;
+        if (expected == 0) {
+            return null;
+        }
         const transferred = self.transferred.load(.acquire);
         // A server that sent more than it announced is still finished, not past it.
         return @min(1.0, @as(f64, @floatFromInt(transferred)) / @as(f64, @floatFromInt(expected)));

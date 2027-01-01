@@ -43,9 +43,13 @@ const DiskWalk = struct {
             } orelse return null;
             // Directories are structure, not assets — only regular files are
             // enumerated, matching the Swift package.
-            if (entry.kind != .file) continue;
+            if (entry.kind != .file) {
+                continue;
+            }
             // A session's staging or a lock file, not an asset.
-            if (mod.FileBackend.isSidecarName(entry.basename)) continue;
+            if (mod.FileBackend.isSidecarName(entry.basename)) {
+                continue;
+            }
 
             self.current.clearRetainingCapacity();
             Self.writeUrl(&self.current.writer, self.base, entry.path) catch {
@@ -88,8 +92,10 @@ const DiskWalk = struct {
         // name that no node built from the same file would carry. A UNC base names
         // its server in the authority, as `initPath` spells it.
         const unc = if (mod.Platform.is_windows) mod.NodeUrl.uncPath(base) else null;
-        try writer.writeAll(if (unc) |found| found.server else mod.NodeUrl.default_host);
-        _ = try mod.NodeUrl.writeSegments(writer, if (unc) |found| found.rest else base, mod.Platform.is_windows);
+        const host = if (unc) |found| found.server else mod.NodeUrl.default_host;
+        const root = if (unc) |found| found.rest else base;
+        try writer.writeAll(host);
+        _ = try mod.NodeUrl.writeSegments(writer, root, mod.Platform.is_windows);
         _ = try mod.NodeUrl.writeSegments(writer, path, mod.Platform.is_windows);
     }
 };
@@ -116,7 +122,9 @@ const Snapshot = struct {
     ///
     /// - Returns: The next URL, borrowed until `close`, or null once exhausted.
     fn next(self: *Self) ?[]const u8 {
-        if (self.index >= self.urls.len) return null;
+        if (self.index >= self.urls.len) {
+            return null;
+        }
         defer self.index += 1;
         return self.urls[self.index];
     }
@@ -127,7 +135,9 @@ const Snapshot = struct {
     /// lock could be released before the first `next`, and this is what pays for
     /// that copy.
     fn close(self: *Self) void {
-        for (self.urls) |url| self.allocator.free(url);
+        for (self.urls) |url| {
+            self.allocator.free(url);
+        }
         self.allocator.free(self.urls);
         self.urls = &.{};
         self.index = 0;

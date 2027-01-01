@@ -913,7 +913,9 @@ fn Context(comptime Backend: type) type {
         fn availableSpaceCreatesNothing(self: *const Self) !void {
             var absent = try self.node("space-absent/leaf.bin");
             defer absent.deinit();
-            if (try self.backend.availableSpace(self.io, &absent)) |free| try std.testing.expect(free > 0);
+            if (try self.backend.availableSpace(self.io, &absent)) |free| {
+                try std.testing.expect(free > 0);
+            }
             try std.testing.expect(!try self.backend.exists(self.io, &absent));
         }
 
@@ -987,7 +989,12 @@ fn Context(comptime Backend: type) type {
 
             try self.backend.openExclusive(self.io, &asset);
             defer self.backend.close(self.io);
-            var writer: ExclusiveWriter(Backend) = .{ .backend = other, .allocator = self.allocator, .io = self.io, .node = &second };
+            var writer: ExclusiveWriter(Backend) = .{
+                .backend = other,
+                .allocator = self.allocator,
+                .io = self.io,
+                .node = &second,
+            };
             var task = try self.io.concurrent(ExclusiveWriter(Backend).run, .{&writer});
             // On a failure, the lock goes and the writer is waited out, so it never
             // outlives `writer` and `second`.
@@ -1016,7 +1023,12 @@ fn Context(comptime Backend: type) type {
 
             try self.backend.openExclusive(self.io, &asset);
             errdefer self.backend.close(self.io);
-            var writer: ExclusiveWriter(Backend) = .{ .backend = other, .allocator = self.allocator, .io = self.io, .node = &second };
+            var writer: ExclusiveWriter(Backend) = .{
+                .backend = other,
+                .allocator = self.allocator,
+                .io = self.io,
+                .node = &second,
+            };
             var task = try self.io.concurrent(ExclusiveWriter(Backend).run, .{&writer});
             // On a failure, the lock goes and the writer is waited out, so it never
             // outlives `writer` and `second`.
@@ -1143,7 +1155,9 @@ fn Context(comptime Backend: type) type {
 
             var urls: std.ArrayList([]const u8) = .empty;
             errdefer {
-                for (urls.items) |url| self.allocator.free(url);
+                for (urls.items) |url| {
+                    self.allocator.free(url);
+                }
                 urls.deinit(self.allocator);
             }
             while (try listing.next()) |url| {
@@ -1158,7 +1172,9 @@ fn Context(comptime Backend: type) type {
         ///
         /// - `urls`: The collected URLs.
         fn freeListing(self: *const Self, urls: [][]const u8) void {
-            for (urls) |url| self.allocator.free(url);
+            for (urls) |url| {
+                self.allocator.free(url);
+            }
             self.allocator.free(urls);
         }
 

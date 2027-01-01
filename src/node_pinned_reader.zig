@@ -61,17 +61,24 @@ pub const NodePinnedReader = struct {
             mod.StorageError.Unsupported => null,
             else => return err,
         };
-        return .{
+        return Self{
             .node = node,
             .file = file,
             .offset = offset,
-            .interface = .{ .vtable = &.{ .stream = Self.stream, .readVec = Self.readVec }, .buffer = buffer, .seek = 0, .end = 0 },
+            .interface = .{
+                .vtable = &.{ .stream = Self.stream, .readVec = Self.readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
         };
     }
 
     /// Closes the file; the reader reads nothing more.
     pub fn deinit(self: *Self) void {
-        if (self.file) |file| file.close(self.node.io);
+        if (self.file) |file| {
+            file.close(self.node.io);
+        }
         self.file = null;
     }
 
@@ -127,10 +134,16 @@ pub const NodePinnedReader = struct {
         const count, const data_size = try r.writableVector(&vectors, data);
         const destinations = vectors[0..count];
         var room: usize = 0;
-        for (destinations) |destination| room += destination.len;
-        if (room == 0) return 0;
+        for (destinations) |destination| {
+            room += destination.len;
+        }
+        if (room == 0) {
+            return 0;
+        }
         const read = try self.fill(destinations);
-        if (read == 0) return error.EndOfStream;
+        if (read == 0) {
+            return error.EndOfStream;
+        }
         self.offset += read;
         // What went past `data` landed in the buffer, after what it held.
         if (read > data_size) {
@@ -150,9 +163,13 @@ pub const NodePinnedReader = struct {
         const self: *Self = @alignCast(@fieldParentPtr("interface", r));
         const dest = limit.slice(try w.writableSliceGreedy(1));
         // Nothing asked for is nothing delivered — not the end of the stream.
-        if (dest.len == 0) return 0;
+        if (dest.len == 0) {
+            return 0;
+        }
         const read = try self.fill(&.{dest});
-        if (read == 0) return error.EndOfStream;
+        if (read == 0) {
+            return error.EndOfStream;
+        }
         w.advance(read);
         self.offset += read;
         return read;
@@ -163,7 +180,9 @@ pub const NodePinnedReader = struct {
 // Unit Tests
 
 test "node pinned reader pulls a file whole, from an offset, and after a seek" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -201,7 +220,9 @@ test "node pinned reader pulls a file whole, from an offset, and after a seek" {
 }
 
 test "node pinned reader reads what a file gains in place after reaching its end" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -226,7 +247,9 @@ test "node pinned reader reads what a file gains in place after reaching its end
 }
 
 test "node pinned reader keeps reading the file it opened across a commit" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     var node = try scratch.node("replaced.bin");
@@ -276,7 +299,9 @@ test "node pinned reader reads by ranges where the scheme has no file" {
 }
 
 test "node pinned reader fails a missing file at once" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     var missing = try scratch.node("missing.bin");

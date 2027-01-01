@@ -194,7 +194,7 @@ pub const FileBackend = struct {
     /// - `environ`: Process environment, read only to resolve a `~` address.
     /// - Returns: The initialised value.
     pub fn init(allocator: std.mem.Allocator, environ: std.process.Environ) Self {
-        return .{ .allocator = allocator, .environ = environ };
+        return Self{ .allocator = allocator, .environ = environ };
     }
 
     /// Creates a backend confined to `root`.
@@ -217,7 +217,7 @@ pub const FileBackend = struct {
     /// - `root`: Directory every address resolves beneath.
     /// - Returns: The initialised value.
     pub fn initRooted(allocator: std.mem.Allocator, root: []const u8) Self {
-        return .{ .allocator = allocator, .root = root };
+        return Self{ .allocator = allocator, .root = root };
     }
 
     /// Confines this backend to `path`, or releases it back to the whole filesystem.
@@ -237,12 +237,14 @@ pub const FileBackend = struct {
         // The FFI states a root on every call, so an unchanged one is the common
         // case and costs no swap.
         const unchanged = if (self.root) |current|
-            (if (copy) |next| std.mem.eql(u8, current, next) else false)
+            copy != null and std.mem.eql(u8, current, copy.?)
         else
             copy == null;
         if (unchanged) {
             self.root_lock.unlock(io);
-            if (copy) |text| self.allocator.free(text);
+            if (copy) |text| {
+                self.allocator.free(text);
+            }
             return;
         }
         const previous = if (self.owns_root) self.root else null;
@@ -250,7 +252,9 @@ pub const FileBackend = struct {
         self.owns_root = copy != null;
         self.root_lock.unlock(io);
         // No reader borrows `root`, so the old one can go as soon as it is unseen.
-        if (previous) |old| self.allocator.free(old);
+        if (previous) |old| {
+            self.allocator.free(old);
+        }
     }
 
     /// Copies the root this backend is confined to, or reports there is none.
@@ -269,7 +273,11 @@ pub const FileBackend = struct {
     /// Dropping a session rather than committing it is the safe default: an
     /// uncommitted replacement was never promised to anyone.
     pub fn deinit(self: *Self) void {
-        if (self.owns_root) if (self.root) |old| self.allocator.free(old);
+        if (self.owns_root) {
+            if (self.root) |old| {
+                self.allocator.free(old);
+            }
+        }
         self.owns_root = false;
         self.root = null;
         // Unlocked, unlike `close`: the backend is being destroyed, so anything
@@ -286,7 +294,9 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to replace.
     pub fn open(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
         const path = try self.absolutePath(io, node);
         return self.stage(io, node, path, null);
     }
@@ -311,7 +321,9 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to replace.
     pub fn openExclusive(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
         {
             // Refused before the wait: a second lock from this node would wait
             // on its own first one for ever.
@@ -380,17 +392,27 @@ pub const FileBackend = struct {
             }) catch |err| {
                 self.allocator.free(temp);
                 attempts += 1;
-                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) continue;
+                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) {
+                    continue;
+                }
                 return Self.mapError(err);
             };
             // `umask` can only narrow the create, so the exact mode is set as well.
-            if (wanted) |permissions| file.setPermissions(io, permissions) catch |err| {
-                file.close(io);
-                Self.discardTemp(io, temp);
-                self.allocator.free(temp);
-                return Self.mapError(err);
+            if (wanted) |permissions| {
+                file.setPermissions(io, permissions) catch |err| {
+                    file.close(io);
+                    Self.discardTemp(io, temp);
+                    self.allocator.free(temp);
+                    return Self.mapError(err);
+                };
+            }
+            self.staged = .{
+                .temp_path = temp,
+                .dest_path = path,
+                .file = file,
+                .io = io,
+                .exclusive = exclusive,
             };
-            self.staged = .{ .temp_path = temp, .dest_path = path, .file = file, .io = io, .exclusive = exclusive };
             return;
         }
     }
@@ -444,13 +466,17 @@ pub const FileBackend = struct {
 
         const stat = file.stat(io) catch |err| return Self.mapError(err);
         // procfs and sysfs files report size 0 and still have contents.
-        if (stat.size == 0) return self.readUnsized(io, file, range);
+        if (stat.size == 0) {
+            return self.readUnsized(io, file, range);
+        }
         const clamped = range.clamp(stat.size);
         const count: usize = @intCast(clamped.count);
 
         const bytes = try self.allocator.alloc(u8, count);
         errdefer self.allocator.free(bytes);
-        if (count == 0) return bytes;
+        if (count == 0) {
+            return bytes;
+        }
 
         const read_count = file.readPositionalAll(io, bytes, clamped.start) catch |err| {
             return Self.mapError(err);
@@ -460,7 +486,9 @@ pub const FileBackend = struct {
         // sizes the release from the slice it is given — returning a prefix of a
         // larger allocation would release the wrong size. `errdefer` covers the
         // original if the shrink fails.
-        if (read_count == bytes.len) return bytes;
+        if (read_count == bytes.len) {
+            return bytes;
+        }
         return self.allocator.realloc(bytes, read_count);
     }
 
@@ -482,7 +510,9 @@ pub const FileBackend = struct {
         while (bytes.items.len < limit) {
             const want = @min(chunk.len, limit - bytes.items.len);
             const count = file.readPositional(io, &.{chunk[0..want]}, offset) catch |err| return Self.mapError(err);
-            if (count == 0) break;
+            if (count == 0) {
+                break;
+            }
             try bytes.appendSlice(self.allocator, chunk[0..count]);
             offset += count;
         }
@@ -516,7 +546,9 @@ pub const FileBackend = struct {
             const got = file.readPositionalAll(io, buffer[0..want], offset) catch |err| {
                 return Self.mapError(err);
             };
-            if (got == 0) break;
+            if (got == 0) {
+                break;
+            }
             sink.writeAll(buffer[0..got]) catch |err| {
                 log.debug("{s}:{d} :: stream failed [{t}]", .{ @src().file, @src().line, err });
                 return mod.StorageError.Permanent;
@@ -675,7 +707,9 @@ pub const FileBackend = struct {
                 self.staged = null;
                 defer {
                     // After the commit, or its failure: the lock outlasts the write.
-                    if (staged.exclusive) |held| held.close(io);
+                    if (staged.exclusive) |held| {
+                        held.close(io);
+                    }
                     self.allocator.free(staged.temp_path);
                     self.allocator.free(staged.dest_path);
                 }
@@ -716,7 +750,7 @@ pub const FileBackend = struct {
         };
         errdefer dir.close(io);
 
-        return .{ .disk = .{
+        return mod.NodeIterator{ .disk = .{
             .allocator = self.allocator,
             .io = io,
             .dir = dir,
@@ -766,7 +800,9 @@ pub const FileBackend = struct {
     /// - `io`: I/O implementation the operation runs under.
     /// - `node`: The asset to delete.
     pub fn remove(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
 
         const path = try self.absoluteLinkPath(io, node);
         defer self.allocator.free(path);
@@ -775,7 +811,9 @@ pub const FileBackend = struct {
         // is, so a dangling one — which a following stat reports as absent — can be
         // removed, and so can one pointing at a directory, as `rm` would.
         const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return Self.mapError(err);
-        if (stat.kind == .directory) return mod.StorageError.NotADirectory;
+        if (stat.kind == .directory) {
+            return mod.StorageError.NotADirectory;
+        }
 
         std.Io.Dir.deleteFileAbsolute(io, path) catch |err| return Self.mapError(err);
     }
@@ -816,9 +854,13 @@ pub const FileBackend = struct {
             .file => |*backend| try backend.rootCopy(io),
             else => return mod.StorageError.InvalidUrl,
         };
-        defer if (dest_root) |text| self.allocator.free(text);
+        defer if (dest_root) |text| {
+            self.allocator.free(text);
+        };
         const own_root = try self.rootCopy(io);
-        defer if (own_root) |text| self.allocator.free(text);
+        defer if (own_root) |text| {
+            self.allocator.free(text);
+        };
         if (!Self.sameRoot(own_root, dest_root)) {
             log.debug("{s}:{d} :: move between differently rooted backends", .{ @src().file, @src().line });
             return mod.StorageError.InvalidUrl;
@@ -841,7 +883,9 @@ pub const FileBackend = struct {
         // paths are not so forgiving — a copy-then-delete would delete exactly what
         // it had just written. Compared after resolution, because nesting is what
         // makes two different-looking addresses converge on one asset.
-        if (std.mem.eql(u8, source_path, target.path)) return target.url;
+        if (std.mem.eql(u8, source_path, target.path)) {
+            return target.url;
+        }
 
         // A directory cannot move inside itself — `rename(2)` refuses it with
         // `EINVAL`, which reaches no storage error of its own — so it is refused
@@ -954,7 +998,9 @@ pub const FileBackend = struct {
         const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
-        if (try Self.statPath(io, path) == null) return mod.StorageError.NotFound;
+        if (try Self.statPath(io, path) == null) {
+            return mod.StorageError.NotFound;
+        }
         try mod.Platform.setMode(io, path, mode);
     }
 
@@ -996,7 +1042,9 @@ pub const FileBackend = struct {
         const stat = std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false }) catch |err| {
             return Self.mapError(err);
         };
-        if (stat.kind != .directory) return mod.StorageError.NotADirectory;
+        if (stat.kind != .directory) {
+            return mod.StorageError.NotADirectory;
+        }
 
         // `deleteTree` opens every subdirectory without following links and unlinks
         // a link as the entry it is, which is what keeps the removal inside the tree.
@@ -1022,7 +1070,9 @@ pub const FileBackend = struct {
     /// - `options`: The mode, and whether to create or truncate.
     /// - Returns: The open file; the caller must close it.
     pub fn openFile(self: *Self, io: std.Io, node: *mod.Node, options: mod.OpenFileOptions) mod.StorageError!std.Io.File {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
         const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
 
@@ -1041,8 +1091,12 @@ pub const FileBackend = struct {
                 defer made.close(io);
                 // `umask` can only narrow the create, so the exact mode is set as
                 // well, on the handle rather than by a path that could be swapped.
-                if (permissions) |exact| made.setPermissions(io, exact) catch |err| return Self.mapError(err);
-            } else |err| if (err != error.PathAlreadyExists) return Self.mapError(err);
+                if (permissions) |exact| {
+                    made.setPermissions(io, exact) catch |err| return Self.mapError(err);
+                }
+            } else |err| if (err != error.PathAlreadyExists) {
+                return Self.mapError(err);
+            }
         }
 
         const file = std.Io.Dir.openFileAbsolute(io, path, .{
@@ -1053,7 +1107,9 @@ pub const FileBackend = struct {
 
         switch (options.mode) {
             .read => {},
-            .write => if (options.truncate) file.setLength(io, 0) catch |err| return Self.mapError(err),
+            .write => if (options.truncate) {
+                file.setLength(io, 0) catch |err| return Self.mapError(err);
+            },
             .append => {
                 // `stat`, not `length`: Zig's `File.length` calls the raw `statx`
                 // syscall, which Linux before 4.11 lacks (`ENOSYS`, an Android TV on
@@ -1085,7 +1141,9 @@ pub const FileBackend = struct {
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
         const confined = try self.rootCopy(io);
-        defer if (confined) |root| self.allocator.free(root);
+        defer if (confined) |root| {
+            self.allocator.free(root);
+        };
         if (confined) |root| {
             const inside = try self.beneath(io, root, real);
             mod.NodeUrl.writePathUrl(&text.writer, "file", inside, is_directory) catch return mod.StorageError.OutOfMemory;
@@ -1106,7 +1164,9 @@ pub const FileBackend = struct {
     ///   by the caller; null when the entry is not a link. `NotFound` when
     ///   nothing is there, `Permanent` for a target of `link_target_bytes` or more.
     pub fn readLink(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!?[]u8 {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
         const path = try self.absoluteLinkPath(io, node);
         defer self.allocator.free(path);
         // One call answers both questions: an entry that is no link is `NotLink`,
@@ -1138,8 +1198,12 @@ pub const FileBackend = struct {
     /// - `node`: The address the link takes.
     /// - `target`: What the link points at; empty is `InvalidUrl`.
     pub fn createLink(self: *Self, io: std.Io, node: *mod.Node, target: []const u8) mod.StorageError!void {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
-        if (target.len == 0) return mod.StorageError.InvalidUrl;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
+        if (target.len == 0) {
+            return mod.StorageError.InvalidUrl;
+        }
         if (try self.rootCopy(io)) |root| {
             defer self.allocator.free(root);
             log.debug("{s}:{d} :: no links inside a root [{s}] [{s}]", .{ @src().file, @src().line, root, node.urlString() });
@@ -1148,7 +1212,9 @@ pub const FileBackend = struct {
         const path = try self.absoluteLinkPath(io, node);
         defer self.allocator.free(path);
         if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| {
-            if (stat.kind == .directory) return mod.StorageError.NotADirectory;
+            if (stat.kind == .directory) {
+                return mod.StorageError.NotADirectory;
+            }
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => return Self.mapError(err),
@@ -1161,7 +1227,9 @@ pub const FileBackend = struct {
             std.Io.Dir.cwd().symLink(io, target, candidate, .{}) catch |err| {
                 self.allocator.free(candidate);
                 attempts += 1;
-                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) continue;
+                if (err == error.PathAlreadyExists and attempts < Self.temp_attempts) {
+                    continue;
+                }
                 return Self.mapError(err);
             };
             break candidate;
@@ -1203,7 +1271,9 @@ pub const FileBackend = struct {
     pub fn beneath(self: *Self, io: std.Io, root: []const u8, real: []const u8) mod.StorageError![]const u8 {
         const real_root = std.Io.Dir.realPathFileAbsoluteAlloc(io, root, self.allocator) catch |err| return Self.mapError(err);
         defer self.allocator.free(real_root);
-        if (std.mem.eql(u8, real, real_root)) return real[real.len..];
+        if (std.mem.eql(u8, real, real_root)) {
+            return real[real.len..];
+        }
         if (!Self.isInside(real_root, real)) {
             log.debug("{s}:{d} :: links lead out of the root [{s}] [{s}]", .{ @src().file, @src().line, root, real });
             return mod.StorageError.InvalidUrl;
@@ -1249,7 +1319,9 @@ pub const FileBackend = struct {
                 else => return Self.mapError(err),
             };
             defer self.allocator.free(real);
-            if (std.mem.eql(u8, real, real_root) or Self.isInside(real_root, real)) return;
+            if (std.mem.eql(u8, real, real_root) or Self.isInside(real_root, real)) {
+                return;
+            }
             log.debug("{s}:{d} :: links lead out of the root [{s}] [{s}]", .{ @src().file, @src().line, root, real });
             return mod.StorageError.InvalidUrl;
         }
@@ -1265,8 +1337,12 @@ pub const FileBackend = struct {
     /// - `real`: The real path to place.
     /// - Returns: Whether `real` is beneath `real_root`.
     fn isInside(real_root: []const u8, real: []const u8) bool {
-        if (!std.mem.startsWith(u8, real, real_root) or real.len == real_root.len) return false;
-        if (real_root.len > 0 and std.Io.Dir.path.isSep(real_root[real_root.len - 1])) return true;
+        if (!std.mem.startsWith(u8, real, real_root) or real.len == real_root.len) {
+            return false;
+        }
+        if (real_root.len > 0 and std.Io.Dir.path.isSep(real_root[real_root.len - 1])) {
+            return true;
+        }
         return std.Io.Dir.path.isSep(real[real_root.len]);
     }
 
@@ -1291,10 +1367,16 @@ pub const FileBackend = struct {
     /// - Returns: Whether it is named as a lock file.
     pub fn isLockName(name: []const u8) bool {
         const hex_length = 2 * Self.lock_hash_bytes;
-        if (name.len != Self.temp_prefix.len + hex_length + Self.lock_suffix.len) return false;
-        if (!std.mem.startsWith(u8, name, Self.temp_prefix) or !std.mem.endsWith(u8, name, Self.lock_suffix)) return false;
+        if (name.len != Self.temp_prefix.len + hex_length + Self.lock_suffix.len) {
+            return false;
+        }
+        if (!std.mem.startsWith(u8, name, Self.temp_prefix) or !std.mem.endsWith(u8, name, Self.lock_suffix)) {
+            return false;
+        }
         for (name[Self.temp_prefix.len..][0..hex_length]) |digit| {
-            if (!std.ascii.isHex(digit)) return false;
+            if (!std.ascii.isHex(digit)) {
+                return false;
+            }
         }
         return true;
     }
@@ -1357,15 +1439,21 @@ pub const FileBackend = struct {
 
         var names: std.ArrayList([]const u8) = .empty;
         defer {
-            for (names.items) |name| self.allocator.free(name);
+            for (names.items) |name| {
+                self.allocator.free(name);
+            }
             names.deinit(self.allocator);
         }
         var entries = dir.iterate();
         while (true) {
             const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
             // A filesystem that reports no kind is stat'd below, like any other entry.
-            if (!Self.isTempKind(entry.kind) and entry.kind != .unknown) continue;
-            if (!Self.isTempName(entry.name)) continue;
+            if (!Self.isTempKind(entry.kind) and entry.kind != .unknown) {
+                continue;
+            }
+            if (!Self.isTempName(entry.name)) {
+                continue;
+            }
             const name = try self.allocator.dupe(u8, entry.name);
             errdefer self.allocator.free(name);
             try names.append(self.allocator, name);
@@ -1376,8 +1464,12 @@ pub const FileBackend = struct {
         for (names.items) |name| {
             // `Dir.statFile` goes through libc's `fstatat` where `statx` is missing.
             const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch continue;
-            if (!Self.isTempKind(stat.kind)) continue;
-            if (stat.mtime.durationTo(now).nanoseconds < older_than.nanoseconds) continue;
+            if (!Self.isTempKind(stat.kind)) {
+                continue;
+            }
+            if (stat.mtime.durationTo(now).nanoseconds < older_than.nanoseconds) {
+                continue;
+            }
             dir.deleteFile(io, name) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return Self.mapError(err),
@@ -1411,14 +1503,18 @@ pub const FileBackend = struct {
 
         var urls: std.ArrayList([]const u8) = .empty;
         errdefer {
-            for (urls.items) |url| self.allocator.free(url);
+            for (urls.items) |url| {
+                self.allocator.free(url);
+            }
             urls.deinit(self.allocator);
         }
 
         var entries = dir.iterate();
         while (true) {
             const entry = (entries.next(io) catch |err| return Self.mapError(err)) orelse break;
-            if (Self.isSidecarName(entry.name)) continue;
+            if (Self.isSidecarName(entry.name)) {
+                continue;
+            }
             const is_directory = switch (entry.kind) {
                 .directory => true,
                 // Resolved through, so a link to a directory lists as the directory
@@ -1431,7 +1527,7 @@ pub const FileBackend = struct {
             try urls.append(self.allocator, url);
         }
 
-        return .{ .snapshot = .{
+        return mod.NodeIterator{ .snapshot = .{
             .allocator = self.allocator,
             .urls = try urls.toOwnedSlice(self.allocator),
         } };
@@ -1470,12 +1566,18 @@ pub const FileBackend = struct {
         // separator too — `%5C` decodes into one — so `..\..\x` is three segments
         // there, not one name.
         const separators: []const u8 = if (windows) "/\\" else "/";
-        if (path.len > 0 and std.mem.findScalar(u8, separators, path[0]) != null) return false;
-        if (windows and std.mem.findScalar(u8, path, ':') != null) return false;
+        if (path.len > 0 and std.mem.findScalar(u8, separators, path[0]) != null) {
+            return false;
+        }
+        if (windows and std.mem.findScalar(u8, path, ':') != null) {
+            return false;
+        }
 
         var walk = std.mem.splitAny(u8, path, separators);
         while (walk.next()) |segment| {
-            if (std.mem.eql(u8, segment, "..")) return false;
+            if (std.mem.eql(u8, segment, "..")) {
+                return false;
+            }
         }
         return true;
     }
@@ -1552,7 +1654,9 @@ pub const FileBackend = struct {
     /// - Returns: An open file; the caller must close it. `Unsupported` for a named
     ///   pipe, which holds no bytes to read by position.
     fn openRead(io: std.Io, node: *mod.Node, path: []const u8) mod.StorageError!std.Io.File {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
         // Examined before the open: opening a FIFO blocks until a writer appears.
         const stat = try Self.statPath(io, path) orelse return mod.StorageError.NotFound;
         if (stat.kind == .named_pipe) {
@@ -1573,7 +1677,9 @@ pub const FileBackend = struct {
     /// - `node`: The asset being opened.
     /// - Returns: An open file; the caller must close it.
     fn openMutable(self: *Self, io: std.Io, node: *mod.Node) mod.StorageError!std.Io.File {
-        if (node.isDirectory()) return mod.StorageError.NotADirectory;
+        if (node.isDirectory()) {
+            return mod.StorageError.NotADirectory;
+        }
 
         const path = try self.absolutePath(io, node);
         defer self.allocator.free(path);
@@ -1645,7 +1751,9 @@ pub const FileBackend = struct {
     /// - Returns: The path without trailing separators, borrowed from `path`.
     fn withoutTrailingSeparator(path: []const u8) []const u8 {
         const trimmed = std.mem.trimEnd(u8, path, "/");
-        if (trimmed.len == 0) return path[0..@min(path.len, 1)];
+        if (trimmed.len == 0) {
+            return path[0..@min(path.len, 1)];
+        }
         return trimmed;
     }
 
@@ -1664,7 +1772,9 @@ pub const FileBackend = struct {
         // needs nothing; a dangling link or a link to an asset still falls
         // through and is refused there.
         if (std.Io.Dir.cwd().statFile(io, parent, .{})) |stat| {
-            if (stat.kind == .directory) return;
+            if (stat.kind == .directory) {
+                return;
+            }
         } else |_| {}
         std.Io.Dir.cwd().createDirPath(io, parent) catch |err| {
             log.debug("{s}:{d} :: cannot create parent [{s}] [{t}]", .{
@@ -1691,7 +1801,9 @@ pub const FileBackend = struct {
     /// - Returns: The path beneath the home directory, borrowed from `node`, or null
     ///   when the address names no home. An empty result is the home itself.
     fn homeRelative(node: *mod.Node) ?[]const u8 {
-        if (!std.mem.eql(u8, node.host(), "~")) return null;
+        if (!std.mem.eql(u8, node.host(), "~")) {
+            return null;
+        }
         return node.path();
     }
 
@@ -1713,7 +1825,9 @@ pub const FileBackend = struct {
 
         // A home that ends in a separator would otherwise double it on the join.
         const base = std.mem.trimEnd(u8, home, "/\\");
-        if (rest.len == 0) return self.allocator.dupe(u8, base);
+        if (rest.len == 0) {
+            return self.allocator.dupe(u8, base);
+        }
         return self.allocator.print("{s}/{s}", .{ base, rest });
     }
 
@@ -1736,7 +1850,9 @@ pub const FileBackend = struct {
     /// - `right`: The other backend's root, or null when it is unconfined.
     /// - Returns: Whether both address the same subtree.
     fn sameRoot(left: ?[]const u8, right: ?[]const u8) bool {
-        if (left == null and right == null) return true;
+        if (left == null and right == null) {
+            return true;
+        }
         const one = left orelse return false;
         const other = right orelse return false;
         return std.mem.eql(u8, one, other);
@@ -1775,7 +1891,7 @@ pub const FileBackend = struct {
             const path = self.allocator.dupe(u8, dest_path) catch {
                 return mod.StorageError.OutOfMemory;
             };
-            return .{ .url = url, .path = path };
+            return ResolvedTarget{ .url = url, .path = path };
         }
 
         // The source's own name is what it keeps on the way in, which is the whole
@@ -1786,7 +1902,7 @@ pub const FileBackend = struct {
         const path = self.allocator.print("{s}/{s}", .{
             std.mem.trimEnd(u8, dest_path, "/"), name,
         }) catch return mod.StorageError.OutOfMemory;
-        return .{ .url = url, .path = path };
+        return ResolvedTarget{ .url = url, .path = path };
     }
 
     /// Fails unless the path's parent directory already exists.
@@ -1803,7 +1919,9 @@ pub const FileBackend = struct {
             log.debug("{s}:{d} :: destination parent absent [{s}]", .{ @src().file, @src().line, parent });
             return mod.StorageError.NotFound;
         };
-        if (stat.kind != .directory) return mod.StorageError.NotADirectory;
+        if (stat.kind != .directory) {
+            return mod.StorageError.NotADirectory;
+        }
     }
 
     /// Moves an asset whose two paths sit on different filesystems.
@@ -1861,7 +1979,9 @@ pub const FileBackend = struct {
                 const count = source.readPositionalAll(io, &buffer, offset) catch |err| {
                     return Self.mapError(err);
                 };
-                if (count == 0) break;
+                if (count == 0) {
+                    break;
+                }
                 staged.writePositionalAll(io, buffer[0..count], offset) catch |err| {
                     return Self.mapError(err);
                 };
@@ -1976,7 +2096,9 @@ pub const FileBackend = struct {
         // is still open. `save` orders its failure path the same way.
         staged.file.close(staged.io);
         Self.discardTemp(staged.io, staged.temp_path);
-        if (staged.exclusive) |held| held.close(staged.io);
+        if (staged.exclusive) |held| {
+            held.close(staged.io);
+        }
         self.allocator.free(staged.temp_path);
         self.allocator.free(staged.dest_path);
     }
@@ -2037,7 +2159,9 @@ pub const FileBackend = struct {
     /// - Returns: The permissions, or null for the platform default.
     fn tempPermissions(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?std.Io.File.Permissions {
         if (try Self.statPath(io, path)) |stat| {
-            if (stat.kind == .file) return stat.permissions;
+            if (stat.kind == .file) {
+                return stat.permissions;
+            }
         }
         return Self.createPermissions(node);
     }
@@ -2080,7 +2204,9 @@ pub const FileBackend = struct {
                 .permissions = mod.Platform.filePermissions(made_mode),
             })) |made| {
                 made.close(io);
-            } else |err| if (err != error.PathAlreadyExists) return Self.mapError(err);
+            } else |err| if (err != error.PathAlreadyExists) {
+                return Self.mapError(err);
+            }
 
             // Gone again since the create (a `removeTree`) leaves null: made again.
             if (try Self.openLock(io, lock_path)) |held| {
@@ -2102,7 +2228,9 @@ pub const FileBackend = struct {
     ///   decides, or the platform has no POSIX mode.
     fn lockBasis(io: std.Io, node: *const mod.Node, path: []const u8) mod.StorageError!?u32 {
         if (try Self.statPath(io, path)) |stat| {
-            if (stat.kind == .file) return mod.Platform.permissionMode(stat.permissions);
+            if (stat.kind == .file) {
+                return mod.Platform.permissionMode(stat.permissions);
+            }
         }
         return node.create_mode;
     }
@@ -2119,7 +2247,9 @@ pub const FileBackend = struct {
         var mode: u32 = 0o600;
         // The write bit of the group, then of others.
         for ([_]u5{ 3, 0 }) |shift| {
-            if (asset & (@as(u32, 0o2) << shift) != 0) mode |= @as(u32, 0o6) << shift;
+            if (asset & (@as(u32, 0o2) << shift) != 0) {
+                mode |= @as(u32, 0o6) << shift;
+            }
         }
         return mode;
     }
@@ -2141,7 +2271,9 @@ pub const FileBackend = struct {
         };
         const current = mod.Platform.permissionMode(stat.permissions) orelse return;
         const wanted = Self.lockMode(basis orelse current);
-        if (current == wanted) return;
+        if (current == wanted) {
+            return;
+        }
         lock.setPermissions(io, mod.Platform.filePermissions(wanted)) catch |err| {
             log.debug("{s}:{d} :: lock mode kept [{s}] [{t}]", .{ @src().file, @src().line, lock_path, err });
         };
@@ -2265,7 +2397,9 @@ pub const FileBackend = struct {
         // Unrooted, so a home address has somewhere to go. Only a leading `~` is a
         // home: one further along is an ordinary directory whose name happens to be
         // a tilde, exactly as a shell reads it.
-        if (Self.homeRelative(node)) |rest| return self.expandHome(rest);
+        if (Self.homeRelative(node)) |rest| {
+            return self.expandHome(rest);
+        }
 
         // `Node.path` strips the leading separator; on POSIX the resource is
         // rooted, while a Windows URL already carries its drive letter — or names a
@@ -2417,7 +2551,9 @@ fn modeOf(io: std.Io, path: []const u8) !u32 {
 }
 
 test "file backend creates a directory tree with an exact leaf mode" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2478,7 +2614,9 @@ test "file backend refuses a directory where an asset stands" {
 }
 
 test "file backend sets the mode of an asset and a directory" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2554,7 +2692,9 @@ test "file backend removes only stale temp files, one level deep" {
 }
 
 test "file backend removes a stale temp link without following it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2618,7 +2758,11 @@ test "file backend lists one level, marking directories" {
         defer child.deinit();
         // Not recursive: the nested asset never appears.
         try std.testing.expect(std.mem.find(u8, url, "inner.txt") == null);
-        if (child.isDirectory()) directories += 1 else files += 1;
+        if (child.isDirectory()) {
+            directories += 1;
+        } else {
+            files += 1;
+        }
     }
     try std.testing.expectEqual(1, files);
     try std.testing.expectEqual(2, directories);
@@ -2630,7 +2774,9 @@ test "file backend lists one level, marking directories" {
 }
 
 test "file backend removes a tree without following a link out of it" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2733,7 +2879,9 @@ test "file backend creates missing parent directories" {
 }
 
 test "file backend stores beneath a parent that is a link to a directory" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -2900,7 +3048,9 @@ test "file backend does not populate attributes on write" {
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "file backend refuses to read a named pipe rather than wait for a writer" {
-    if (mod.Platform.is_windows) return error.SkipZigTest;
+    if (mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -2965,7 +3115,9 @@ test "file backend reads a slice without loading the whole file" {
 
     const payload = try allocator.alloc(u8, 200 * 1024);
     defer allocator.free(payload);
-    for (payload, 0..) |*byte, index| byte.* = @intCast(index % 251);
+    for (payload, 0..) |*byte, index| {
+        byte.* = @intCast(index % 251);
+    }
     try backend.open(io, &node);
     try backend.append(io, &node, payload);
     try backend.save(io, &node);
@@ -3151,13 +3303,15 @@ const HomeEnviron = struct {
     /// - `home`: The directory `HOME` names.
     /// - Returns: The initialised value; `SkipZigTest` on Windows.
     fn init(allocator: std.mem.Allocator, home: []const u8) !Self {
-        if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+        if (comptime mod.Platform.is_windows) {
+            return error.SkipZigTest;
+        }
         const entry = try allocator.printSentinel("HOME={s}", .{home}, 0);
         errdefer allocator.free(entry);
 
         const entries = try allocator.allocSentinel(?[*:0]const u8, 1, null);
         entries[0] = entry.ptr;
-        return .{ .allocator = allocator, .entry = entry, .entries = entries };
+        return Self{ .allocator = allocator, .entry = entry, .entries = entries };
     }
 
     /// Releases the entry list and the variable behind it.
@@ -3170,7 +3324,7 @@ const HomeEnviron = struct {
     ///
     /// - Returns: The stand-in environment.
     fn environ(self: *const Self) std.process.Environ {
-        return if (comptime mod.Platform.is_windows) .empty else .{ .block = .{ .slice = self.entries } };
+        return if (comptime mod.Platform.is_windows) .empty else std.process.Environ{ .block = .{ .slice = self.entries } };
     }
 };
 
@@ -3334,7 +3488,9 @@ test "a home address without a home in the environment is refused" {
 }
 
 test "available space is reported for a path and one not yet created" {
-    if (comptime !mod.Platform.is_darwin) return error.SkipZigTest;
+    if (comptime !mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -3349,7 +3505,9 @@ test "available space is reported for a path and one not yet created" {
 }
 
 test "available space beneath an unreachable directory is refused, not measured above it" {
-    if (comptime !mod.Platform.is_darwin) return error.SkipZigTest;
+    if (comptime !mod.Platform.is_darwin) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
     try scratch.tmp.dir.createDir(std.testing.io, "sealed", .default_dir);
@@ -3394,7 +3552,9 @@ test "file backend refuses to remove a tree named by a dot leaf" {
 }
 
 test "a session commit keeps the mode of the asset it replaces" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -3454,7 +3614,9 @@ fn plantLock(io: std.Io, scratch: *const mod.Scratch, node: *mod.Node, name: []c
 }
 
 test "a lock file opens only to those who may write its asset" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
 
     // By the asset's own mode: readers who may not write get nothing, since
@@ -3509,7 +3671,9 @@ test "a lock file opens only to those who may write its asset" {
 }
 
 test "a node's create mode makes new files private and leaves existing ones be" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -3533,7 +3697,9 @@ test "a node's create mode makes new files private and leaves existing ones be" 
     var entries = listing.iterate();
     var locks: usize = 0;
     while (try entries.next(io)) |entry| {
-        if (!mod.FileBackend.isLockName(entry.name)) continue;
+        if (!mod.FileBackend.isLockName(entry.name)) {
+            continue;
+        }
         const lock_path = try scratch.path(entry.name);
         defer allocator.free(lock_path);
         try std.testing.expectEqual(@as(u32, 0o600), try modeOf(io, lock_path));
@@ -3566,7 +3732,9 @@ test "a node's create mode makes new files private and leaves existing ones be" 
 }
 
 test "a file the process cannot open still exists and can be removed" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
 
@@ -3621,7 +3789,9 @@ test "concurrent appends through one node all land" {
 }
 
 test "a rooted backend refuses to read or write through a link that leads out" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -3691,7 +3861,9 @@ test "the confinement check reads a backslash as a separator on windows" {
 }
 
 test "file backend removes a dangling link and a link to a directory as links" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
@@ -3755,7 +3927,9 @@ test "a session works on a long name and stays out of listings while open" {
 }
 
 test "an exclusive session never opens its lock through a link" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -3787,7 +3961,9 @@ test "an exclusive session never opens its lock through a link" {
 }
 
 test "a lock file is no wider than its asset, and its owner can always take it" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -3823,7 +3999,9 @@ test "a lock file is no wider than its asset, and its owner can always take it" 
 }
 
 test "openFile with create re-modes nothing and creates nothing through a dangling link" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
@@ -3855,7 +4033,9 @@ test "openFile with create re-modes nothing and creates nothing through a dangli
 }
 
 test "a cancelled wait for an asset's lock ends with Cancelled" {
-    if (comptime mod.Platform.is_windows) return error.SkipZigTest;
+    if (comptime mod.Platform.is_windows) {
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var scratch = try mod.Scratch.init();
     defer scratch.deinit();
